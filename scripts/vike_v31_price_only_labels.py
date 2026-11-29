@@ -486,7 +486,7 @@ def run(args) -> dict:
     report["labels_csv_sha256"] = sha256_file(labels_path)
     # Rewrite report after labels exist so the report attests to the exact CSV.
     (output_dir / "research_report.json").write_text(
-        json.dumps(report, indent=2, allow_nan=False) + "\\n", encoding="utf-8"
+        json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
     report_sha256 = sha256_file(output_dir / "research_report.json")
     (output_dir / "dataset_manifest.json").write_text(
