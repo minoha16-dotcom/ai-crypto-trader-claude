@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -8,7 +10,7 @@ import pytest
 from scripts.vike_direction_aligned_research import (
     BAR_MS, FEATURES, FOLDS, chronological_inner_split,
     direction_aligned_features, load_labeled_events, run_research, utc_ms,
-    _group_diagnostics,
+    _group_diagnostics, validate_source_bundle,
 )
 
 
@@ -330,3 +332,48 @@ def test_feature_timestamps_reject_future_feature_computation_time():
     }
     with pytest.raises(ValueError, match="future feature leakage"):
         validate_feature_timestamps(row, signal)
+
+
+def _write_attested_bundle(tmp_path: Path):
+    labels = tmp_path / "labels.csv"
+    labels.write_text("symbol,label\\nBTCUSDT,1\\n", encoding="utf-8")
+    labels_sha = hashlib.sha256(labels.read_bytes()).hexdigest()
+    report = {
+        "run_id": "bundle-test-1",
+        "label_scope": "FUNDING_AWARE_PRICE_ONLY_NO_MARGIN_OR_LIQUIDATION",
+        "labels_csv_sha256": labels_sha,
+    }
+    report_path = tmp_path / "research_report.json"
+    report_path.write_text(json.dumps(report, sort_keys=True) + "\\n", encoding="utf-8")
+    report_sha = hashlib.sha256(report_path.read_bytes()).hexdigest()
+    manifest = {
+        "run_id": report["run_id"],
+        "label_scope": report["label_scope"],
+        "labels_csv_sha256": labels_sha,
+        "research_report_sha256": report_sha,
+    }
+    (tmp_path / "dataset_manifest.json").write_text(
+        json.dumps(manifest, sort_keys=True) + "\\n", encoding="utf-8"
+    )
+    return labels, report_path, tmp_path / "dataset_manifest.json"
+
+
+def test_source_bundle_sha256_and_run_id_are_verified(tmp_path: Path):
+    _write_attested_bundle(tmp_path)
+    report, manifest = validate_source_bundle(tmp_path)
+    assert report["run_id"] == manifest["run_id"] == "bundle-test-1"
+
+
+def test_source_bundle_rejects_modified_labels_csv(tmp_path: Path):
+    labels, _, _ = _write_attested_bundle(tmp_path)
+    labels.write_text(labels.read_text(encoding="utf-8") + "ETHUSDT,0\\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="labels_csv_sha256"):
+        validate_source_bundle(tmp_path)
+
+
+def test_source_bundle_rejects_modified_research_report(tmp_path: Path):
+    _, report_path, _ = _write_attested_bundle(tmp_path)
+    report_path.write_text(report_path.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    with pytest.raises(ValueError, match="research_report_sha256"):
+        validate_source_bundle(tmp_path)
+
