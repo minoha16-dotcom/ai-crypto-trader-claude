@@ -49,6 +49,34 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def validate_source_bundle(input_dir: Path) -> tuple[dict, dict]:
+    """Fail closed unless labels, report, and manifest attest to the same exact bundle."""
+    labels_path = input_dir / "labels.csv"
+    report_path = input_dir / "research_report.json"
+    manifest_path = input_dir / "dataset_manifest.json"
+    for path in (labels_path, report_path, manifest_path):
+        if not path.is_file():
+            raise ValueError(f"required source bundle file not found: {path}")
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid source bundle metadata: {exc}") from exc
+    actual_labels_sha = sha256_file(labels_path)
+    actual_report_sha = sha256_file(report_path)
+    if manifest.get("labels_csv_sha256") != actual_labels_sha:
+        raise ValueError("source bundle SHA-256 mismatch: dataset_manifest.json labels_csv_sha256")
+    if report.get("labels_csv_sha256") != actual_labels_sha:
+        raise ValueError("source bundle SHA-256 mismatch: research_report.json labels_csv_sha256")
+    if manifest.get("research_report_sha256") != actual_report_sha:
+        raise ValueError("source bundle SHA-256 mismatch: dataset_manifest.json research_report_sha256")
+    if manifest.get("run_id") != report.get("run_id"):
+        raise ValueError("source bundle run_id mismatch between report and manifest")
+    if manifest.get("label_scope") != report.get("label_scope"):
+        raise ValueError("source bundle label_scope mismatch between report and manifest")
+    return report, manifest
+
+
 def utc_ms(date_text: str) -> int:
     dt = datetime.fromisoformat(date_text).replace(tzinfo=timezone.utc)
     return int(dt.timestamp() * 1000)
@@ -574,10 +602,9 @@ def main() -> int:
         if not required_path.is_file():
             parser.error(f"required source bundle file not found: {required_path}")
     try:
-        source_report = json.loads(report_path.read_text(encoding="utf-8"))
-        source_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        parser.error(f"invalid source bundle metadata: {exc}")
+        source_report, source_manifest = validate_source_bundle(input_dir)
+    except ValueError as exc:
+        parser.error(str(exc))
     if (source_report.get("label_scope") != "FUNDING_AWARE_PRICE_ONLY_NO_MARGIN_OR_LIQUIDATION"
             or source_report.get("funding_cashflow_applied") is not True
             or source_manifest.get("label_scope") != "FUNDING_AWARE_PRICE_ONLY_NO_MARGIN_OR_LIQUIDATION"
