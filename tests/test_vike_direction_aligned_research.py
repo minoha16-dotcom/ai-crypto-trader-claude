@@ -336,7 +336,7 @@ def test_feature_timestamps_reject_future_feature_computation_time():
 
 def _write_attested_bundle(tmp_path: Path):
     labels = tmp_path / "labels.csv"
-    labels.write_text("symbol,label\\nBTCUSDT,1\\n", encoding="utf-8")
+    labels.write_text("symbol,label\nBTCUSDT,1\n", encoding="utf-8")
     labels_sha = hashlib.sha256(labels.read_bytes()).hexdigest()
     report = {
         "run_id": "bundle-test-1",
@@ -344,7 +344,7 @@ def _write_attested_bundle(tmp_path: Path):
         "labels_csv_sha256": labels_sha,
     }
     report_path = tmp_path / "research_report.json"
-    report_path.write_text(json.dumps(report, sort_keys=True) + "\\n", encoding="utf-8")
+    report_path.write_text(json.dumps(report, sort_keys=True) + "\n", encoding="utf-8")
     report_sha = hashlib.sha256(report_path.read_bytes()).hexdigest()
     manifest = {
         "run_id": report["run_id"],
@@ -353,7 +353,7 @@ def _write_attested_bundle(tmp_path: Path):
         "research_report_sha256": report_sha,
     }
     (tmp_path / "dataset_manifest.json").write_text(
-        json.dumps(manifest, sort_keys=True) + "\\n", encoding="utf-8"
+        json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8"
     )
     return labels, report_path, tmp_path / "dataset_manifest.json"
 
@@ -366,7 +366,7 @@ def test_source_bundle_sha256_and_run_id_are_verified(tmp_path: Path):
 
 def test_source_bundle_rejects_modified_labels_csv(tmp_path: Path):
     labels, _, _ = _write_attested_bundle(tmp_path)
-    labels.write_text(labels.read_text(encoding="utf-8") + "ETHUSDT,0\\n", encoding="utf-8")
+    labels.write_text(labels.read_text(encoding="utf-8") + "ETHUSDT,0\n", encoding="utf-8")
     with pytest.raises(ValueError, match="labels_csv_sha256"):
         validate_source_bundle(tmp_path)
 
