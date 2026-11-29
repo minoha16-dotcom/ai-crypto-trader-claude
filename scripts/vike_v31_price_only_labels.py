@@ -482,6 +482,13 @@ def run(args) -> dict:
         writer.writeheader()
         for event in sorted(all_events, key=lambda row: (row["signal_time_ms"], row["symbol"])):
             writer.writerow({**event, **event["features"]})
+    labels_path = output_dir / "labels.csv"
+    report["labels_csv_sha256"] = sha256_file(labels_path)
+    # Rewrite report after labels exist so the report attests to the exact CSV.
+    (output_dir / "research_report.json").write_text(
+        json.dumps(report, indent=2, allow_nan=False) + "\\n", encoding="utf-8"
+    )
+    report_sha256 = sha256_file(output_dir / "research_report.json")
     (output_dir / "dataset_manifest.json").write_text(
         json.dumps({
             "schema_version": 1,
@@ -491,6 +498,8 @@ def run(args) -> dict:
             "months": list(MONTHS),
             "source_file_hashes": source_hashes,
             "funding_attestation_sha256": sha256_file(Path(args.funding_attestation)),
+            "labels_csv_sha256": sha256_file(labels_path),
+            "research_report_sha256": report_sha256,
             "model_training_started": False,
             "locked_holdout_accessed": False,
             "raw_data_mutated": False,
