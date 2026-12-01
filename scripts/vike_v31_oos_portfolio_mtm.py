@@ -171,7 +171,7 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
     cash=float(starting_equity); positions=[]; closed=[]; skipped=defaultdict(int); liquidated=False
     entry_fee_cash={}; funding_cash={}; funding_count=defaultdict(int)
     for t in timeline:
-        # Funding settlement at its timestamp using the mark open (no future candle close).
+        # Funding settlement at its timestamp uses the archived settlement mark price.
         for sym,rate,settlement_mark in fund.get(t,[]):
             active=[p for p in positions if p["symbol"]==sym]
             if not active: continue
@@ -328,8 +328,12 @@ def main():
     ap.add_argument("--funding-status",default="hash-attested / not independently settlement-reconciled")
     ap.add_argument("--bootstrap-reps",type=int,default=2000); ap.add_argument("--block-days",type=int,default=28)
     a=ap.parse_args()
-    if a.starting_equity<=0 or not 0<a.risk_per_trade<1 or a.leverage<=0 or a.max_open<1 or a.max_per_symbol<1:
-        ap.error("invalid capital/risk/position settings")
+    if (not math.isfinite(a.starting_equity) or a.starting_equity<=0
+        or not 0<a.risk_per_trade<1 or a.leverage<1 or a.max_open<1 or a.max_per_symbol<1
+        or not a.risk_per_trade<=a.max_portfolio_risk<1
+        or a.max_gross_leverage<1 or not 0<a.max_margin_utilization<=1
+        or a.liquidation_fee_bps<0 or a.bootstrap_reps<100 or a.block_days<1):
+        ap.error("invalid capital, risk, leverage, exposure, margin, fee or bootstrap settings")
     rows=load_joined(a.predictions,a.labels); marks=load_marks(a.mark_manifest)
     funding=load_funding(a.funding_csv); brackets=load_brackets(a.brackets_manifest)
     for r in rows:
@@ -365,6 +369,19 @@ def main():
             sim["max_drawdown_pct"]=min((value/p-1 for value,p in zip(eq,peaks)),default=0.0)*100
             sim["max_gross_leverage_observed"]=max((float(x.get("gross_leverage",0)) for x in curve),default=0.0)
             sim["max_maintenance_to_equity_pct"]=max((float(x.get("maintenance",0))/float(x["equity"])*100 for x in curve if float(x["equity"])>0),default=0.0)
+        per_group=defaultdict(lambda:{"trades":0,"realized_pnl":0.0,"net_r_sum":0.0,"net_r_count":0,"liquidations":0})
+        for trade in closed:
+            g=per_group[(trade["symbol"],trade["side"])]
+            g["trades"]+=1; g["realized_pnl"]+=float(trade["realized_pnl"])
+            if trade.get("net_r") is not None:
+                g["net_r_sum"]+=float(trade["net_r"]); g["net_r_count"]+=1
+            if "LIQUIDATION" in str(trade.get("exit_reason","")): g["liquidations"]+=1
+        sim["per_symbol_direction"]={}
+        for (symbol,side),g in sorted(per_group.items()):
+            sim["per_symbol_direction"][f"{symbol}:{side}"]={
+                "trades":g["trades"],"realized_pnl":g["realized_pnl"],
+                "mean_net_r":g["net_r_sum"]/g["net_r_count"] if g["net_r_count"] else None,
+                "liquidations":g["liquidations"]}
         report[name]=sim
         with (a.output_dir/f"{name}_equity_curve.csv").open("w",newline="",encoding="utf-8") as f:
             w=csv.DictWriter(f,fieldnames=sorted({k for row in curve for k in row}));w.writeheader();w.writerows(curve)
@@ -377,7 +394,16 @@ def main():
               max_open=a.max_open,max_per_symbol=a.max_per_symbol,max_portfolio_risk=a.max_portfolio_risk,
               max_gross_leverage=a.max_gross_leverage,max_margin_utilization=a.max_margin_utilization,
               liquidation_fee_bps=a.liquidation_fee_bps,funding_status=a.funding_status)
+            fold_curve=fm["equity_curve"]
+            fold_eq=[float(x["equity"]) for x in fold_curve]
+            fold_peak=fold_eq[0] if fold_eq else a.starting_equity
+            fold_dd=0.0
+            for value in fold_eq:
+                fold_peak=max(fold_peak,value)
+                fold_dd=min(fold_dd,value/fold_peak-1 if fold_peak>0 else -1.0)
             folds[fold]={k:v for k,v in fm.items() if k not in ("closed","equity_curve")}
+            folds[fold]["max_drawdown_pct"]=fold_dd*100
+            folds[fold]["max_gross_leverage_observed"]=max((float(x.get("gross_leverage",0)) for x in fold_curve),default=0.0)
         report[name]["per_fold"]=folds
     (a.output_dir/"portfolio_mtm_report.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n",encoding="utf-8")
     print(json.dumps({k:v for k,v in report.items() if k in ("selected","all_oos","funding_status")},indent=2))
