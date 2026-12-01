@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Restartable OOS portfolio replay with mark-to-market and cross-margin stress.
+
+Research-only. Requires frozen OOS predictions, matching funding-aware labels,
+15m mark OHLC, funding settlements, and historically effective maintenance tiers.
+No exchange API calls or trading actions are performed.
+"""
+from __future__ import annotations
+import argparse, csv, json, math, random
+from collections import defaultdict
+from pathlib import Path
+from datetime import datetime, timezone
+
+BAR_MS = 900_000
+DEV_END_MS = int(datetime(2026, 5, 1, tzinfo=timezone.utc).timestamp() * 1000)
+KEY = ("symbol", "side", "signal_time_ms")
+
+def read_csv(path):
+    with Path(path).open(newline="", encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+
+def num(row, key, *, positive=False, nonnegative=False):
+    try: value=float(row[key])
+    except (KeyError, TypeError, ValueError) as e: raise ValueError(f"missing/non-numeric {key}") from e
+    if not math.isfinite(value) or (positive and value<=0) or (nonnegative and value<0):
+        raise ValueError(f"invalid {key}: {value}")
+    return value
+
+def bool_value(v):
+    return str(v).strip().lower() in ("true","1","yes")
+
+def load_joined(predictions_csv, labels_csv):
+    predictions=read_csv(predictions_csv); labels=read_csv(labels_csv)
+    pmap={}
+    for r in predictions:
+        key=(r["symbol"].upper(),r["side"].upper(),int(r["signal_time_ms"]))
+        if key in pmap: raise ValueError(f"duplicate prediction key {key}")
+        if key[2] >= DEV_END_MS: raise ValueError("prediction reaches locked May-Oct 2026 holdout")
+        probability=num(r,"probability")
+        if not 0<=probability<=1: raise ValueError("probability outside [0,1]")
+        pmap[key]={**r,"symbol":key[0],"side":key[1],"signal_time_ms":key[2],
+                   "selected":bool_value(r["selected"]),"probability":probability}
+    lmap={}
+    for r in labels:
+        if r.get("label_status")!="LABELED_FUNDING_AWARE": continue
+        key=(r["symbol"].upper(),r["side"].upper(),int(r["signal_time_ms"]))
+        if key in lmap: raise ValueError(f"duplicate funding-aware label key {key}")
+        lmap[key]=r
+    rows=[]
+    for key,p in pmap.items():
+        if key not in lmap: raise ValueError(f"prediction has no matching funding-aware label: {key}")
+        l=lmap[key]
+        for k in ("entry_time_ms","exit_time_ms"):
+            if int(p[k]) != int(l[k]): raise ValueError(f"prediction/label {k} mismatch for {key}")
+        pr=num(p,"net_r"); lr=num(l,"net_r")
+        if not math.isclose(pr,lr,rel_tol=0,abs_tol=1e-8): raise ValueError(f"net_r mismatch for {key}")
+        entry=num(l,"entry_fill",positive=True); atr=num(l,"atr",positive=True)
+        exit_fill=num(l,"exit_fill",positive=True)
+        if int(l["entry_time_ms"]) != int(l["signal_time_ms"])+1: raise ValueError("entry is not next-bar open")
+        if int(l["exit_time_ms"])<=int(l["entry_time_ms"]): raise ValueError("exit <= entry")
+        rows.append({**p,"entry_fill":entry,"exit_fill":exit_fill,"atr":atr,
+          "net_r":lr,"entry_fee_per_unit":num(l,"entry_fee_per_unit",nonnegative=True),
+          "funding_cashflow_per_unit":num(l,"funding_cashflow_per_unit"),
+          "funding_events_applied":int(l["funding_events_applied"])})
+    if not rows: raise ValueError("no joined OOS rows")
+    return sorted(rows,key=lambda r:(int(r["entry_time_ms"]),-r["probability"],r["symbol"],r["side"]))
+
+def load_marks(manifest_path):
+    manifest=json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    marks={}
+    for item in manifest.get("symbols",[]):
+        symbol=item["symbol"].upper()
+        if symbol in marks: raise ValueError(f"duplicate mark manifest symbol {symbol}")
+        rows=read_csv(item["mark_csv"])
+        data={}
+        required={"open_time_ms","close_time_ms","mark_open","mark_high","mark_low","mark_close"}
+        for row in rows:
+            if not required.issubset(row): raise ValueError(f"mark CSV {item['mark_csv']} schema requires {sorted(required)}")
+            t=int(row["open_time_ms"]); ct=int(row["close_time_ms"])
+            if t%BAR_MS or ct!=t+BAR_MS-1: raise ValueError(f"invalid 15m mark candle timestamp {symbol}:{t}")
+            o,h,l,c=[num(row,k,positive=True) for k in ("mark_open","mark_high","mark_low","mark_close")]
+            if h<max(o,l,c) or l>min(o,l,c): raise ValueError(f"invalid mark OHLC {symbol}:{t}")
+            if t in data: raise ValueError(f"duplicate mark candle {symbol}:{t}")
+            data[t]={"open":o,"high":h,"low":l,"close":c,"close_time_ms":ct}
+        marks[symbol]=data
+    return marks
+
+def load_funding(path):
+    rows=read_csv(path); out=defaultdict(list)
+    required={"symbol","funding_time_ms","funding_rate"}
+    if rows and not required.issubset(rows[0]): raise ValueError(f"funding CSV requires {sorted(required)}")
+    for r in rows:
+        t=int(r["funding_time_ms"]); rate=num(r,"funding_rate")
+        out[r["symbol"].upper()].append((t,rate))
+    for s in out: out[s].sort()
+    return out
+
+def load_brackets(path):
+    data=json.loads(Path(path).read_text(encoding="utf-8"))
+    out={}
+    for item in data.get("symbols",[]):
+        symbol=item["symbol"].upper()
+        tiers=[]
+        for b in item.get("brackets",[]):
+            tier={k:float(b[k]) for k in ("notional_floor","notional_cap","maint_margin_ratio","cum")}
+            tier["effective_start_ms"]=int(b["effective_start_ms"])
+            tier["effective_end_ms"]=int(b["effective_end_ms"])
+            if tier["notional_floor"]<0 or tier["notional_cap"]<=tier["notional_floor"] or not 0<tier["maint_margin_ratio"]<1 or tier["cum"]<0 or tier["effective_end_ms"]<=tier["effective_start_ms"]:
+                raise ValueError(f"invalid dated maintenance tier for {symbol}")
+            tiers.append(tier)
+        out[symbol]=tiers
+    return out
+
+def tier_for(brackets, symbol, t, notional):
+    matches=[b for b in brackets.get(symbol,[]) if b["effective_start_ms"]<=t<b["effective_end_ms"] and b["notional_floor"]<=notional<b["notional_cap"]]
+    if len(matches)!=1: raise ValueError(f"expected exactly one effective maintenance tier for {symbol} at {t}, notional={notional}; found {len(matches)}")
+    return matches[0]
+
+def equity_state(cash, positions, marks, brackets, t, adverse=False):
+    upnl=0.0; maintenance=0.0; notional=0.0; initial=0.0
+    for p in positions:
+        bar=marks[p["symbol"]].get(t)
+        if bar is None: raise ValueError(f"missing mark candle for open position {p['symbol']} at {t}")
+        if adverse:
+            price=bar["low"] if p["side"]=="LONG" else bar["high"]
+        else: price=bar["close"]
+        direction=1 if p["side"]=="LONG" else -1
+        upnl += direction*p["qty"]*(price-p["entry_fill"])
+        n=abs(p["qty"]*price); notional+=n; initial+=n/p["leverage"]
+        b=tier_for(brackets,p["symbol"],bar["close_time_ms"],n)
+        maintenance+=max(n*b["maint_margin_ratio"]-b["cum"],0.0)
+    return {"equity":cash+upnl,"upnl":upnl,"maintenance":maintenance,
+            "initial_margin":initial,"gross_notional":notional,
+            "gross_leverage":notional/max(cash+upnl,1e-12)}
+
+def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
+             leverage, max_open, max_per_symbol, max_portfolio_risk,
+             max_gross_leverage, max_margin_utilization, liquidation_fee_bps,
+             funding_status):
+    selected=sorted(rows,key=lambda r:(int(r["entry_time_ms"]),-r["probability"],r["symbol"],r["side"]))
+    # Need complete mark coverage for each held bar; fail closed rather than forward-fill.
+    timeline=set()
+    for r in selected:
+        s,e=int(r["entry_time_ms"]),int(r["exit_time_ms"])
+        for t in range(s-s%BAR_MS,e+1,BAR_MS): timeline.add(t)
+    timeline=sorted(timeline)
+    entries=defaultdict(list); exits=defaultdict(list); fund=defaultdict(list)
+    for r in selected: entries[int(r["entry_time_ms"])].append(r); exits[int(r["exit_time_ms"])].append(r)
+    for sym,events in funding.items():
+        for t,rate in events:
+            if t in timeline: fund[t].append((sym,rate))
+    cash=float(starting_equity); positions=[]; closed=[]; curve=[]; skipped=defaultdict(int); liquidated=False
+    entry_fee_cash={}; funding_cash={}
+    for t in timeline:
+        # Funding settlement at its timestamp using the mark open (no future candle close).
+        for sym,rate in fund.get(t,[]):
+            bar=marks.get(sym,{}).get(t)
+            if bar is None: raise ValueError(f"funding event has no matching mark candle {sym} {t}")
+            for p in positions:
+                if p["symbol"]==sym:
+                    direction=1 if p["side"]=="LONG" else -1
+                    amount=-direction*p["qty"]*bar["open"]*rate
+                    cash+=amount; funding_cash[p["key"]]=funding_cash.get(p["key"],0.0)+amount
+        # Close label-defined exits after funding and mark risk checks at this candle.
+        if positions:
+            state=equity_state(cash,positions,marks,brackets,t,adverse=True)
+            if state["equity"]<=state["maintenance"]:
+                # Cross-account stress liquidation: close every open leg at adverse mark with fee.
+                for p in list(positions):
+                    bar=marks[p["symbol"]][t]; price=bar["low"] if p["side"]=="LONG" else bar["high"]
+                    direction=1 if p["side"]=="LONG" else -1
+                    gross=direction*p["qty"]*(price-p["entry_fill"])
+                    fee=abs(p["qty"]*price)*liquidation_fee_bps/10000
+                    cash+=gross-fee
+                    closed.append({**p,"exit_time_ms":t,"exit_price":price,"realized_pnl":gross-fee,
+                                   "exit_reason":"PORTFOLIO_MAINTENANCE_BREACH","liquidation_fee":fee})
+                positions=[]; liquidated=True
+                curve.append({"time_ms":t,"equity":cash,"cash":cash,"upnl":0.0,"maintenance":0.0,"initial_margin":0.0,"gross_notional":0.0,"gross_leverage":0.0})
+                break
+        # Enter signals at bar open, sorted by score; exits at same timestamp already handled by previous exit loop below.
+        for r in entries.get(t,[]):
+            if liquidated: break
+            if len(positions)>=max_open: skipped["max_open"]+=1; continue
+            if sum(p["symbol"]==r["symbol"] for p in positions)>=max_per_symbol: skipped["symbol_limit"]+=1; continue
+            state=equity_state(cash,positions,marks,brackets,t,adverse=False) if positions else {"equity":cash,"initial_margin":0.0,"gross_notional":0.0}
+            if state["equity"]<=0: skipped["nonpositive_equity"]+=1; continue
+            risk_cash=state["equity"]*risk_fraction
+            stop_distance=1.5*r["atr"]
+            qty=risk_cash/stop_distance
+            notional=qty*r["entry_fill"]
+            if (sum(p["risk_cash"] for p in positions)+risk_cash)>state["equity"]*max_portfolio_risk+1e-12:
+                skipped["risk_cap"]+=1; continue
+            if (state["gross_notional"]+notional)>state["equity"]*max_gross_leverage+1e-12:
+                skipped["gross_exposure_cap"]+=1; continue
+            if (state["initial_margin"]+notional/leverage)>state["equity"]*max_margin_utilization+1e-12:
+                skipped["initial_margin_cap"]+=1; continue
+            key=(r["symbol"],r["side"],int(r["signal_time_ms"]))
+            fee=r["entry_fee_per_unit"]*qty
+            cash-=fee
+            entry_fee_cash[key]=-fee
+            funding_cash[key]=0.0
+            positions.append({**r,"key":key,"qty":qty,"risk_cash":risk_cash,"leverage":leverage,
+                "notional_at_entry":notional,"entry_fee_cash":-fee,"funding_cash":0.0})
+        # Update mark-to-market at the candle close. Exact mark candle is required for each open leg.
+        if positions:
+            state=equity_state(cash,positions,marks,brackets,t,adverse=False)
+            if state["equity"]<=0: 
+                liquidated=True
+                curve.append({"time_ms":t,**state})
+                break
+            curve.append({"time_ms":t,**state,"cash":cash})
+        else:
+            curve.append({"time_ms":t,"equity":cash,"cash":cash,"upnl":0.0,"maintenance":0.0,"initial_margin":0.0,"gross_notional":0.0,"gross_leverage":0.0})
+        for r in exits.get(t,[]):
+            p=next((x for x in positions if x["key"]==(r["symbol"],r["side"],int(r["signal_time_ms"]))),None)
+            if p is None: continue
+            total_net=r["net_r"]*p["risk_cash"]
+            already=entry_fee_cash.get(p["key"],0.0)+funding_cash.get(p["key"],0.0)
+            cash+=total_net-already
+            positions.remove(p)
+            closed.append({**p,"exit_time_ms":t,"exit_price":r["exit_fill"],"realized_pnl":total_net,
+                           "exit_reason":r.get("exit_reason","LABEL_EXIT"),"net_r":r["net_r"]})
+    if positions and not liquidated:
+        raise ValueError("simulation ended with open positions; mark coverage/exit processing incomplete")
+    return {"ending_equity":cash,"total_return_pct":(cash/starting_equity-1)*100,
+      "liquidated":liquidated,"trades_closed":len(closed),"skipped":dict(skipped),
+      "closed":closed,"equity_curve":curve,"funding_status":funding_status}
+
+def block_bootstrap(curve,reps=2000,block_days=28,seed=20261201):
+    # Sample contiguous 15m equity-return blocks, preserving short-range dependence.
+    points=sorted({int(x["time_ms"])//BAR_MS:x["equity"] for x in curve}.items())
+    if len(points)<block_days*24*4: return {"status":"INSUFFICIENT_MARK_BARS","n_bars":len(points)}
+    vals=np_returns=[0.0]
+    for i in range(1,len(points)):
+        prev=points[i-1][1]; curr=points[i][1]
+        np_returns.append(curr/prev-1 if prev>0 else -1.0)
+    block=block_days*24*4; n=len(np_returns); rng=random.Random(seed); totals=[]
+    for _ in range(reps):
+        sample=[]
+        while len(sample)<n:
+            start=rng.randrange(n)
+            sample.extend(np_returns[(start+j)%n] for j in range(block))
+        eq=1.0
+        for ret in sample[:n]: eq*=max(0.0,1+ret)
+        totals.append((eq-1)*100)
+    totals.sort()
+    return {"status":"OK","method":"CIRCULAR_15M_BLOCK_BOOTSTRAP","block_days":block_days,
+      "repetitions":reps,"return_pct_ci95":[totals[int(.025*(reps-1))],totals[int(.975*(reps-1))]]}
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--predictions",required=True,type=Path); ap.add_argument("--labels",required=True,type=Path)
+    ap.add_argument("--mark-manifest",required=True,type=Path); ap.add_argument("--funding-csv",required=True,type=Path)
+    ap.add_argument("--brackets-manifest",required=True,type=Path); ap.add_argument("--output-dir",required=True,type=Path)
+    ap.add_argument("--starting-equity",type=float,default=10000)
+    ap.add_argument("--risk-per-trade",type=float,default=.005)
+    ap.add_argument("--leverage",type=float,required=True)
+    ap.add_argument("--max-open",type=int,default=4); ap.add_argument("--max-per-symbol",type=int,default=1)
+    ap.add_argument("--max-portfolio-risk",type=float,default=.02); ap.add_argument("--max-gross-leverage",type=float,default=3.0)
+    ap.add_argument("--max-margin-utilization",type=float,default=.8); ap.add_argument("--liquidation-fee-bps",type=float,default=10)
+    ap.add_argument("--funding-status",default="hash-attested / not independently settlement-reconciled")
+    ap.add_argument("--bootstrap-reps",type=int,default=2000); ap.add_argument("--block-days",type=int,default=28)
+    a=ap.parse_args()
+    if a.starting_equity<=0 or not 0<a.risk_per_trade<1 or a.leverage<=0 or a.max_open<1 or a.max_per_symbol<1:
+        ap.error("invalid capital/risk/position settings")
+    rows=load_joined(a.predictions,a.labels); marks=load_marks(a.mark_manifest)
+    funding=load_funding(a.funding_csv); brackets=load_brackets(a.brackets_manifest)
+    for r in rows:
+        if r["symbol"] not in marks or r["symbol"] not in brackets: raise ValueError(f"missing marks/brackets for {r['symbol']}")
+    a.output_dir.mkdir(parents=True,exist_ok=True)
+    report={"schema_version":1,"locked_holdout_accessed":False,
+      "funding_status":a.funding_status,"selection":"existing OOS selected flag; no threshold retuning",
+      "assumptions":{"margin_mode":"CROSSED portfolio maintenance stress approximation",
+        "qty":"risk_cash / (1.5 * ATR); ATR and net_r use label's frozen 1.5 ATR R unit",
+        "net_pnl_at_label_exit":"net_r * risk_cash; net_r includes round-trip costs and applied funding",
+        "intratrade_equity":"mark-price OHLC UPNL plus funding settlements; entry fee deducted at entry",
+        "maintenance":"sum(max(notional*MMR-cum,0)) using dated point-in-time tier manifest",
+        "liquidation":"if adverse candle extreme makes equity <= maintenance, close all legs at adverse extreme plus configured liquidation fee",
+        "limits":"max open, per-symbol, aggregate R risk, gross leverage and initial-margin utilization",
+        "limitations":["bar-level liquidation stress is conservative but not exchange tick engine",
+          "must provide complete 15m mark bars, dated maintenance tiers and funding archive",
+          "funding archive remains hash-attested and not independently settlement-reconciled",
+          "not live trading; no holdout used"]}}
+    strategies={"selected":[r for r in rows if r["selected"]],"all_oos":[r for r in rows]}
+    for name,sub in strategies.items():
+        sim=simulate(sub,marks,funding,brackets,starting_equity=a.starting_equity,risk_fraction=a.risk_per_trade,
+          leverage=a.leverage,max_open=a.max_open,max_per_symbol=a.max_per_symbol,
+          max_portfolio_risk=a.max_portfolio_risk,max_gross_leverage=a.max_gross_leverage,
+          max_margin_utilization=a.max_margin_utilization,liquidation_fee_bps=a.liquidation_fee_bps,
+          funding_status=a.funding_status)
+        curve=sim.pop("equity_curve"); closed=sim.pop("closed")
+        sim["block_bootstrap"]=block_bootstrap(curve,a.bootstrap_reps,a.block_days)
+        report[name]=sim
+        with (a.output_dir/f"{name}_equity_curve.csv").open("w",newline="",encoding="utf-8") as f:
+            w=csv.DictWriter(f,fieldnames=sorted({k for row in curve for k in row}));w.writeheader();w.writerows(curve)
+        with (a.output_dir/f"{name}_trades.csv").open("w",newline="",encoding="utf-8") as f:
+            w=csv.DictWriter(f,fieldnames=sorted({k for row in closed for k in row}));w.writeheader();w.writerows(closed)
+        folds={}
+        for fold in sorted({r["fold"] for r in sub}):
+            fm=simulate([r for r in sub if r["fold"]==fold],marks,funding,brackets,
+              starting_equity=a.starting_equity,risk_fraction=a.risk_per_trade,leverage=a.leverage,
+              max_open=a.max_open,max_per_symbol=a.max_per_symbol,max_portfolio_risk=a.max_portfolio_risk,
+              max_gross_leverage=a.max_gross_leverage,max_margin_utilization=a.max_margin_utilization,
+              liquidation_fee_bps=a.liquidation_fee_bps,funding_status=a.funding_status)
+            folds[fold]={k:v for k,v in fm.items() if k not in ("closed","equity_curve")}
+        report[name]["per_fold"]=folds
+    (a.output_dir/"portfolio_mtm_report.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n",encoding="utf-8")
+    print(json.dumps({k:v for k,v in report.items() if k in ("selected","all_oos","funding_status")},indent=2))
+if __name__=="__main__": main()
