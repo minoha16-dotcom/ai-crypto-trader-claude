@@ -58,10 +58,12 @@ def load_joined(predictions_csv, labels_csv):
         exit_fill=num(l,"exit_fill",positive=True)
         if int(l["entry_time_ms"]) != int(l["signal_time_ms"])+1: raise ValueError("entry is not next-bar open")
         if int(l["exit_time_ms"])<=int(l["entry_time_ms"]): raise ValueError("exit <= entry")
+        if int(l["exit_time_ms"]) % BAR_MS != BAR_MS-1: raise ValueError("label exit must be a closed 15m candle timestamp")
         rows.append({**p,"entry_fill":entry,"exit_fill":exit_fill,"atr":atr,
           "net_r":lr,"entry_fee_per_unit":num(l,"entry_fee_per_unit",nonnegative=True),
           "funding_cashflow_per_unit":num(l,"funding_cashflow_per_unit"),
-          "funding_events_applied":int(l["funding_events_applied"])})
+          "funding_events_applied":int(l["funding_events_applied"]),
+          "exit_reason":l.get("exit_reason","LABEL_EXIT")})
     if not rows: raise ValueError("no joined OOS rows")
     return sorted(rows,key=lambda r:(int(r["entry_time_ms"]),-r["probability"],r["symbol"],r["side"]))
 
@@ -127,7 +129,7 @@ def equity_state(cash, positions, marks, brackets, t, adverse=False):
         direction=1 if p["side"]=="LONG" else -1
         upnl += direction*p["qty"]*(price-p["entry_fill"])
         n=abs(p["qty"]*price); notional+=n; initial+=n/p["leverage"]
-        b=tier_for(brackets,p["symbol"],bar["close_time_ms"],n)
+        b=tier_for(brackets,p["symbol"],t,n)
         maintenance+=max(n*b["maint_margin_ratio"]-b["cum"],0.0)
     return {"equity":cash+upnl,"upnl":upnl,"maintenance":maintenance,
             "initial_margin":initial,"gross_notional":notional,
@@ -139,13 +141,18 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
              funding_status):
     selected=sorted(rows,key=lambda r:(int(r["entry_time_ms"]),-r["probability"],r["symbol"],r["side"]))
     # Need complete mark coverage for each held bar; fail closed rather than forward-fill.
-    timeline=set()
-    for r in selected:
-        s,e=int(r["entry_time_ms"]),int(r["exit_time_ms"])
-        for t in range(s-s%BAR_MS,e+1,BAR_MS): timeline.add(t)
-    timeline=sorted(timeline)
+    if not selected:
+        return {"ending_equity":float(starting_equity),"total_return_pct":0.0,
+                "liquidated":False,"trades_closed":0,"skipped":{},
+                "closed":[],"equity_curve":[],"funding_status":funding_status}
+    first=min(int(r["entry_time_ms"]) for r in selected)
+    last=max(int(r["exit_time_ms"])-(BAR_MS-1) for r in selected)
+    if first%BAR_MS or last%BAR_MS or last<first: raise ValueError("entry/exit timeline is not 15m aligned")
+    timeline=list(range(first,last+1,BAR_MS))
     entries=defaultdict(list); exits=defaultdict(list); fund=defaultdict(list)
-    for r in selected: entries[int(r["entry_time_ms"])].append(r); exits[int(r["exit_time_ms"])].append(r)
+    for r in selected:
+        entries[int(r["entry_time_ms"])].append(r)
+        exits[int(r["exit_time_ms"])-(BAR_MS-1)].append(r)
     for sym,events in funding.items():
         for t,rate in events:
             if t in timeline: fund[t].append((sym,rate))
@@ -218,8 +225,13 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
             already=entry_fee_cash.get(p["key"],0.0)+funding_cash.get(p["key"],0.0)
             cash+=total_net-already
             positions.remove(p)
-            closed.append({**p,"exit_time_ms":t,"exit_price":r["exit_fill"],"realized_pnl":total_net,
+            closed.append({**p,"exit_time_ms":int(r["exit_time_ms"]),"exit_price":r["exit_fill"],"realized_pnl":total_net,
                            "exit_reason":r.get("exit_reason","LABEL_EXIT"),"net_r":r["net_r"]})
+            if curve:
+                post=equity_state(cash,positions,marks,brackets,t,adverse=False) if positions else {
+                    "equity":cash,"upnl":0.0,"maintenance":0.0,"initial_margin":0.0,
+                    "gross_notional":0.0,"gross_leverage":0.0}
+                curve[-1].update(post); curve[-1]["cash"]=cash
     if positions and not liquidated:
         raise ValueError("simulation ended with open positions; mark coverage/exit processing incomplete")
     return {"ending_equity":cash,"total_return_pct":(cash/starting_equity-1)*100,
@@ -290,6 +302,14 @@ def main():
           funding_status=a.funding_status)
         curve=sim.pop("equity_curve"); closed=sim.pop("closed")
         sim["block_bootstrap"]=block_bootstrap(curve,a.bootstrap_reps,a.block_days)
+        if curve:
+            eq=[float(x["equity"]) for x in curve]
+            peaks=[]; peak=eq[0]
+            for value in eq:
+                peak=max(peak,value); peaks.append(peak)
+            sim["max_drawdown_pct"]=min((value/p-1 for value,p in zip(eq,peaks)),default=0.0)*100
+            sim["max_gross_leverage_observed"]=max((float(x.get("gross_leverage",0)) for x in curve),default=0.0)
+            sim["max_maintenance_to_equity_pct"]=max((float(x.get("maintenance",0))/float(x["equity"])*100 for x in curve if float(x["equity"])>0),default=0.0)
         report[name]=sim
         with (a.output_dir/f"{name}_equity_curve.csv").open("w",newline="",encoding="utf-8") as f:
             w=csv.DictWriter(f,fieldnames=sorted({k for row in curve for k in row}));w.writeheader();w.writerows(curve)
