@@ -128,13 +128,13 @@ def tier_for(brackets, symbol, t, notional):
     if len(matches)!=1: raise ValueError(f"expected exactly one effective maintenance tier for {symbol} at {t}, notional={notional}; found {len(matches)}")
     return matches[0]
 
-def equity_state(cash, positions, marks, brackets, t, adverse=False):
+def equity_state(cash, positions, marks, brackets, t, adverse=False, price_field=None):
     upnl=0.0; maintenance=0.0; notional=0.0; initial=0.0
     for p in positions:
         bar=marks[p["symbol"]].get(t)
         if bar is None: raise ValueError(f"missing mark candle for open position {p['symbol']} at {t}")
-        if adverse:
-            price=bar["low"] if p["side"]=="LONG" else bar["high"]
+        if price_field=="open": price=bar["open"]
+        elif adverse: price=bar["low"] if p["side"]=="LONG" else bar["high"]
         else: price=bar["close"]
         direction=1 if p["side"]=="LONG" else -1
         upnl += direction*p["qty"]*(price-p["entry_fill"])
@@ -199,12 +199,12 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
                 positions=[]; liquidated=True
                 curve.append({"time_ms":t,"equity":cash,"cash":cash,"upnl":0.0,"maintenance":0.0,"initial_margin":0.0,"gross_notional":0.0,"gross_leverage":0.0})
                 break
-        # Enter signals at bar open, sorted by score; exits at same timestamp already handled by previous exit loop below.
+        # Enter signals at the bar open; a label exit is realized at that candle's close.
         for r in entries.get(t,[]):
             if liquidated: break
             if len(positions)>=max_open: skipped["max_open"]+=1; continue
             if sum(p["symbol"]==r["symbol"] for p in positions)>=max_per_symbol: skipped["symbol_limit"]+=1; continue
-            state=equity_state(cash,positions,marks,brackets,t,adverse=False) if positions else {"equity":cash,"initial_margin":0.0,"gross_notional":0.0}
+            state=equity_state(cash,positions,marks,brackets,t,adverse=False,price_field="open") if positions else {"equity":cash,"initial_margin":0.0,"gross_notional":0.0}
             if state["equity"]<=0: skipped["nonpositive_equity"]+=1; continue
             risk_cash=state["equity"]*risk_fraction
             stop_distance=1.5*r["atr"]
@@ -233,6 +233,22 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
                 amount=-direction*qty*fund_mark*fund_rate
                 cash+=amount; funding_cash[key]=funding_cash.get(key,0.0)+amount
                 funding_count[key]+=1
+        # Stress the new entries against this bar's adverse mark extremes before close MTM.
+        if positions:
+            state=equity_state(cash,positions,marks,brackets,t,adverse=True)
+            if state["equity"]<=state["maintenance"]:
+                for p in list(positions):
+                    bar=marks[p["symbol"]][t]; price=bar["low"] if p["side"]=="LONG" else bar["high"]
+                    direction=1 if p["side"]=="LONG" else -1
+                    gross=direction*p["qty"]*(price-p["entry_fill"])
+                    fee=abs(p["qty"]*price)*liquidation_fee_bps/10000
+                    cash+=gross-fee
+                    closed.append({**p,"exit_time_ms":t,"exit_price":price,"realized_pnl":gross-fee,
+                                   "exit_reason":"ENTRY_BAR_MAINTENANCE_BREACH","liquidation_fee":fee})
+                positions=[]; liquidated=True
+                curve.append({"time_ms":t,"equity":cash,"cash":cash,"upnl":0.0,"maintenance":0.0,
+                              "initial_margin":0.0,"gross_notional":0.0,"gross_leverage":0.0})
+                break
         # Update mark-to-market at the candle close. Exact mark candle is required for each open leg.
         if positions:
             state=equity_state(cash,positions,marks,brackets,t,adverse=False)
