@@ -12,6 +12,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 BAR_MS = 900_000
+DEV_START_MS = int(datetime(2023, 11, 1, tzinfo=timezone.utc).timestamp() * 1000)
 DEV_END_MS = int(datetime(2026, 5, 1, tzinfo=timezone.utc).timestamp() * 1000)
 KEY = ("symbol", "side", "signal_time_ms")
 
@@ -31,11 +32,13 @@ def bool_value(v):
 
 def load_joined(predictions_csv, labels_csv):
     predictions=read_csv(predictions_csv); labels=read_csv(labels_csv)
+    required={"symbol","side","signal_time_ms","entry_time_ms","exit_time_ms","net_r","probability","selected","fold"}
+    if predictions and not required.issubset(predictions[0]): raise ValueError(f"prediction CSV requires {sorted(required)}")
     pmap={}
     for r in predictions:
         key=(r["symbol"].upper(),r["side"].upper(),int(r["signal_time_ms"]))
         if key in pmap: raise ValueError(f"duplicate prediction key {key}")
-        if key[2] >= DEV_END_MS: raise ValueError("prediction reaches locked May-Oct 2026 holdout")
+        if key[2] < DEV_START_MS or key[2] >= DEV_END_MS: raise ValueError("prediction outside frozen Nov 2023-Apr 2026 development window or reaches locked holdout")
         probability=num(r,"probability")
         if not 0<=probability<=1: raise ValueError("probability outside [0,1]")
         pmap[key]={**r,"symbol":key[0],"side":key[1],"signal_time_ms":key[2],
@@ -72,8 +75,10 @@ def load_marks(manifest_path):
     marks={}
     for item in manifest.get("symbols",[]):
         symbol=item["symbol"].upper()
+        mark_path=Path(item["mark_csv"])
+        if not mark_path.is_absolute(): mark_path=Path(manifest_path).resolve().parent/mark_path
         if symbol in marks: raise ValueError(f"duplicate mark manifest symbol {symbol}")
-        rows=read_csv(item["mark_csv"])
+        rows=read_csv(mark_path)
         data={}
         required={"open_time_ms","close_time_ms","mark_open","mark_high","mark_low","mark_close"}
         for row in rows:
@@ -91,9 +96,14 @@ def load_funding(path):
     rows=read_csv(path); out=defaultdict(list)
     required={"symbol","funding_time_ms","funding_rate"}
     if rows and not required.issubset(rows[0]): raise ValueError(f"funding CSV requires {sorted(required)}")
+    seen=set()
     for r in rows:
         t=int(r["funding_time_ms"]); rate=num(r,"funding_rate")
-        out[r["symbol"].upper()].append((t,rate))
+        if t%BAR_MS: raise ValueError(f"funding timestamp must align to 15m UTC open: {t}")
+        key=(r["symbol"].upper(),t)
+        if key in seen: raise ValueError(f"duplicate funding settlement {key}")
+        seen.add(key)
+        out[key[0]].append((t,rate))
     for s in out: out[s].sort()
     return out
 
@@ -150,6 +160,8 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
     if first%BAR_MS or last%BAR_MS or last<first: raise ValueError("entry/exit timeline is not 15m aligned")
     timeline=list(range(first,last+1,BAR_MS))
     entries=defaultdict(list); exits=defaultdict(list); fund=defaultdict(list)
+    curve=[{"time_ms":first-BAR_MS,"equity":float(starting_equity),"cash":float(starting_equity),
+            "upnl":0.0,"maintenance":0.0,"initial_margin":0.0,"gross_notional":0.0,"gross_leverage":0.0}]
     for r in selected:
         entries[int(r["entry_time_ms"])].append(r)
         exits[int(r["exit_time_ms"])-(BAR_MS-1)].append(r)
@@ -161,17 +173,18 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
     for t in timeline:
         # Funding settlement at its timestamp using the mark open (no future candle close).
         for sym,rate in fund.get(t,[]):
+            active=[p for p in positions if p["symbol"]==sym]
+            if not active: continue
             bar=marks.get(sym,{}).get(t)
             if bar is None: raise ValueError(f"funding event has no matching mark candle {sym} {t}")
-            for p in positions:
-                if p["symbol"]==sym:
-                    direction=1 if p["side"]=="LONG" else -1
-                    exit_open=int(p["exit_time_ms"])-(BAR_MS-1)
-                    reason=str(p.get("exit_reason","")).lower()
-                    if t==exit_open and reason in ("stop_loss","take_profit"): continue
-                    amount=-direction*p["qty"]*bar["open"]*rate
-                    cash+=amount; funding_cash[p["key"]]=funding_cash.get(p["key"],0.0)+amount
-                    funding_count[p["key"]]+=1
+            for p in active:
+                direction=1 if p["side"]=="LONG" else -1
+                exit_open=int(p["exit_time_ms"])-(BAR_MS-1)
+                reason=str(p.get("exit_reason","")).lower()
+                if t==exit_open and reason in ("stop_loss","take_profit"): continue
+                amount=-direction*p["qty"]*bar["open"]*rate
+                cash+=amount; funding_cash[p["key"]]=funding_cash.get(p["key"],0.0)+amount
+                funding_count[p["key"]]+=1
         # Close label-defined exits after funding and mark risk checks at this candle.
         if positions:
             state=equity_state(cash,positions,marks,brackets,t,adverse=True)
