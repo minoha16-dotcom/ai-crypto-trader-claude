@@ -94,16 +94,16 @@ def load_marks(manifest_path):
 
 def load_funding(path):
     rows=read_csv(path); out=defaultdict(list)
-    required={"symbol","funding_time_ms","funding_rate"}
+    required={"symbol","funding_time_ms","funding_rate","mark_price"}
     if rows and not required.issubset(rows[0]): raise ValueError(f"funding CSV requires {sorted(required)}")
     seen=set()
     for r in rows:
-        t=int(r["funding_time_ms"]); rate=num(r,"funding_rate")
+        t=int(r["funding_time_ms"]); rate=num(r,"funding_rate"); mark_price=num(r,"mark_price",positive=True)
         if t%BAR_MS: raise ValueError(f"funding timestamp must align to 15m UTC open: {t}")
         key=(r["symbol"].upper(),t)
         if key in seen: raise ValueError(f"duplicate funding settlement {key}")
         seen.add(key)
-        out[key[0]].append((t,rate))
+        out[key[0]].append((t,rate,mark_price))
     for s in out: out[s].sort()
     return out
 
@@ -166,23 +166,21 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
         entries[int(r["entry_time_ms"])].append(r)
         exits[int(r["exit_time_ms"])-(BAR_MS-1)].append(r)
     for sym,events in funding.items():
-        for t,rate in events:
-            if t in timeline: fund[t].append((sym,rate))
-    cash=float(starting_equity); positions=[]; closed=[]; curve=[]; skipped=defaultdict(int); liquidated=False
+        for t,rate,mark_price in events:
+            if t in timeline: fund[t].append((sym,rate,mark_price))
+    cash=float(starting_equity); positions=[]; closed=[]; skipped=defaultdict(int); liquidated=False
     entry_fee_cash={}; funding_cash={}; funding_count=defaultdict(int)
     for t in timeline:
         # Funding settlement at its timestamp using the mark open (no future candle close).
-        for sym,rate in fund.get(t,[]):
+        for sym,rate,settlement_mark in fund.get(t,[]):
             active=[p for p in positions if p["symbol"]==sym]
             if not active: continue
-            bar=marks.get(sym,{}).get(t)
-            if bar is None: raise ValueError(f"funding event has no matching mark candle {sym} {t}")
             for p in active:
                 direction=1 if p["side"]=="LONG" else -1
                 exit_open=int(p["exit_time_ms"])-(BAR_MS-1)
                 reason=str(p.get("exit_reason","")).lower()
                 if t==exit_open and reason in ("stop_loss","take_profit"): continue
-                amount=-direction*p["qty"]*bar["open"]*rate
+                amount=-direction*p["qty"]*settlement_mark*rate
                 cash+=amount; funding_cash[p["key"]]=funding_cash.get(p["key"],0.0)+amount
                 funding_count[p["key"]]+=1
         # Close label-defined exits after funding and mark risk checks at this candle.
@@ -225,6 +223,16 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
             funding_cash[key]=0.0
             positions.append({**r,"key":key,"qty":qty,"risk_cash":risk_cash,"leverage":leverage,
                 "notional_at_entry":notional,"entry_fee_cash":-fee,"funding_cash":0.0})
+            # The frozen label includes settlement at entry_time_ms; apply that timestamp to the new leg too.
+            for fund_symbol,fund_rate,fund_mark in fund.get(t,[]):
+                if fund_symbol!=r["symbol"]: continue
+                exit_open=int(r["exit_time_ms"])-(BAR_MS-1)
+                reason=str(r.get("exit_reason","")).lower()
+                if t==exit_open and reason in ("stop_loss","take_profit"): continue
+                direction=1 if r["side"]=="LONG" else -1
+                amount=-direction*qty*fund_mark*fund_rate
+                cash+=amount; funding_cash[key]=funding_cash.get(key,0.0)+amount
+                funding_count[key]+=1
         # Update mark-to-market at the candle close. Exact mark candle is required for each open leg.
         if positions:
             state=equity_state(cash,positions,marks,brackets,t,adverse=False)
@@ -249,6 +257,9 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
             if p is None: continue
             if funding_count[p["key"]] != int(r["funding_events_applied"]):
                 raise ValueError(f"funding event count mismatch for {p['key']}: simulated={funding_count[p['key']]} label={r['funding_events_applied']}")
+            simulated_funding_per_unit=funding_cash.get(p["key"],0.0)/p["qty"]
+            if not math.isclose(simulated_funding_per_unit,float(r["funding_cashflow_per_unit"]),rel_tol=0,abs_tol=1e-8):
+                raise ValueError(f"funding cashflow mismatch for {p['key']}: simulated={simulated_funding_per_unit} label={r['funding_cashflow_per_unit']}")
             total_net=r["net_r"]*p["risk_cash"]
             already=entry_fee_cash.get(p["key"],0.0)+funding_cash.get(p["key"],0.0)
             cash+=total_net-already
