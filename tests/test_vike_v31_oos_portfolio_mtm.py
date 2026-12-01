@@ -25,7 +25,8 @@ def candle(t, o=100,h=101,l=99,c=100):
     return {"open":o,"high":h,"low":l,"close":c,"close_time_ms":t+BAR_MS-1}
 
 def simulate_rows(rows, marks, funding=None, *, risk=.01, max_open=4):
-    return simulate(rows,marks,funding or defaultdict(list),{"BTCUSDT":[tier()]},
+    return simulate(rows,marks,funding or defaultdict(list),
+      {"BTCUSDT":[tier()],"ETHUSDT":[tier()]},
       starting_equity=10000,risk_fraction=risk,leverage=5,max_open=max_open,
       max_per_symbol=1,max_portfolio_risk=.02,max_gross_leverage=3,
       max_margin_utilization=.8,liquidation_fee_bps=10,
@@ -63,9 +64,7 @@ def test_funding_settlement_is_applied_at_timestamp_then_reconciled_to_label_net
     assert result["closed"][0]["realized_pnl"]==pytest.approx(25)
 
 def test_portfolio_limits_skip_later_same_timestamp_signal():
-    a=row(); b=row(symbol="ETHUSDT")
-    b["probability"]=.7
-    # Test the max-open limit; both have the same entry timestamp and only one slot.
+    a=row(); b=row(symbol="ETHUSDT"); b["probability"]=.7
     result=simulate_rows([a,b],{"BTCUSDT":{0:candle(0,c=100)},
        "ETHUSDT":{0:candle(0,c=100)}},max_open=1)
     assert result["trades_closed"]==1
@@ -75,8 +74,8 @@ def test_loader_rejects_locked_holdout_prediction(tmp_path:Path):
     pred=tmp_path/"pred.csv"; labels=tmp_path/"labels.csv"
     with pred.open("w",newline="") as f:
         w=csv.DictWriter(f,fieldnames=["symbol","side","signal_time_ms","entry_time_ms","exit_time_ms","net_r","probability","selected","fold"])
-        w.writeheader(); w.writerow({"symbol":"BTCUSDT","side":"LONG","signal_time_ms":1777593599999,
-          "entry_time_ms":1777593600000,"exit_time_ms":1777594499999,"net_r":1,"probability":.8,"selected":"true","fold":"fold_3"})
+        w.writeheader(); w.writerow({"symbol":"BTCUSDT","side":"LONG","signal_time_ms":1777593600000,
+          "entry_time_ms":1777593600001,"exit_time_ms":1777594499999,"net_r":1,"probability":.8,"selected":"true","fold":"fold_3"})
     labels.write_text("",encoding="utf-8")
     with pytest.raises(ValueError,match="locked May-Oct 2026 holdout"):
         load_joined(pred,labels)
