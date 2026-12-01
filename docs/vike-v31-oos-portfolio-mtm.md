@@ -7,7 +7,7 @@ This runner extends the existing OOS prediction file into a restartable, portfol
 1. oos_predictions.csv from scripts/vike_direction_aligned_research.py.
 2. The matching funding-aware labels.csv from scripts/vike_v31_price_only_labels.py.
 3. A mark-price manifest with a symbols array. Each item has symbol and mark_csv (path to a normalized CSV).
-4. A funding settlement CSV with symbol,funding_time_ms,funding_rate.
+4. A funding settlement CSV with symbol,funding_time_ms,funding_rate,mark_price. mark_price must be the settlement mark price from the archived funding record.
 5. A point-in-time maintenance bracket manifest with a symbols array. Each symbol has brackets containing notional_floor,notional_cap,maint_margin_ratio,cum,effective_start_ms,effective_end_ms.
 
 Prediction rows are joined to labels by (symbol, side, signal_time_ms). Entry/exit timestamps and net R must match within tolerance. The runner fails closed on missing labels, duplicate keys, malformed timestamps, absent mark candles, or missing dated tiers.
@@ -33,7 +33,7 @@ At every mark bar, exactly one tier must match both the current notional and eff
 - Quantity is risk cash divided by the frozen label R distance (1.5 * ATR).
 - Risk cash is a fixed fraction of current portfolio equity at entry.
 - Entry fee is deducted at entry; mark-price UPNL is calculated on every available 15-minute candle.
-- Funding settlements are applied at their timestamp using the mark candle open, before new entries. Funding on the exit candle is excluded for stop/target exits, consistent with the label policy; time exits include it through the close.
+- Funding settlements are applied at their timestamp using the archived settlement mark_price (not a later candle close). The model reconciles applied funding cashflow and event count against each label. Funding on the exit candle is excluded for stop/target exits, consistent with the label policy; time exits include it through the close.
 - At label exit, realized PnL is reconciled to net_r * risk_cash so fees, slippage, and label funding are not double-counted.
 - Cross-account maintenance is approximated as the sum of max(notional * MMR - cum, 0) across open positions. If the adverse candle extreme breaches maintenance, all open positions are stress-closed at their adverse extremes plus the configured liquidation fee.
 - Position constraints include max open positions, max positions per symbol, aggregate open R risk, gross leverage, and initial-margin utilization.
