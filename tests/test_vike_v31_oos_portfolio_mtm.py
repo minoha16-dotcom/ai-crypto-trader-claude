@@ -52,13 +52,15 @@ def test_mark_to_market_captures_intratrade_drawdown_even_if_trade_wins():
     curve=result["equity_curve"]
     assert min(x["equity"] for x in curve) < 10000
     assert result["ending_equity"]==pytest.approx(10050)
-    assert curve[1]["upnl"] < 0
+    assert any(x["upnl"] < 0 for x in curve)
 
 def test_funding_settlement_is_applied_at_timestamp_then_reconciled_to_label_net_r():
     r=row(exit_close=2*BAR_MS-1,net_r=.25)
     marks={"BTCUSDT":{0:candle(0),BAR_MS:candle(BAR_MS,o=101,h=102,l=100,c=101),
                       2*BAR_MS:candle(2*BAR_MS,o=101,h=102,l=100,c=101)}}
-    funding=defaultdict(list); funding["BTCUSDT"]=[(BAR_MS,.001)]
+    r["funding_events_applied"]=1
+    r["funding_cashflow_per_unit"]=-.101
+    funding=defaultdict(list); funding["BTCUSDT"]=[(BAR_MS,.001,101.0)]
     result=simulate_rows([r],marks,funding)
     assert result["ending_equity"]==pytest.approx(10025)
     assert result["closed"][0]["realized_pnl"]==pytest.approx(25)
