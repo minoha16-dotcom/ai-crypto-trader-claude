@@ -157,7 +157,7 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
         for t,rate in events:
             if t in timeline: fund[t].append((sym,rate))
     cash=float(starting_equity); positions=[]; closed=[]; curve=[]; skipped=defaultdict(int); liquidated=False
-    entry_fee_cash={}; funding_cash={}
+    entry_fee_cash={}; funding_cash={}; funding_count=defaultdict(int)
     for t in timeline:
         # Funding settlement at its timestamp using the mark open (no future candle close).
         for sym,rate in fund.get(t,[]):
@@ -166,8 +166,12 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
             for p in positions:
                 if p["symbol"]==sym:
                     direction=1 if p["side"]=="LONG" else -1
+                    exit_open=int(p["exit_time_ms"])-(BAR_MS-1)
+                    reason=str(p.get("exit_reason","")).lower()
+                    if t==exit_open and reason in ("stop_loss","take_profit"): continue
                     amount=-direction*p["qty"]*bar["open"]*rate
                     cash+=amount; funding_cash[p["key"]]=funding_cash.get(p["key"],0.0)+amount
+                    funding_count[p["key"]]+=1
         # Close label-defined exits after funding and mark risk checks at this candle.
         if positions:
             state=equity_state(cash,positions,marks,brackets,t,adverse=True)
@@ -211,9 +215,18 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
         # Update mark-to-market at the candle close. Exact mark candle is required for each open leg.
         if positions:
             state=equity_state(cash,positions,marks,brackets,t,adverse=False)
-            if state["equity"]<=0: 
-                liquidated=True
-                curve.append({"time_ms":t,**state})
+            if state["equity"]<=0:
+                for p in list(positions):
+                    bar=marks[p["symbol"]][t]; price=bar["low"] if p["side"]=="LONG" else bar["high"]
+                    direction=1 if p["side"]=="LONG" else -1
+                    gross=direction*p["qty"]*(price-p["entry_fill"])
+                    fee=abs(p["qty"]*price)*liquidation_fee_bps/10000
+                    cash+=gross-fee
+                    closed.append({**p,"exit_time_ms":t,"exit_price":price,"realized_pnl":gross-fee,
+                                   "exit_reason":"EQUITY_NONPOSITIVE_STRESS_LIQUIDATION","liquidation_fee":fee})
+                positions=[]; liquidated=True
+                curve.append({"time_ms":t,"equity":cash,"cash":cash,"upnl":0.0,"maintenance":0.0,
+                              "initial_margin":0.0,"gross_notional":0.0,"gross_leverage":0.0})
                 break
             curve.append({"time_ms":t,**state,"cash":cash})
         else:
@@ -221,6 +234,8 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
         for r in exits.get(t,[]):
             p=next((x for x in positions if x["key"]==(r["symbol"],r["side"],int(r["signal_time_ms"]))),None)
             if p is None: continue
+            if funding_count[p["key"]] != int(r["funding_events_applied"]):
+                raise ValueError(f"funding event count mismatch for {p['key']}: simulated={funding_count[p['key']]} label={r['funding_events_applied']}")
             total_net=r["net_r"]*p["risk_cash"]
             already=entry_fee_cash.get(p["key"],0.0)+funding_cash.get(p["key"],0.0)
             cash+=total_net-already
@@ -242,7 +257,7 @@ def block_bootstrap(curve,reps=2000,block_days=28,seed=20261201):
     # Sample contiguous 15m equity-return blocks, preserving short-range dependence.
     points=sorted({int(x["time_ms"])//BAR_MS:x["equity"] for x in curve}.items())
     if len(points)<block_days*24*4: return {"status":"INSUFFICIENT_MARK_BARS","n_bars":len(points)}
-    vals=np_returns=[0.0]
+    np_returns=[0.0]
     for i in range(1,len(points)):
         prev=points[i-1][1]; curr=points[i][1]
         np_returns.append(curr/prev-1 if prev>0 else -1.0)
