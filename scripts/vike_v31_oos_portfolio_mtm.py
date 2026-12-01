@@ -160,7 +160,7 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
     if first%BAR_MS or last%BAR_MS or last<first: raise ValueError("entry/exit timeline is not 15m aligned")
     timeline=list(range(first,last+1,BAR_MS))
     entries=defaultdict(list); exits=defaultdict(list); fund=defaultdict(list)
-    curve=[{"time_ms":first-BAR_MS,"equity":float(starting_equity),"cash":float(starting_equity),
+    curve=[{"time_ms":first-BAR_MS,"phase":"initial","equity":float(starting_equity),"cash":float(starting_equity),
             "upnl":0.0,"maintenance":0.0,"initial_margin":0.0,"gross_notional":0.0,"gross_leverage":0.0}]
     for r in selected:
         entries[int(r["entry_time_ms"])].append(r)
@@ -197,7 +197,7 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
                     closed.append({**p,"exit_time_ms":t,"exit_price":price,"realized_pnl":gross-fee,
                                    "exit_reason":"PORTFOLIO_MAINTENANCE_BREACH","liquidation_fee":fee})
                 positions=[]; liquidated=True
-                curve.append({"time_ms":t,"equity":cash,"cash":cash,"upnl":0.0,"maintenance":0.0,"initial_margin":0.0,"gross_notional":0.0,"gross_leverage":0.0})
+                curve.append({"time_ms":t,"phase":"liquidation","equity":cash,"cash":cash,"upnl":0.0,"maintenance":0.0,"initial_margin":0.0,"gross_notional":0.0,"gross_leverage":0.0})
                 break
         # Enter signals at the bar open; a label exit is realized at that candle's close.
         for r in entries.get(t,[]):
@@ -246,7 +246,7 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
                     closed.append({**p,"exit_time_ms":t,"exit_price":price,"realized_pnl":gross-fee,
                                    "exit_reason":"ENTRY_BAR_MAINTENANCE_BREACH","liquidation_fee":fee})
                 positions=[]; liquidated=True
-                curve.append({"time_ms":t,"equity":cash,"cash":cash,"upnl":0.0,"maintenance":0.0,
+                curve.append({"time_ms":t,"phase":"liquidation","equity":cash,"cash":cash,"upnl":0.0,"maintenance":0.0,
                               "initial_margin":0.0,"gross_notional":0.0,"gross_leverage":0.0})
                 break
         # Update mark-to-market at the candle close. Exact mark candle is required for each open leg.
@@ -265,9 +265,9 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
                 curve.append({"time_ms":t,"equity":cash,"cash":cash,"upnl":0.0,"maintenance":0.0,
                               "initial_margin":0.0,"gross_notional":0.0,"gross_leverage":0.0})
                 break
-            curve.append({"time_ms":t,**state,"cash":cash})
+            curve.append({"time_ms":t,"phase":"mark_close",**state,"cash":cash})
         else:
-            curve.append({"time_ms":t,"equity":cash,"cash":cash,"upnl":0.0,"maintenance":0.0,"initial_margin":0.0,"gross_notional":0.0,"gross_leverage":0.0})
+            curve.append({"time_ms":t,"phase":"mark_close","equity":cash,"cash":cash,"upnl":0.0,"maintenance":0.0,"initial_margin":0.0,"gross_notional":0.0,"gross_leverage":0.0})
         for r in exits.get(t,[]):
             p=next((x for x in positions if x["key"]==(r["symbol"],r["side"],int(r["signal_time_ms"]))),None)
             if p is None: continue
@@ -286,7 +286,7 @@ def simulate(rows, marks, funding, brackets, *, starting_equity, risk_fraction,
                 post=equity_state(cash,positions,marks,brackets,t,adverse=False) if positions else {
                     "equity":cash,"upnl":0.0,"maintenance":0.0,"initial_margin":0.0,
                     "gross_notional":0.0,"gross_leverage":0.0}
-                curve[-1].update(post); curve[-1]["cash"]=cash
+                curve.append({"time_ms":t,"phase":"post_exit",**post,"cash":cash})
     if positions and not liquidated:
         raise ValueError("simulation ended with open positions; mark coverage/exit processing incomplete")
     return {"ending_equity":cash,"total_return_pct":(cash/starting_equity-1)*100,
