@@ -60,6 +60,7 @@ def test_funding_settlement_is_applied_at_timestamp_then_reconciled_to_label_net
                       2*BAR_MS:candle(2*BAR_MS,o=101,h=102,l=100,c=101)}}
     r["funding_events_applied"]=1
     r["funding_cashflow_per_unit"]=-.101
+    r["exit_reason"]="time_exit"
     funding=defaultdict(list); funding["BTCUSDT"]=[(BAR_MS,.001,101.0)]
     result=simulate_rows([r],marks,funding)
     assert result["ending_equity"]==pytest.approx(10025)
@@ -79,5 +80,5 @@ def test_loader_rejects_locked_holdout_prediction(tmp_path:Path):
         w.writeheader(); w.writerow({"symbol":"BTCUSDT","side":"LONG","signal_time_ms":1777593600000,
           "entry_time_ms":1777593600001,"exit_time_ms":1777594499999,"net_r":1,"probability":.8,"selected":"true","fold":"fold_3"})
     labels.write_text("",encoding="utf-8")
-    with pytest.raises(ValueError,match="locked May-Oct 2026 holdout"):
+    with pytest.raises(ValueError,match="locked holdout"):
         load_joined(pred,labels)
