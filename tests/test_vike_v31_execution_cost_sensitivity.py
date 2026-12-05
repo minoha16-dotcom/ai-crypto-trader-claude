@@ -116,9 +116,9 @@ def test_rejects_exit_into_locked_holdout(tmp_path: Path):
     rows = [
         {
             "symbol": "BTCUSDT", "side": "LONG",
-            "signal_time_ms": HOLDOUT_START_MS - BAR_MS - 1,
-            "entry_time_ms": HOLDOUT_START_MS - BAR_MS,
-            "exit_time_ms": HOLDOUT_START_MS,
+            "signal_time_ms": HOLDOUT_START_MS - 1,
+            "entry_time_ms": HOLDOUT_START_MS,
+            "exit_time_ms": HOLDOUT_START_MS + BAR_MS - 1,
             "label_status": "LABELED_FUNDING_AWARE",
             "gross_pnl_per_unit": 30, "entry_fee_per_unit": 5,
             "exit_fee_per_unit": 5, "funding_cashflow_per_unit": 1.5,
