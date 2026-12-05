@@ -1,0 +1,36 @@
+name: Vike V3.1 MLflow Tracking Adapter Tests
+
+on:
+  push:
+    branches:
+      - feat/vike-v31-mlflow-experiment-tracking
+    paths:
+      - "scripts/vike_v31_mlflow_tracking.py"
+      - "tests/test_vike_v31_mlflow_tracking.py"
+      - ".github/workflows/vike-v31-mlflow-tracking-tests.yml"
+  pull_request:
+    branches:
+      - feat/vike-v31-oos-portfolio-margin-mtm
+    paths:
+      - "scripts/vike_v31_mlflow_tracking.py"
+      - "tests/test_vike_v31_mlflow_tracking.py"
+      - ".github/workflows/vike-v31-mlflow-tracking-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  mlflow-adapter-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: python -m pip install -r requirements-test.txt
+      - name: Compile tracking adapter
+        run: python -m py_compile scripts/vike_v31_mlflow_tracking.py
+      - name: Run tracking adapter tests
+        run: python -m pytest -q tests/test_vike_v31_mlflow_tracking.py
