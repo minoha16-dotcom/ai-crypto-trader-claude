@@ -117,6 +117,15 @@ def init_db():
             signal_time_ms BIGINT NOT NULL, probability DOUBLE PRECISION NOT NULL,
             features_sha256 TEXT NOT NULL, payload TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS vike_shadow_observations(
+            id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+            event_key TEXT NOT NULL UNIQUE, symbol TEXT NOT NULL, side TEXT NOT NULL,
+            timeframe TEXT NOT NULL, signal_time_ms BIGINT NOT NULL,
+            technical_score DOUBLE PRECISION NOT NULL, features_sha256 TEXT NOT NULL,
+            model_probability DOUBLE PRECISION, model_version TEXT, artifact_sha256 TEXT,
+            observation_status TEXT NOT NULL DEFAULT 'OBSERVED',
+            outcome_status TEXT NOT NULL DEFAULT 'PENDING', payload TEXT NOT NULL
+        );
         """
     else:
         schema = """
@@ -153,6 +162,15 @@ def init_db():
             symbol TEXT NOT NULL, side TEXT NOT NULL, timeframe TEXT NOT NULL,
             signal_time_ms INTEGER NOT NULL, probability REAL NOT NULL,
             features_sha256 TEXT NOT NULL, payload TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS vike_shadow_observations(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            event_key TEXT NOT NULL UNIQUE, symbol TEXT NOT NULL, side TEXT NOT NULL,
+            timeframe TEXT NOT NULL, signal_time_ms INTEGER NOT NULL,
+            technical_score REAL NOT NULL, features_sha256 TEXT NOT NULL,
+            model_probability REAL, model_version TEXT, artifact_sha256 TEXT,
+            observation_status TEXT NOT NULL DEFAULT 'OBSERVED',
+            outcome_status TEXT NOT NULL DEFAULT 'PENDING', payload TEXT NOT NULL
         );
         """
     with connect() as db:
@@ -207,6 +225,8 @@ def init_db():
         db.execute("CREATE INDEX IF NOT EXISTS idx_signals_archived_id ON signals(archived_at, id)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_ml_shadow_created_id ON ml_shadow_predictions(created_at, id)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_ml_shadow_symbol_side_time ON ml_shadow_predictions(symbol, side, signal_time_ms)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_vike_shadow_time ON vike_shadow_observations(signal_time_ms, id)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_vike_shadow_symbol_side ON vike_shadow_observations(symbol, side, signal_time_ms)")
 
 
 def archive_expired_signals(retention_days=None):

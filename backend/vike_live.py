@@ -190,3 +190,41 @@ async def scan_vike_candidates(symbols: list[str] | None = None) -> list[dict]:
         else:
             output.append(result)
     return output
+
+def technical_rank_score(candidate: dict) -> dict:
+    """Transparent rule-based ordering score; not a probability or profitability estimate."""
+    raw = candidate.get("raw_features")
+    side = str(candidate.get("side", "")).upper()
+    if not isinstance(raw, dict) or side not in ("LONG", "SHORT"):
+        raise VikeMarketDataError("candidate is missing valid direction-aligned ranking inputs")
+    try:
+        sign = 1.0 if side == "LONG" else -1.0
+        momentum = [float(raw[name]) * sign for name in ("ret_1", "ret_4", "ret_16")]
+        higher_timeframe = [
+            float(raw[name]) * sign
+            for name in ("htf_1h_ret_1", "htf_1h_ret_4", "htf_4h_ret_1", "htf_4h_ret_4")
+        ]
+        volume_ratio = float(raw["volume_ratio"])
+        channel_position = float(raw["channel_position"])
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise VikeMarketDataError("candidate ranking inputs are invalid") from exc
+    values = momentum + higher_timeframe + [volume_ratio, channel_position]
+    if not all(math.isfinite(value) for value in values) or volume_ratio < 0:
+        raise VikeMarketDataError("candidate ranking inputs must be finite and nonnegative where required")
+    momentum_points = 30.0 * sum(1.0 if value > 0 else 0.0 for value in momentum) / 3.0
+    htf_points = 40.0 * sum(1.0 if value > 0 else 0.0 for value in higher_timeframe) / 4.0
+    volume_points = 20.0 * min(volume_ratio / 2.0, 1.0)
+    breakout_distance = channel_position - 1.0 if sign > 0 else -channel_position
+    breakout_points = 10.0 * min(max(breakout_distance, 0.0) / 0.5, 1.0)
+    components = {
+        "directional_momentum": round(momentum_points, 2),
+        "higher_timeframe_alignment": round(htf_points, 2),
+        "relative_volume": round(volume_points, 2),
+        "breakout_extension": round(breakout_points, 2),
+    }
+    return {
+        "score": round(sum(components.values()), 2),
+        "components": components,
+        "policy": "TECHNICAL_HEURISTIC_V1_NOT_A_PROBABILITY",
+    }
+
