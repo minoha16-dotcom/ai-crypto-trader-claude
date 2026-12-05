@@ -1,0 +1,27 @@
+name: Vike V3.1 Phase 0.1 Cost Audit Tests
+
+on:
+  push:
+    branches:
+      - feat/vike-v31-phase01-cost-audit
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "scripts/vike_v31_execution_cost_audit.py"
+      - "tests/test_vike_v31_execution_cost_audit.py"
+      - "scripts/vike_v31_automated_strategy_research_phase0.py"
+      - ".github/workflows/vike-v31-phase0-1-cost-audit-tests.yml"
+
+jobs:
+  phase0-1-cost-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile cost audit
+        run: python -m py_compile scripts/vike_v31_execution_cost_audit.py
+      - name: Run cost audit tests
+        run: python -m pytest tests/test_vike_v31_execution_cost_audit.py -q
