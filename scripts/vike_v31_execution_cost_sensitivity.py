@@ -35,7 +35,7 @@ LABEL_SCOPE = "FUNDING_AWARE_PRICE_ONLY_NO_MARGIN_OR_LIQUIDATION"
 COST_MULTIPLIERS = (1.0, 1.5, 2.0, 3.0)
 REQUIRED = {
     "symbol", "side", "signal_time_ms", "entry_time_ms", "exit_time_ms",
-    "label_status", "label_scope", "gross_pnl_per_unit", "entry_fee_per_unit",
+    "label_status", "gross_pnl_per_unit", "entry_fee_per_unit",
     "exit_fee_per_unit", "funding_cashflow_per_unit", "atr", "net_r",
     "exit_reason",
 }
@@ -68,6 +68,83 @@ def _month(timestamp_ms: int) -> str:
     return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).strftime("%Y-%m")
 
 
+def _load_source_attestation(source: Path) -> dict:
+    """Validate the original Labels sidecars; scope is not a CSV column."""
+    report_path = source.parent / "research_report.json"
+    manifest_path = source.parent / "dataset_manifest.json"
+    if not report_path.is_file() or not manifest_path.is_file():
+        raise ValueError(
+            "labels source requires sibling research_report.json and dataset_manifest.json"
+        )
+
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("could not read Labels source attestation JSON") from exc
+
+    if not isinstance(report, dict) or not isinstance(manifest, dict):
+        raise ValueError("Labels source attestation files must contain JSON objects")
+
+    report_run = report.get("run_id")
+    manifest_run = manifest.get("run_id")
+    if not report_run or report_run != manifest_run:
+        raise ValueError("research_report.json and dataset_manifest.json run_id mismatch")
+
+    if report.get("label_scope") != LABEL_SCOPE or manifest.get("label_scope") != LABEL_SCOPE:
+        raise ValueError("source attestation label_scope mismatch")
+
+    if report.get("timeframe") != "15m":
+        raise ValueError("source report timeframe must be 15m")
+
+    safety_flags = {
+        "report.locked_holdout_months_accessed": report.get("locked_holdout_months_accessed"),
+        "report.raw_data_mutated": report.get("raw_data_mutated"),
+        "report.model_training_started": report.get("model_training_started"),
+        "manifest.locked_holdout_accessed": manifest.get("locked_holdout_accessed"),
+        "manifest.raw_data_mutated": manifest.get("raw_data_mutated"),
+        "manifest.model_training_started": manifest.get("model_training_started"),
+    }
+    unsafe = [name for name, value in safety_flags.items() if value is not False]
+    if unsafe:
+        raise ValueError(f"source attestation safety flags must all be false: {unsafe}")
+
+    if report.get("funding_local_csv_hashes_match") is not True:
+        raise ValueError("source report does not attest matching local funding CSV hashes")
+    if not manifest.get("funding_attestation_sha256"):
+        raise ValueError("dataset manifest is missing funding_attestation_sha256")
+
+    report_sources = report.get("source_file_hashes")
+    manifest_sources = manifest.get("source_file_hashes")
+    if not isinstance(report_sources, list) or not isinstance(manifest_sources, list):
+        raise ValueError("source_file_hashes must be arrays in both attestation files")
+    if report_sources != manifest_sources:
+        raise ValueError("research report and dataset manifest source_file_hashes mismatch")
+
+    event_count = report.get("event_count")
+    labeled_count = report.get("labeled_event_count")
+    if not isinstance(event_count, int) or event_count < 1:
+        raise ValueError("research report event_count must be a positive integer")
+    if not isinstance(labeled_count, int) or labeled_count < 1 or labeled_count > event_count:
+        raise ValueError("research report labeled_event_count is invalid")
+
+    return {
+        "source_run_id": report_run,
+        "source_label_scope": LABEL_SCOPE,
+        "source_timeframe": "15m",
+        "source_event_count_expected": event_count,
+        "source_labeled_count_expected": labeled_count,
+        "source_file_hash_count": len(report_sources),
+        "source_funding_attestation_sha256": manifest["funding_attestation_sha256"],
+        "source_funding_attestation_status": report.get("funding_attestation_status"),
+        "source_funding_completeness_status": report.get("funding_completeness_status"),
+        "research_report_sha256": _sha256(report_path),
+        "dataset_manifest_sha256": _sha256(manifest_path),
+        "source_report_name": report_path.name,
+        "source_manifest_name": manifest_path.name,
+    }
+
+
 def load_and_decompose(labels_csv: Path) -> tuple[list[dict], dict]:
     source = labels_csv.expanduser().resolve()
     if not source.is_file():
@@ -75,6 +152,7 @@ def load_and_decompose(labels_csv: Path) -> tuple[list[dict], dict]:
     if any(part.lower() == "raw-staging" for part in source.parts):
         raise ValueError("source labels must be in derived research output, not raw-staging")
 
+    attestation = _load_source_attestation(source)
     rows: list[dict] = []
     seen: set[tuple[str, str, int]] = set()
     skipped_non_funding = 0
@@ -102,8 +180,6 @@ def load_and_decompose(labels_csv: Path) -> tuple[list[dict], dict]:
                 raise ValueError(f"signal outside frozen development window at CSV line {line}")
             if entry_ms <= signal_ms or exit_ms <= entry_ms or exit_ms >= HOLDOUT_START_MS:
                 raise ValueError(f"invalid entry/exit or locked-holdout timestamp at CSV line {line}")
-            if raw.get("label_scope") != LABEL_SCOPE:
-                raise ValueError(f"unexpected funding-aware label scope at CSV line {line}")
             if signal_ms % BAR_MS != BAR_MS - 1:
                 raise ValueError(f"signal is not a closed 15m candle timestamp at CSV line {line}")
             if entry_ms != signal_ms + 1 or entry_ms % BAR_MS != 0:
@@ -147,10 +223,22 @@ def load_and_decompose(labels_csv: Path) -> tuple[list[dict], dict]:
                 "net_r": net_r,
             })
 
+    csv_event_count = len(rows) + skipped_non_funding
+    if csv_event_count != attestation["source_event_count_expected"]:
+        raise ValueError(
+            "labels CSV event count does not match research_report.json: "
+            f"csv={csv_event_count}, report={attestation['source_event_count_expected']}"
+        )
+    if len(rows) != attestation["source_labeled_count_expected"]:
+        raise ValueError(
+            "funding-aware CSV row count does not match research_report.json: "
+            f"csv={len(rows)}, report={attestation['source_labeled_count_expected']}"
+        )
     if not rows:
         raise ValueError("no LABELED_FUNDING_AWARE rows found")
     rows.sort(key=lambda row: (row["signal_time_ms"], row["symbol"], row["side"]))
     metadata = {
+        **attestation,
         "source_labels_sha256": _sha256(source),
         "source_labels_name": source.name,
         "source_labels_bytes": source.stat().st_size,
@@ -350,7 +438,12 @@ def run(args: argparse.Namespace) -> dict:
     report_json.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
     manifest = {
         "experiment_name": EXPERIMENT_NAME,
+        "source_run_id": metadata["source_run_id"],
         "source_labels_sha256": metadata["source_labels_sha256"],
+        "research_report_sha256": metadata["research_report_sha256"],
+        "dataset_manifest_sha256": metadata["dataset_manifest_sha256"],
+        "source_file_hash_count": metadata["source_file_hash_count"],
+        "source_funding_attestation_sha256": metadata["source_funding_attestation_sha256"],
         "research_script_sha256": report["source"]["research_script_sha256"],
         "source_label_scope": LABEL_SCOPE,
         "locked_holdout_accessed": False,
