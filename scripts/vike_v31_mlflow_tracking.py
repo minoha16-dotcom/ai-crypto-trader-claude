@@ -11,6 +11,7 @@ import csv
 import hashlib
 import json
 import math
+import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -271,12 +272,12 @@ def log_run(
             "trading_enabled": False,
             "approval_status": report.get("acceptance", {}).get("status"),
         }
-        sanitized_path = bundle["run_dir"] / ".mlflow_sanitized_manifest.tmp.json"
-        try:
-            sanitized_path.write_text(json.dumps(sanitized_manifest, indent=2) + "\n", encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="vike-mlflow-") as temp_dir:
+            sanitized_path = Path(temp_dir) / "mlflow_sanitized_manifest.json"
+            sanitized_path.write_text(
+                json.dumps(sanitized_manifest, indent=2) + "\n", encoding="utf-8"
+            )
             mlflow.log_artifact(str(sanitized_path), artifact_path="provenance")
-        finally:
-            sanitized_path.unlink(missing_ok=True)
         return active_run.info.run_id
 
 
