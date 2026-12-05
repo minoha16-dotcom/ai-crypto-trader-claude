@@ -125,3 +125,61 @@ def test_shadow_prediction_can_load_base64_environment_artifact(monkeypatch):
     assert result["diagnostic_only"] is True
     assert result["trade_decision_changed"] is False
     assert result["artifact_sha256"] == hashlib.sha256(raw).hexdigest()
+
+
+def test_ml_shadow_status_recognizes_base64_artifact(monkeypatch):
+    from backend import main as main_module
+
+    monkeypatch.setattr(main_module.settings, "ml_shadow_mode_enabled", True)
+    monkeypatch.setattr(main_module.settings, "ml_shadow_model_path", "")
+    monkeypatch.setenv("ML_SHADOW_MODEL_JSON_BASE64", "test-payload")
+    calls = []
+
+    def fake_load_artifact(path):
+        calls.append(path)
+        return {"model_version": "test-only"}, "f" * 64
+
+    monkeypatch.setattr(main_module, "load_artifact", fake_load_artifact)
+    result = main_module.ml_shadow_status()
+
+    assert calls == [None]
+    assert result["enabled"] is True
+    assert result["artifact_configured"] is True
+    assert result["artifact_valid"] is True
+    assert result["model_version"] == "test-only"
+    assert result["mode"] == "diagnostic_only"
+    assert result["trade_decision_changed"] is False
+
+
+def test_ml_shadow_status_marks_invalid_base64_artifact_invalid(monkeypatch):
+    from backend import main as main_module
+
+    monkeypatch.setattr(main_module.settings, "ml_shadow_mode_enabled", True)
+    monkeypatch.setattr(main_module.settings, "ml_shadow_model_path", "")
+    monkeypatch.setenv("ML_SHADOW_MODEL_JSON_BASE64", "not-valid-artifact")
+
+    def reject_artifact(path):
+        raise ShadowModelError("base64 shadow model artifact is invalid")
+
+    monkeypatch.setattr(main_module, "load_artifact", reject_artifact)
+    result = main_module.ml_shadow_status()
+
+    assert result["enabled"] is True
+    assert result["artifact_configured"] is True
+    assert result["artifact_valid"] is False
+    assert result["model_version"] is None
+    assert result["trade_decision_changed"] is False
+
+
+def test_ml_shadow_status_reports_missing_base64_artifact(monkeypatch):
+    from backend import main as main_module
+
+    monkeypatch.setattr(main_module.settings, "ml_shadow_mode_enabled", True)
+    monkeypatch.setattr(main_module.settings, "ml_shadow_model_path", "")
+    monkeypatch.delenv("ML_SHADOW_MODEL_JSON_BASE64", raising=False)
+    result = main_module.ml_shadow_status()
+
+    assert result["enabled"] is True
+    assert result["artifact_configured"] is False
+    assert result["artifact_valid"] is False
+    assert result["trade_decision_changed"] is False

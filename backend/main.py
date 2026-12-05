@@ -330,12 +330,16 @@ def readiness():
 @app.get("/api/ml-shadow/status")
 def ml_shadow_status():
     """Status only; this route never enables inference or changes trade decisions."""
-    configured = bool(settings.ml_shadow_model_path)
+    # The artifact may be supplied as a mounted file or as a base64
+    # environment variable on ephemeral hosts such as Render.
+    artifact_path = settings.ml_shadow_model_path or None
+    base64_artifact = os.getenv("ML_SHADOW_MODEL_JSON_BASE64", "").strip()
+    configured = bool(artifact_path or base64_artifact)
     artifact_valid = False
     model_version = None
     if settings.ml_shadow_mode_enabled and configured:
         try:
-            artifact, _ = load_artifact(settings.ml_shadow_model_path)
+            artifact, _ = load_artifact(artifact_path)
             artifact_valid = True
             model_version = artifact["model_version"]
         except ShadowModelError:
@@ -378,10 +382,11 @@ def ml_shadow_predict(body: MLShadowPredictionRequest):
     """Record one diagnostic prediction; never invokes paper-trade or order code."""
     if not settings.ml_shadow_mode_enabled:
         raise HTTPException(409, "ML Shadow Mode is disabled.")
-    if not settings.ml_shadow_model_path:
+    artifact_path = settings.ml_shadow_model_path or None
+    if not (artifact_path or os.getenv("ML_SHADOW_MODEL_JSON_BASE64", "").strip()):
         raise HTTPException(503, "ML shadow model artifact is not configured.")
     try:
-        result = run_shadow_prediction(body.model_dump(), settings.ml_shadow_model_path)
+        result = run_shadow_prediction(body.model_dump(), artifact_path)
     except ShadowModelError as exc:
         message = str(exc)
         status_code = 503 if ("missing" in message or "not configured" in message) else 422
