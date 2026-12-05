@@ -35,7 +35,7 @@ LABEL_SCOPE = "FUNDING_AWARE_PRICE_ONLY_NO_MARGIN_OR_LIQUIDATION"
 COST_MULTIPLIERS = (1.0, 1.5, 2.0, 3.0)
 REQUIRED = {
     "symbol", "side", "signal_time_ms", "entry_time_ms", "exit_time_ms",
-    "label_status", "gross_pnl_per_unit", "entry_fee_per_unit",
+    "label_status", "label_scope", "gross_pnl_per_unit", "entry_fee_per_unit",
     "exit_fee_per_unit", "funding_cashflow_per_unit", "atr", "net_r",
     "exit_reason",
 }
@@ -102,8 +102,12 @@ def load_and_decompose(labels_csv: Path) -> tuple[list[dict], dict]:
                 raise ValueError(f"signal outside frozen development window at CSV line {line}")
             if entry_ms <= signal_ms or exit_ms <= entry_ms or exit_ms >= HOLDOUT_START_MS:
                 raise ValueError(f"invalid entry/exit or locked-holdout timestamp at CSV line {line}")
-            if entry_ms != signal_ms + 1:
-                raise ValueError(f"entry is not the next 15m bar at CSV line {line}")
+            if raw.get("label_scope") != LABEL_SCOPE:
+                raise ValueError(f"unexpected funding-aware label scope at CSV line {line}")
+            if signal_ms % BAR_MS != BAR_MS - 1:
+                raise ValueError(f"signal is not a closed 15m candle timestamp at CSV line {line}")
+            if entry_ms != signal_ms + 1 or entry_ms % BAR_MS != 0:
+                raise ValueError(f"entry is not the next 15m bar open at CSV line {line}")
             if exit_ms % BAR_MS != BAR_MS - 1:
                 raise ValueError(f"exit is not a closed 15m candle timestamp at CSV line {line}")
 
