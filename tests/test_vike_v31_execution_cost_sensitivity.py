@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 
 import pytest
@@ -50,13 +51,43 @@ def _write_labels(path: Path, rows: list[dict] | None = None) -> Path:
                 "atr": 100, "net_r": 0, "exit_reason": "excluded",
             },
         ]
+    # Match the real source CSV: label_scope is attested by sibling JSON files,
+    # not duplicated as a per-row CSV field.
     for row in rows:
-        row.setdefault("label_scope", "FUNDING_AWARE_PRICE_ONLY_NO_MARGIN_OR_LIQUIDATION")
+        row.pop("label_scope", None)
     fields = list(rows[0])
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows)
+
+    source_hashes = [{"symbol": "BTCUSDT", "month": "2023-11",
+                      "stream": "trade_15m", "sha256": "a" * 64, "bytes": 123}]
+    report = {
+        "run_id": "fixture-run-001",
+        "label_scope": "FUNDING_AWARE_PRICE_ONLY_NO_MARGIN_OR_LIQUIDATION",
+        "timeframe": "15m",
+        "locked_holdout_months_accessed": False,
+        "raw_data_mutated": False,
+        "model_training_started": False,
+        "funding_local_csv_hashes_match": True,
+        "funding_attestation_status": "VERIFIED_HASH_MATCH_ONLY",
+        "funding_completeness_status": "HASH_ATTESTED_ONLY_RETRIEVAL_PROVENANCE_NOT_INDEPENDENTLY_VERIFIED",
+        "event_count": len(rows),
+        "labeled_event_count": sum(r["label_status"] == "LABELED_FUNDING_AWARE" for r in rows),
+        "source_file_hashes": source_hashes,
+    }
+    manifest = {
+        "run_id": "fixture-run-001",
+        "label_scope": "FUNDING_AWARE_PRICE_ONLY_NO_MARGIN_OR_LIQUIDATION",
+        "locked_holdout_accessed": False,
+        "raw_data_mutated": False,
+        "model_training_started": False,
+        "funding_attestation_sha256": "b" * 64,
+        "source_file_hashes": source_hashes,
+    }
+    (path.parent / "research_report.json").write_text(json.dumps(report), encoding="utf-8")
+    (path.parent / "dataset_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return path
 
 
@@ -170,3 +201,64 @@ def test_mlflow_tracking_uri_is_loopback_only_by_default():
     _assert_local_uri("sqlite:///C:/Vike_Data/mlflow/vike-v31/mlflow.db")
     with pytest.raises(ValueError, match="must be local"):
         _assert_local_uri("https://mlflow.example.com")
+
+
+def test_accepts_realistic_csv_without_label_scope_and_records_sidecar_hashes(tmp_path: Path):
+    labels = _write_labels(tmp_path / "labels.csv")
+    rows, metadata = load_and_decompose(labels)
+    assert len(rows) == 2
+    assert metadata["source_run_id"] == "fixture-run-001"
+    assert metadata["source_label_scope"] == "FUNDING_AWARE_PRICE_ONLY_NO_MARGIN_OR_LIQUIDATION"
+    assert metadata["source_file_hash_count"] == 1
+    assert len(metadata["research_report_sha256"]) == 64
+    assert len(metadata["dataset_manifest_sha256"]) == 64
+
+
+def test_rejects_sidecar_run_id_mismatch(tmp_path: Path):
+    labels = _write_labels(tmp_path / "labels.csv")
+    path = labels.parent / "dataset_manifest.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["run_id"] = "different-run"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="run_id mismatch"):
+        load_and_decompose(labels)
+
+
+def test_rejects_sidecar_label_scope_mismatch(tmp_path: Path):
+    labels = _write_labels(tmp_path / "labels.csv")
+    path = labels.parent / "dataset_manifest.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["label_scope"] = "OTHER_SCOPE"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="label_scope mismatch"):
+        load_and_decompose(labels)
+
+
+def test_rejects_sidecar_event_count_mismatch(tmp_path: Path):
+    labels = _write_labels(tmp_path / "labels.csv")
+    path = labels.parent / "research_report.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["event_count"] += 1
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="event count does not match"):
+        load_and_decompose(labels)
+
+
+def test_rejects_sidecar_source_hash_mismatch(tmp_path: Path):
+    labels = _write_labels(tmp_path / "labels.csv")
+    path = labels.parent / "dataset_manifest.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["source_file_hashes"][0]["sha256"] = "c" * 64
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="source_file_hashes mismatch"):
+        load_and_decompose(labels)
+
+
+def test_rejects_source_attestation_that_accessed_holdout(tmp_path: Path):
+    labels = _write_labels(tmp_path / "labels.csv")
+    path = labels.parent / "research_report.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["locked_holdout_months_accessed"] = True
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="safety flags must all be false"):
+        load_and_decompose(labels)
