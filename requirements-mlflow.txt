@@ -1,0 +1,2 @@
+# Optional local experiment tracking; intentionally excluded from production requirements.
+mlflow>=2.17,<4
