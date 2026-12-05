@@ -17,7 +17,7 @@ def candidate(side="LONG"):
     raw = {
         "ret_1": 0.01, "ret_4": 0.02, "ret_16": 0.03,
         "atr_pct": 0.01, "donchian_width_pct": 0.02,
-        "channel_position": 1.2 if side == "LONG" else -0.2,
+        "channel_position": 1.5 if side == "LONG" else -0.5,
         "volume_ratio": 2.5, "rsi14": 0.65,
         "hour_sin": 0.0, "hour_cos": 1.0,
         "htf_1h_ret_1": 0.01, "htf_1h_ret_4": 0.02,
