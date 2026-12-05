@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 BAR_MS = 900_000
-DEV_START_MS = 1_698_768_000_000  # 2023-11-01T00:00:00Z
+DEV_START_MS = 1_698_796_800_000  # 2023-11-01T00:00:00Z
 DEV_END_MS = 1_777_593_600_000    # 2026-05-01T00:00:00Z
 SCOPE = "FUNDING_AWARE_PRICE_ONLY_NO_MARGIN_OR_LIQUIDATION"
 REQUIRED = {
@@ -347,6 +347,7 @@ def run(labels_csv: Path, output_root: Path) -> dict:
         },
         "overall": overall,
         "diagnostic_dimensions": sorted({r["dimension"] for r in summaries}),
+        "diagnostic_row_count": len(summaries),
         "outlier_review": {
             "rows_exported": len(outliers),
             "selection": "top 1 percent by absolute net_r, minimum one row",
@@ -389,7 +390,7 @@ def main() -> int:
             "output_dir": result["output_dir"], "trade_count": report["overall"]["trade_count"],
             "mean_gross_r": report["overall"]["mean_gross_r"],
             "mean_net_r": report["overall"]["mean_net_r"],
-            "summary_rows": len(report["diagnostic_dimensions"]),
+            "summary_rows": report["diagnostic_row_count"],
             "locked_holdout_accessed": False, "trading_enabled": False,
         }, indent=2))
         return 0
