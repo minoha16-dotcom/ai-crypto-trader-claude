@@ -745,11 +745,11 @@ async def vike_ai_scan(symbols: str | None = None):
         model_artifact = None
         model_state = "DISABLED"
         if settings.ml_shadow_mode_enabled:
-            if not settings.ml_shadow_model_path:
+            if not settings.ml_shadow_model_path and not os.getenv("ML_SHADOW_MODEL_JSON_BASE64", "").strip():
                 model_state = "ARTIFACT_NOT_CONFIGURED"
             else:
                 try:
-                    model_artifact, _ = load_artifact(settings.ml_shadow_model_path)
+                    model_artifact, _ = load_artifact(settings.ml_shadow_model_path or None)
                     model_state = "READY"
                 except ShadowModelError:
                     model_state = "ARTIFACT_INVALID"
