@@ -30,7 +30,7 @@ from .futures import liquidation_price, margin_snapshot
 from .advisor import analyze_closed_trade_history
 from .version import APP_VERSION
 from .ml_shadow import ShadowModelError, load_artifact, run_shadow_prediction
-from .vike_live import scan_vike_candidates, VikeMarketDataError
+from .vike_live import scan_vike_candidates, technical_rank_score, VikeMarketDataError
 
 
 @asynccontextmanager
@@ -316,7 +316,7 @@ def readiness():
     """Readiness check: verify PostgreSQL/SQLite connectivity and required schema."""
     try:
         with connect() as db:
-            for table in ("signals", "trades", "daily_equity_snapshots", "ml_shadow_predictions"):
+            for table in ("signals", "trades", "daily_equity_snapshots", "ml_shadow_predictions", "vike_shadow_observations"):
                 db.execute(f"SELECT 1 FROM {table} LIMIT 0")
     except Exception:
         # Do not disclose connection strings, hostnames, or database error details.
@@ -737,53 +737,105 @@ async def run_scan(exchange=settings.default_exchange, market_type="spot", symbo
 
 
 @app.post("/api/vike/scan")
-async def vike_ai_scan(symbols=None):
-    """Return model-ranked live Vike candidates; diagnostic only, never opens trades."""
-    if not settings.ml_shadow_mode_enabled:
-        raise HTTPException(409, "Vike model scan is disabled. Verify the exported artifact and feature producer before enabling ML_SHADOW_MODE_ENABLED.")
-    if not settings.ml_shadow_model_path:
-        raise HTTPException(503, "ML_SHADOW_MODEL_PATH is not configured.")
+async def vike_ai_scan(symbols: str | None = None):
+    """Scan and technically rank live Vike events; optional model telemetry is isolated."""
+    requested = [item.strip().upper().replace("/", "") for item in symbols.split(",") if item.strip()] if symbols else None
     try:
-        artifact, artifact_sha = load_artifact(settings.ml_shadow_model_path)
-        requested = [item.strip().upper().replace("/", "") for item in symbols.split(",") if item.strip()] if symbols else None
         candidates = await scan_vike_candidates(requested)
-        scored = []
-        for candidate in candidates:
-            if candidate.get("status") != "NO_FRESH_DONCHIAN_EVENT" and "raw_features" in candidate:
-                prediction = run_shadow_prediction(candidate, settings.ml_shadow_model_path)
-                probability = float(prediction["probability"])
-                feature_json = json.dumps(prediction["features"], sort_keys=True, separators=(",", ":"), allow_nan=False)
-                feature_sha = hashlib.sha256(feature_json.encode("utf-8")).hexdigest()
-                audit_json = json.dumps(prediction, sort_keys=True, separators=(",", ":"), allow_nan=False)
-                with connect() as db:
-                    db.execute(
-                        "INSERT INTO ml_shadow_predictions(model_version,artifact_sha256,symbol,side,timeframe,signal_time_ms,probability,features_sha256,payload) VALUES(?,?,?,?,?,?,?,?,?)",
-                        (prediction["model_version"], prediction["artifact_sha256"], prediction["symbol"],
-                         prediction["side"], prediction["timeframe"], prediction["signal_time_ms"],
-                         probability, feature_sha, audit_json),
-                    )
-                scored.append({**candidate, "status": "SCORED_SHADOW_ONLY",
-                               "model_probability": probability, "score": probability * 100.0,
-                               "model_version": prediction["model_version"],
-                               "artifact_sha256": prediction["artifact_sha256"]})
+        model_artifact = None
+        model_state = "DISABLED"
+        if settings.ml_shadow_mode_enabled:
+            if not settings.ml_shadow_model_path:
+                model_state = "ARTIFACT_NOT_CONFIGURED"
             else:
-                scored.append(candidate)
-        eligible = sorted((item for item in scored if item.get("status") == "SCORED_SHADOW_ONLY"),
-                          key=lambda item: item["model_probability"], reverse=True)
-        selected_count = max(1, math.ceil(len(eligible) / 3)) if eligible else 0
-        selected_ids = {id(item) for item in eligible[:selected_count]}
-        for rank, item in enumerate(eligible, 1):
+                try:
+                    model_artifact, _ = load_artifact(settings.ml_shadow_model_path)
+                    model_state = "READY"
+                except ShadowModelError:
+                    model_state = "ARTIFACT_INVALID"
+
+        ranked = []
+        new_observations = 0
+        model_predictions_recorded = 0
+        for candidate in candidates:
+            if candidate.get("status") == "DATA_UNAVAILABLE" or "raw_features" not in candidate:
+                ranked.append(candidate)
+                continue
+
+            ranking = technical_rank_score(candidate)
+            candidate["technical_score"] = ranking["score"]
+            candidate["technical_score_components"] = ranking["components"]
+            candidate["ranking_policy"] = ranking["policy"]
+            candidate["model_probability"] = None
+            candidate["model_version"] = None
+            candidate["shadow_status"] = model_state
+
+            prediction = None
+            if model_state == "READY":
+                try:
+                    prediction = run_shadow_prediction(candidate, settings.ml_shadow_model_path)
+                    candidate["model_probability"] = float(prediction["probability"])
+                    candidate["model_version"] = prediction["model_version"]
+                    candidate["shadow_status"] = "MODEL_PREDICTION_AVAILABLE"
+                except ShadowModelError:
+                    candidate["shadow_status"] = "MODEL_INPUT_REJECTED"
+
+            feature_source = prediction["features"] if prediction else candidate["raw_features"]
+            feature_json = json.dumps(feature_source, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            feature_sha = hashlib.sha256(feature_json.encode("utf-8")).hexdigest()
+            event_key = f'{candidate["symbol"]}:{candidate["side"]}:{candidate["timeframe"]}:{candidate["signal_time_ms"]}'
+            candidate["observation_status"] = "OBSERVED"
+            candidate["outcome_status"] = "PENDING"
+            audit_json = json.dumps(candidate, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+            with connect() as db:
+                if prediction:
+                    existing_prediction = db.execute(
+                        "SELECT id FROM ml_shadow_predictions WHERE symbol=? AND side=? AND timeframe=? AND signal_time_ms=? AND model_version=? LIMIT 1",
+                        (prediction["symbol"], prediction["side"], prediction["timeframe"],
+                         prediction["signal_time_ms"], prediction["model_version"]),
+                    ).fetchone()
+                    if not existing_prediction:
+                        db.execute(
+                            "INSERT INTO ml_shadow_predictions(model_version,artifact_sha256,symbol,side,timeframe,signal_time_ms,probability,features_sha256,payload) VALUES(?,?,?,?,?,?,?,?,?)",
+                            (prediction["model_version"], prediction["artifact_sha256"], prediction["symbol"],
+                             prediction["side"], prediction["timeframe"], prediction["signal_time_ms"],
+                             prediction["probability"], feature_sha, json.dumps(prediction, sort_keys=True,
+                             separators=(",", ":"), allow_nan=False)),
+                        )
+                        model_predictions_recorded += 1
+                cursor = db.execute(
+                    "INSERT INTO vike_shadow_observations(event_key,symbol,side,timeframe,signal_time_ms,technical_score,features_sha256,model_probability,model_version,artifact_sha256,observation_status,outcome_status,payload) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING RETURNING id",
+                    (event_key, candidate["symbol"], candidate["side"], candidate["timeframe"],
+                     candidate["signal_time_ms"], candidate["technical_score"], feature_sha,
+                     candidate["model_probability"],
+                     prediction["model_version"] if prediction else None,
+                     prediction["artifact_sha256"] if prediction else None,
+                     "OBSERVED", "PENDING", audit_json),
+                )
+                if cursor.fetchone() is not None:
+                    new_observations += 1
+            ranked.append(candidate)
+
+        opportunity_rows = [item for item in ranked if "technical_score" in item]
+        opportunity_rows.sort(key=lambda item: (-item["technical_score"], item["symbol"], item["side"]))
+        for rank, item in enumerate(opportunity_rows, 1):
             item["rank"] = rank
-            item["selected"] = id(item) in selected_ids
-            item["selection_policy"] = "TOP_TERCILE_CURRENT_SCAN_ONLY"
-        scored.sort(key=lambda item: (item.get("status") == "SCORED_SHADOW_ONLY",
-                                     item.get("model_probability", -1)), reverse=True)
+        other_rows = [item for item in ranked if "technical_score" not in item]
+        results = opportunity_rows + other_rows
         return {
-            "results": scored, "model_version": artifact["model_version"],
-            "artifact_sha256": artifact_sha, "scored_candidates": len(eligible),
-            "selected_count": selected_count,
-            "selection_policy": "Top tercile of current scored candidates; not model approval or trade authorization.",
-            "diagnostic_only": True, "trade_decision_changed": False,
+            "results": results,
+            "candidate_count": len(opportunity_rows),
+            "ranked_count": len(opportunity_rows),
+            "new_observations": new_observations,
+            "model_predictions_recorded": model_predictions_recorded,
+            "model_shadow_status": model_state,
+            "ranking_policy": "Transparent technical heuristic; model probability is telemetry only and never changes ranking.",
+            "selection_policy": "No automatic selection or trade authorization.",
+            "diagnostic_only": True,
+            "trade_decision_changed": False,
+            "trading_enabled": False,
         }
     except VikeMarketDataError as exc:
         raise HTTPException(502, str(exc))
@@ -795,6 +847,31 @@ async def vike_ai_scan(symbols=None):
         raise
     except Exception as exc:
         raise HTTPException(502, f"Vike scan unavailable: {exc}")
+
+
+@app.get("/api/vike/observations")
+def vike_shadow_observations(limit: int = 50, offset: int = 0):
+    """Read-only journal of unique Vike opportunity observations and pending outcomes."""
+    if limit < 1 or limit > 200 or offset < 0 or offset > 1_000_000:
+        raise HTTPException(400, "limit must be 1..200 and offset must be non-negative")
+    with connect() as db:
+        rows = db.execute(
+            "SELECT id,created_at,event_key,symbol,side,timeframe,signal_time_ms,technical_score,"
+            "features_sha256,model_probability,model_version,artifact_sha256,observation_status,"
+            "outcome_status,payload FROM vike_shadow_observations ORDER BY signal_time_ms DESC,id DESC LIMIT ? OFFSET ?",
+            (limit, offset),
+        ).fetchall()
+        total = db.execute("SELECT COUNT(*) AS total FROM vike_shadow_observations").fetchone()["total"]
+    items = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["observation"] = json.loads(item.pop("payload"))
+        except (TypeError, json.JSONDecodeError):
+            item["observation"] = None
+        items.append(item)
+    return {"items": items, "total": total, "limit": limit, "offset": offset,
+            "outcome_note": "PENDING means no forward outcome has been independently measured yet."}
 
 
 @app.post("/api/ai/recommendations")
