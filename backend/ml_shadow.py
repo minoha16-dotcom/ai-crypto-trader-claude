@@ -5,6 +5,7 @@ The caller supplies a feature vector produced by a separately validated adapter.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
@@ -111,15 +112,28 @@ def validate_features(features: dict[str, Any]) -> list[float]:
     return [_finite_number(features[name], name) for name in FEATURE_NAMES]
 
 
-def load_artifact(path: str | Path) -> tuple[dict, str]:
-    """Load a JSON artifact with an explicit, reviewed, non-pickle contract."""
-    candidate = Path(path).expanduser()
-    if not candidate.is_file():
-        raise ShadowModelError("shadow model artifact is missing")
-    try:
-        raw_bytes = candidate.read_bytes()
-    except OSError as exc:
-        raise ShadowModelError("shadow model artifact cannot be read") from exc
+def load_artifact(path: str | Path | None = None) -> tuple[dict, str]:
+    """Load a reviewed JSON artifact from a file or a base64 environment secret.
+
+    The environment option avoids committing model parameters to the public repo
+    and works on ephemeral hosts without a persistent filesystem.
+    """
+    if path is not None and str(path).strip():
+        candidate = Path(path).expanduser()
+        if not candidate.is_file():
+            raise ShadowModelError("shadow model artifact is missing")
+        try:
+            raw_bytes = candidate.read_bytes()
+        except OSError as exc:
+            raise ShadowModelError("shadow model artifact cannot be read") from exc
+    else:
+        encoded = os.getenv("ML_SHADOW_MODEL_JSON_BASE64", "").strip()
+        if not encoded:
+            raise ShadowModelError("shadow model artifact is missing")
+        try:
+            raw_bytes = base64.b64decode(encoded, validate=True)
+        except (ValueError, base64.binascii.Error) as exc:
+            raise ShadowModelError("base64 shadow model artifact is invalid") from exc
     digest = hashlib.sha256(raw_bytes).hexdigest()
     try:
         artifact = json.loads(raw_bytes.decode("utf-8"))
@@ -202,9 +216,7 @@ def run_shadow_prediction(payload: dict, artifact_path: str | Path | None = None
     features = direction_aligned_features(payload.get("raw_features"), side)
     validate_features(features)
     path = artifact_path or os.getenv("ML_SHADOW_MODEL_PATH", "")
-    if not path:
-        raise ShadowModelError("ML_SHADOW_MODEL_PATH is not configured")
-    artifact, digest = load_artifact(path)
+    artifact, digest = load_artifact(path or None)
     probability = predict_probability(artifact, features)
     return {
         "status": "SHADOW_PREDICTION",

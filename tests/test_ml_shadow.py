@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import json
 import math
 
@@ -105,3 +107,21 @@ def test_shadow_prediction_is_explicitly_diagnostic(tmp_path):
     assert result["diagnostic_only"] is True
     assert result["trade_decision_changed"] is False
     assert result["probability"] == pytest.approx(0.5)
+
+
+def test_artifact_loader_supports_base64_environment_variable(monkeypatch):
+    raw = json.dumps(valid_artifact(), separators=(",", ":")).encode("utf-8")
+    monkeypatch.setenv("ML_SHADOW_MODEL_JSON_BASE64", base64.b64encode(raw).decode("ascii"))
+    loaded, digest = load_artifact(None)
+    assert loaded["model_version"] == "test-only"
+    assert digest == hashlib.sha256(raw).hexdigest()
+
+
+def test_shadow_prediction_can_load_base64_environment_artifact(monkeypatch):
+    raw = json.dumps(valid_artifact(), separators=(",", ":")).encode("utf-8")
+    monkeypatch.setenv("ML_SHADOW_MODEL_JSON_BASE64", base64.b64encode(raw).decode("ascii"))
+    result = run_shadow_prediction(valid_payload())
+    assert result["status"] == "SHADOW_PREDICTION"
+    assert result["diagnostic_only"] is True
+    assert result["trade_decision_changed"] is False
+    assert result["artifact_sha256"] == hashlib.sha256(raw).hexdigest()
