@@ -50,6 +50,8 @@ def _write_labels(path: Path, rows: list[dict] | None = None) -> Path:
                 "atr": 100, "net_r": 0, "exit_reason": "excluded",
             },
         ]
+    for row in rows:
+        row.setdefault("label_scope", "FUNDING_AWARE_PRICE_ONLY_NO_MARGIN_OR_LIQUIDATION")
     fields = list(rows[0])
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
