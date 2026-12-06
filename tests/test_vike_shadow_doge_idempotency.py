@@ -80,7 +80,8 @@ class _IdempotentDB:
     def __init__(self):
         self.predictions = {}
         self.observations = {}
-        self.open_trades = []
+        # Seed pre-existing open paper positions; scan must leave them untouched.
+        self.open_trades = [{"id": 101}, {"id": 102}]
         self.trade_insert_count = 0
 
     def execute(self, sql, params=()):
@@ -166,12 +167,13 @@ def test_live_doge_technical_score_and_rank_are_identical_shadow_on_off(monkeypa
     assert 0.0 < on["model_probability"] < 1.0
     assert off_trade_calls == on_trade_calls == []
     assert shadow_off_db.trade_insert_count == shadow_on_db.trade_insert_count == 0
-    assert shadow_off_db.open_trades == shadow_on_db.open_trades == []
+    assert len(shadow_off_db.open_trades) == len(shadow_on_db.open_trades) == 2
 
 
 def test_repeated_scan_does_not_duplicate_doge_prediction_or_observation(monkeypatch):
     db = _IdempotentDB()
 
+    open_count_before = len(db.open_trades)
     first, first_trade_calls = _run_scan(monkeypatch, db, True)
     second, second_trade_calls = _run_scan(monkeypatch, db, True)
 
@@ -189,4 +191,4 @@ def test_repeated_scan_does_not_duplicate_doge_prediction_or_observation(monkeyp
     assert first["results"][0]["rank"] == second["results"][0]["rank"] == 1
     assert first_trade_calls == second_trade_calls == []
     assert db.trade_insert_count == 0
-    assert db.open_trades == []
+    assert len(db.open_trades) == open_count_before == 2
