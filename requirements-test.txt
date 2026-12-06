@@ -1,5 +1,6 @@
-# Test dependencies; includes the backend runtime and MCP modules imported by tests.
+# Test dependencies; includes optional research dependencies for WFO contract tests.
 -r requirements.txt
+-r requirements-research.txt
 
 pytest>=8,<9
 httpx>=0.27,<1
