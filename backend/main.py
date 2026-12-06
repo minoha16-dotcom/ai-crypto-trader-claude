@@ -829,7 +829,23 @@ async def vike_ai_scan(symbols: str | None = None):
             item["rank"] = rank
         other_rows = [item for item in ranked if "technical_score" not in item]
         results = opportunity_rows + other_rows
+        status_counts = {
+            "opportunities_found": len(opportunity_rows),
+            "no_fresh_event": sum(1 for item in candidates if item.get("status") == "NO_FRESH_DONCHIAN_EVENT"),
+            "data_unavailable": sum(1 for item in candidates if item.get("status") == "DATA_UNAVAILABLE"),
+        }
+        if status_counts["data_unavailable"] == len(candidates):
+            scan_status = "DATA_UNAVAILABLE"
+        elif status_counts["data_unavailable"] > 0:
+            scan_status = "PARTIAL_DATA_UNAVAILABLE"
+        elif status_counts["opportunities_found"] == 0:
+            scan_status = "NO_FRESH_EVENTS"
+        else:
+            scan_status = "OPPORTUNITIES_FOUND"
+
         return {
+            "scan_status": scan_status,
+            "status_counts": status_counts,
             "results": results,
             "candidate_count": len(opportunity_rows),
             "ranked_count": len(opportunity_rows),

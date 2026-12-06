@@ -90,3 +90,69 @@ def test_vike_scan_works_without_model_and_deduplicates_shadow_observations(monk
 
 async def _candidates():
     return [candidate("LONG")]
+
+
+def test_vike_scan_distinguishes_no_fresh_event_from_data_failure(monkeypatch, tmp_path):
+    db_path = tmp_path / "vike-scan-status.db"
+    monkeypatch.setattr(settings, "database_url", f"sqlite:///{db_path}")
+    monkeypatch.setattr(settings, "ml_shadow_mode_enabled", False)
+    monkeypatch.setattr(settings, "ml_shadow_model_path", "")
+
+    async def no_fresh(symbols):
+        return [{"symbol": "BTCUSDT", "status": "NO_FRESH_DONCHIAN_EVENT"}]
+
+    async def unavailable(symbols):
+        return [{"symbol": "BTCUSDT", "status": "DATA_UNAVAILABLE",
+                 "error": "public Binance data unavailable"}]
+
+    with TestClient(app) as client:
+        monkeypatch.setattr("backend.main.scan_vike_candidates", no_fresh)
+        no_event = client.post("/api/vike/scan?symbols=BTCUSDT", headers=auth_headers())
+        no_event_journal = client.get("/api/vike/observations", headers=auth_headers())
+
+        monkeypatch.setattr("backend.main.scan_vike_candidates", unavailable)
+        failed = client.post("/api/vike/scan?symbols=BTCUSDT", headers=auth_headers())
+        failed_journal = client.get("/api/vike/observations", headers=auth_headers())
+
+    assert no_event.status_code == 200
+    assert no_event.json()["scan_status"] == "NO_FRESH_EVENTS"
+    assert no_event.json()["status_counts"] == {
+        "opportunities_found": 0, "no_fresh_event": 1, "data_unavailable": 0,
+    }
+    assert failed.status_code == 200
+    assert failed.json()["scan_status"] == "DATA_UNAVAILABLE"
+    assert failed.json()["status_counts"] == {
+        "opportunities_found": 0, "no_fresh_event": 0, "data_unavailable": 1,
+    }
+    assert "public Binance data unavailable" in failed.json()["results"][0]["error"]
+    assert no_event_journal.json()["total"] == 0
+    assert failed_journal.json()["total"] == 0
+
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM vike_shadow_observations").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 0
+
+
+def test_vike_scan_reports_partial_data_failure_without_hiding_valid_candidate(monkeypatch, tmp_path):
+    db_path = tmp_path / "vike-partial-status.db"
+    monkeypatch.setattr(settings, "database_url", f"sqlite:///{db_path}")
+    monkeypatch.setattr(settings, "ml_shadow_mode_enabled", False)
+    monkeypatch.setattr(settings, "ml_shadow_model_path", "")
+
+    async def mixed(symbols):
+        return [candidate("LONG"),
+                {"symbol": "ETHUSDT", "status": "DATA_UNAVAILABLE",
+                 "error": "temporary upstream timeout"}]
+
+    with TestClient(app) as client:
+        monkeypatch.setattr("backend.main.scan_vike_candidates", mixed)
+        response = client.post("/api/vike/scan?symbols=BTCUSDT,ETHUSDT", headers=auth_headers())
+        journal = client.get("/api/vike/observations", headers=auth_headers())
+
+    assert response.status_code == 200
+    assert response.json()["scan_status"] == "PARTIAL_DATA_UNAVAILABLE"
+    assert response.json()["status_counts"] == {
+        "opportunities_found": 1, "no_fresh_event": 0, "data_unavailable": 1,
+    }
+    assert response.json()["new_observations"] == 1
+    assert journal.json()["total"] == 1
