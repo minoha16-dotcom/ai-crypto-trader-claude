@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from .config import settings
 from .database import connect, _is_postgres
 from .vike_live import scan_vike_candidates
+from .vike_market_monitor import ensure_market_monitor_schema
 
 LOCKED_START_MS = 1777593600000  # 2026-05-01T00:00:00Z
 LIVE_RESEARCH_START_MS = 1793491200000  # 2026-11-01T00:00:00Z
@@ -26,6 +27,7 @@ def _identity():
 
 
 def ensure_research_schema():
+    ensure_market_monitor_schema()
     ident = _identity()
     with connect() as db:
         db.execute(f"""CREATE TABLE IF NOT EXISTS vike_opportunity_events (
