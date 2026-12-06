@@ -16,7 +16,7 @@ from .database import connect, _is_postgres
 from .vike_live import scan_vike_candidates
 
 LOCKED_START_MS = 1777593600000  # 2026-05-01T00:00:00Z
-LIVE_RESEARCH_START_MS = 179ಮ್ಮ0000000000  # 2026-11-01T00:00:00Z
+LIVE_RESEARCH_START_MS = 1793491200000  # 2026-11-01T00:00:00Z
 HORIZON_BARS = 16
 BAR_MS = 900_000
 
