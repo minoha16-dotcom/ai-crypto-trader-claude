@@ -5,6 +5,7 @@ candidates and a real Logistic Regression artifact loader/predictor. Database
 writes are isolated in a fake connection; no exchange, paper-trade, or order
 operation is allowed.
 """
+import asyncio
 import base64
 import json
 from contextlib import contextmanager
@@ -119,8 +120,7 @@ def isolated_runtime(monkeypatch):
     return db
 
 
-@pytest.mark.asyncio
-async def test_vike_scan_runs_real_shadow_prediction_and_persists_telemetry(
+def test_vike_scan_runs_real_shadow_prediction_and_persists_telemetry(
     monkeypatch, isolated_runtime
 ):
     candidates = [
@@ -139,7 +139,7 @@ async def test_vike_scan_runs_real_shadow_prediction_and_persists_telemetry(
         lambda *args, **kwargs: trade_calls.append((args, kwargs)),
     )
 
-    result = await main_module.vike_ai_scan()
+    result = asyncio.run(main_module.vike_ai_scan())
 
     assert result["candidate_count"] == 2
     assert result["model_shadow_status"] == "READY"
@@ -164,8 +164,7 @@ async def _async_result(value):
     return value
 
 
-@pytest.mark.asyncio
-async def test_shadow_probability_never_changes_technical_ranking(monkeypatch):
+def test_shadow_probability_never_changes_technical_ranking(monkeypatch):
     candidates = [
         _candidate("BTCUSDT", "LONG", momentum=0.004, htf=0.003,
                    volume=2.5, channel_position=1.2),
@@ -173,7 +172,7 @@ async def test_shadow_probability_never_changes_technical_ranking(monkeypatch):
                    volume=1.4, channel_position=-0.2),
     ]
 
-    async def run(enabled):
+    def run(enabled):
         db = _FakeDB()
 
         @contextmanager
@@ -188,7 +187,7 @@ async def test_shadow_probability_never_changes_technical_ranking(monkeypatch):
             main_module, "scan_vike_candidates",
             lambda requested=None: _async_result(candidates),
         )
-        return await main_module.vike_ai_scan()
+        return asyncio.run(main_module.vike_ai_scan())
 
     disabled = await run(False)
     enabled = await run(True)
@@ -216,12 +215,14 @@ def test_higher_timeframe_context_uses_only_fully_closed_candles():
     if newest_closed > signal:
         newest_closed -= 3_600_000
     forming_close = newest_closed + 3_600_000
-    rows = [
-        [0, 100.0, 101.0, 99.0, 100.0, 10.0, older_close],
-        [3_600_000, 100.0, 102.0, 99.0, 101.0, 11.0, newest_closed],
-        [7_200_000, 101.0, 103.0, 100.0, 102.0, 12.0, forming_close],
-    ]
+    rows = []
+    closes = [96.0, 97.0, 98.0, 99.0, 100.0]
+    for index, close in enumerate(closes):
+        close_time = newest_closed - (4 - index) * 3_600_000
+        rows.append([index * 3_600_000, close - 0.5, close + 1.0,
+                     close - 1.0, close, 10.0 + index, close_time])
+    rows.append([5 * 3_600_000, 100.0, 103.0, 99.0, 102.0, 20.0, forming_close])
     ret1, ret4, close_time = _context_returns(rows, signal, 3_600_000)
     assert close_time == newest_closed
-    assert ret1 == pytest.approx(0.01)
-    assert ret4 == pytest.approx(0.01)
+    assert ret1 == pytest.approx(100.0 / 99.0 - 1.0)
+    assert ret4 == pytest.approx(100.0 / 96.0 - 1.0)
