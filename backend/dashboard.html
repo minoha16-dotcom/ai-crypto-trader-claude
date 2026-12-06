@@ -237,6 +237,25 @@ canvas#chart{width:100%;height:150px}
    </section>
   </aside>
  </div>
+
+  <section class="panel" id="vike-research-panel">
+   <div class="panel-heading"><div><h2>Vike Research Engine</h2><p class="helper-note">Read-only market monitoring · Donchian-20 events · isolated paper simulation · no live orders</p></div><button class="secondary" onclick="refreshVikeResearch()">Refresh</button></div>
+   <div class="risk-grid">
+    <div class="risk-metric"><small>Closed candles</small><b id="vike-candles">—</b></div>
+    <div class="risk-metric"><small>Funding observations</small><b id="vike-funding">—</b></div>
+    <div class="risk-metric"><small>Opportunity events</small><b id="vike-events">—</b></div>
+    <div class="risk-metric"><small>Paper simulations</small><b id="vike-sims">—</b></div>
+    <div class="risk-metric"><small>Matured labels</small><b id="vike-labels">—</b></div>
+   </div>
+   <p id="vike-monitor-health" class="helper-note">Research monitor has not been checked yet.</p>
+   <div class="actions">
+    <button class="secondary" onclick="runVikeCycle()">Run one market cycle</button>
+    <button class="secondary" onclick="runVikeSimulation()">Simulate matured events</button>
+    <button class="secondary" onclick="matureVikeLabels()">Create matured labels</button>
+   </div>
+   <div id="vike-alerts" class="helper-note" aria-live="polite">No research alerts loaded.</div>
+  </section>
+
 </main>
 </div>
 </div>
@@ -611,6 +630,37 @@ async function initializeDefaultExchange(){
  loadMarketChart();
 }
 syncFuturesControls();refresh();initializeDefaultExchange();loadVikeShadowObservations();setInterval(()=>{refresh();refreshWatchlist()},15000);setInterval(loadMarketChart,60000);setInterval(loadVikeShadowObservations,60000);
+
+async function refreshVikeResearch(){
+ try{
+  const [s,a]=await Promise.all([api('/api/vike/research/status'),api('/api/vike/research/alerts')]);
+  const n=s.counts||{};
+  $('vike-candles').textContent=n.vike_market_candles??0;
+  $('vike-funding').textContent=n.vike_funding_observations??0;
+  $('vike-events').textContent=n.vike_opportunity_events??0;
+  $('vike-sims').textContent=n.vike_paper_simulations??0;
+  $('vike-labels').textContent=n.vike_matured_labels??0;
+  const latest=s.latest_market_monitor_run||{};
+  $('vike-monitor-health').textContent=latest.status
+   ?'Last market cycle: '+latest.status+' · candles inserted '+latest.candles_inserted+' · funding inserted '+latest.funding_inserted+' · errors '+latest.errors
+   :'No market-monitor cycle has completed.';
+  $('vike-alerts').textContent=(a.alerts||[]).map(x=>x.level.toUpperCase()+': '+x.message).join(' · ')||'No current research alerts.';
+ }catch(e){$('vike-monitor-health').textContent='Vike research API unavailable: '+e.message;}
+}
+async function runVikeCycle(){
+ try{const r=await api('/api/vike/research/cycle',{method:'POST'});$('vike-monitor-health').textContent='Cycle '+r.market_monitor.status+' · events inserted '+r.opportunity_capture.inserted;await refreshVikeResearch();}
+ catch(e){alert('Vike market cycle failed: '+e.message);}
+}
+async function runVikeSimulation(){
+ try{const r=await api('/api/vike/research/simulate',{method:'POST'});alert('Paper simulations completed: '+r.completed+' · pending maturity: '+r.pending_maturity);await refreshVikeResearch();}
+ catch(e){alert('Vike paper simulation failed: '+e.message);}
+}
+async function matureVikeLabels(){
+ try{const r=await api('/api/vike/research/labels/mature',{method:'POST'});alert('Matured labels created: '+r.labels_created+' · training-eligible: '+r.training_eligible);await refreshVikeResearch();}
+ catch(e){alert('Vike label job failed: '+e.message);}
+}
+
+refreshVikeResearch();setInterval(refreshVikeResearch,30000);
 </script>
 </body></html>
 
