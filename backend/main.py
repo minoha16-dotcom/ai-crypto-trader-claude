@@ -31,6 +31,7 @@ from .advisor import analyze_closed_trade_history
 from .version import APP_VERSION
 from .ml_shadow import ShadowModelError, load_artifact, run_shadow_prediction
 from .vike_live import scan_vike_candidates, technical_rank_score, VikeMarketDataError
+from .vike_api import router as vike_research_router
 
 
 @asynccontextmanager
@@ -62,6 +63,9 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
+
+
+app.include_router(vike_research_router)
 
 
 def _dashboard_credentials():
