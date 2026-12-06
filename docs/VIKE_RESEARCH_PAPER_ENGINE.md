@@ -42,7 +42,16 @@ flags. Forward Paper observations cannot become historical development data.
 
 ## Paper simulation assumptions
 
-- 1.5 ATR stop, 3 ATR target, 16-bar maximum horizon.
+- Simulation contract v2: 1.5 ATR stop, 3 ATR target, 48 closed 15m bars
+  (12-hour maximum horizon). STOP/TARGET may close earlier; TIME exits occur
+  at the close of bar 48.
+- **Compatibility note:** PR #76 originally specified a 16-bar (4-hour)
+  maximum horizon. New simulations use 48 bars. Existing simulation rows are
+  immutable historical records; their `assumptions_json` retains the original
+  horizon and must not be silently reinterpreted or pooled with v2 results.
+  Every new row records `simulation_contract_version=2`,
+  `horizon_bars=48`, `horizon_minutes=720`, and
+  `legacy_pr76_horizon_bars=16`.
 - Taker fee and adverse slippage applied on entry and exit.
 - Conservative stop-first handling when stop and target are both touched in
   one OHLC candle.

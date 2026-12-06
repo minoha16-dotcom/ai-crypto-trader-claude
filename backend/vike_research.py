@@ -18,7 +18,9 @@ from .vike_market_monitor import ensure_market_monitor_schema
 
 LOCKED_START_MS = 1777593600000  # 2026-05-01T00:00:00Z
 LIVE_RESEARCH_START_MS = 1793491200000  # 2026-11-01T00:00:00Z
-HORIZON_BARS = 16
+# Simulation contract v2: 48 closed 15m bars (12 hours). PR #76 used 16.
+HORIZON_BARS = 48
+SIMULATION_CONTRACT_VERSION = 2
 BAR_MS = 900_000
 
 
@@ -202,8 +204,12 @@ def simulate_pending_events(limit=100):
         funding_r = funding_quote / risk_per_unit
         net_r = gross_r - fees_r - funding_r
         assumptions = {
+            "simulation_contract_version": SIMULATION_CONTRACT_VERSION,
+            "horizon_bars": HORIZON_BARS,
+            "horizon_minutes": HORIZON_BARS * 15,
+            "legacy_pr76_horizon_bars": 16,
             "fee_rate_per_side": fee, "slippage_rate_per_side": slip,
-            "horizon_bars": HORIZON_BARS, "stop_atr_multiple": 1.5,
+            "stop_atr_multiple": 1.5,
             "target_atr_multiple": 3.0, "same_bar_stop_target_policy": "STOP_FIRST",
             "funding_source": "STORED_PUBLIC_OBSERVATIONS_ONLY",
         }
@@ -221,11 +227,17 @@ def simulate_pending_events(limit=100):
             )
             db.execute("UPDATE vike_opportunity_events SET status='SIMULATED' WHERE event_key=?", (e["event_key"],))
         completed += 1
-    return {"completed": completed, "pending_maturity": pending}
+    return {
+        "completed": completed,
+        "pending_maturity": pending,
+        "simulation_contract_version": SIMULATION_CONTRACT_VERSION,
+        "horizon_bars": HORIZON_BARS,
+        "horizon_minutes": HORIZON_BARS * 15,
+    }
 
 
 def mature_labels(limit=500):
-    """Create labels only after the full fixed horizon has elapsed and a sim closed."""
+    """Create labels after simulation close; STOP/TARGET may exit early, TIME exits at bar 48."""
     ensure_research_schema()
     now = int(time.time() * 1000)
     with connect() as db:
