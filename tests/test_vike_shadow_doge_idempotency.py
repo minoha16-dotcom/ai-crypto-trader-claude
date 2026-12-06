@@ -95,11 +95,13 @@ class _IdempotentDB:
         if normalized.startswith("insert into ml_shadow_predictions"):
             model_version, artifact_sha, symbol, side, timeframe, signal_ms = params[:6]
             key = (symbol, side, timeframe, signal_ms, model_version)
-            self.predictions.setdefault(key, {
+            if key in self.predictions:
+                return _Cursor(None)
+            self.predictions[key] = {
                 "id": len(self.predictions) + 1,
                 "artifact_sha256": artifact_sha,
                 "probability": params[6],
-            })
+            }
             return _Cursor({"id": self.predictions[key]["id"]})
 
         if normalized.startswith("insert into vike_shadow_observations"):
