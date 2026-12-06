@@ -18,7 +18,7 @@ from sklearn.metrics import roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from backend.ml_shadow import RAW_FEATURE_NAMES, direction_aligned_features
+from backend.ml_shadow import RAW_FEATURE_NAMES, FEATURE_NAMES, direction_aligned_features
 
 CUTOFF_MS = 1777593600000
 MIN_GROUP_SAMPLES = 200
@@ -60,7 +60,7 @@ def bootstrap_lower_bound(values, iterations=2000, seed=17):
 def evaluate(rows):
     if len(rows) < MIN_GROUP_SAMPLES:
         return {"verdict": "REJECTED_INSUFFICIENT_SAMPLES", "sample_count": len(rows)}
-    x = np.asarray([[r[1][name] for name in RAW_FEATURE_NAMES] for r in rows], dtype=float)
+    x = np.asarray([[r[1][name] for name in FEATURE_NAMES] for r in rows], dtype=float)
     y = np.asarray([r[2] for r in rows], dtype=int)
     net = np.asarray([r[3] for r in rows], dtype=float)
     # Expanding chronological folds: train strictly before each OOS segment.
