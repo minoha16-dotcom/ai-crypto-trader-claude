@@ -189,8 +189,8 @@ def test_shadow_probability_never_changes_technical_ranking(monkeypatch):
         )
         return asyncio.run(main_module.vike_ai_scan())
 
-    disabled = await run(False)
-    enabled = await run(True)
+    disabled = run(False)
+    enabled = run(True)
 
     disabled_order = [(row["symbol"], row["side"], row["technical_score"], row["rank"])
                       for row in disabled["results"][:2]]
