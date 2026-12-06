@@ -98,8 +98,8 @@ class _FakeDB:
     def execute(self, sql, params=()):
         self.statements.append((sql, params))
         normalized = " ".join(sql.lower().split())
-        if normalized.startswith("select id from ml_shadow_predictions"):
-            return _Cursor(None)
+        if normalized.startswith("insert into ml_shadow_predictions"):
+            return _Cursor({"id": len(self.statements)})
         if "insert into vike_shadow_observations" in normalized:
             return _Cursor({"id": len(self.statements)})
         return _Cursor(None)

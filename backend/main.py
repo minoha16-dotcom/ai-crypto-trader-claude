@@ -795,19 +795,15 @@ async def vike_ai_scan(symbols: str | None = None):
 
             with connect() as db:
                 if prediction:
-                    existing_prediction = db.execute(
-                        "SELECT id FROM ml_shadow_predictions WHERE symbol=? AND side=? AND timeframe=? AND signal_time_ms=? AND model_version=? LIMIT 1",
-                        (prediction["symbol"], prediction["side"], prediction["timeframe"],
-                         prediction["signal_time_ms"], prediction["model_version"]),
-                    ).fetchone()
-                    if not existing_prediction:
-                        db.execute(
-                            "INSERT INTO ml_shadow_predictions(model_version,artifact_sha256,symbol,side,timeframe,signal_time_ms,probability,features_sha256,payload) VALUES(?,?,?,?,?,?,?,?,?)",
-                            (prediction["model_version"], prediction["artifact_sha256"], prediction["symbol"],
-                             prediction["side"], prediction["timeframe"], prediction["signal_time_ms"],
-                             prediction["probability"], feature_sha, json.dumps(prediction, sort_keys=True,
-                             separators=(",", ":"), allow_nan=False)),
-                        )
+                    prediction_cursor = db.execute(
+                        "INSERT INTO ml_shadow_predictions(model_version,artifact_sha256,symbol,side,timeframe,signal_time_ms,probability,features_sha256,payload) "
+                        "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id",
+                        (prediction["model_version"], prediction["artifact_sha256"], prediction["symbol"],
+                         prediction["side"], prediction["timeframe"], prediction["signal_time_ms"],
+                         prediction["probability"], feature_sha, json.dumps(prediction, sort_keys=True,
+                         separators=(",", ":"), allow_nan=False)),
+                    )
+                    if prediction_cursor.fetchone() is not None:
                         model_predictions_recorded += 1
                 cursor = db.execute(
                     "INSERT INTO vike_shadow_observations(event_key,symbol,side,timeframe,signal_time_ms,technical_score,features_sha256,model_probability,model_version,artifact_sha256,observation_status,outcome_status,payload) "

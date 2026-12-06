@@ -225,6 +225,17 @@ def init_db():
         db.execute("CREATE INDEX IF NOT EXISTS idx_signals_archived_id ON signals(archived_at, id)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_ml_shadow_created_id ON ml_shadow_predictions(created_at, id)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_ml_shadow_symbol_side_time ON ml_shadow_predictions(symbol, side, signal_time_ms)")
+        # Preserve any historical duplicates, but enforce uniqueness for every
+        # prediction row created after this migration. The partial unique index
+        # avoids destructive cleanup while closing concurrent insert races.
+        max_prediction_id = db.execute(
+            "SELECT COALESCE(MAX(id), 0) AS max_id FROM ml_shadow_predictions"
+        ).fetchone()["max_id"]
+        db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_ml_shadow_prediction_event "
+            f"ON ml_shadow_predictions(model_version, symbol, side, timeframe, signal_time_ms) "
+            f"WHERE id > {int(max_prediction_id)}"
+        )
         db.execute("CREATE INDEX IF NOT EXISTS idx_vike_shadow_time ON vike_shadow_observations(signal_time_ms, id)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_vike_shadow_symbol_side ON vike_shadow_observations(symbol, side, signal_time_ms)")
 
