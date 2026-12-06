@@ -59,6 +59,11 @@ def ensure_research_schema():
         db.execute("CREATE INDEX IF NOT EXISTS idx_vike_labels_time ON vike_matured_labels(signal_time_ms, training_eligible)")
 
 
+def _ccxt_symbol(symbol):
+    base = str(symbol).upper().removesuffix('USDT')
+    return f'{base}/USDT:USDT'
+
+
 def _event_key(candidate):
     return "|".join((
         "BINANCE_USDM", candidate["symbol"], candidate["side"],
@@ -95,7 +100,7 @@ def persist_candidates(candidates):
             # market collector table, establishing explicit data lineage.
             source = db.execute(
                 "SELECT 1 FROM vike_market_candles WHERE symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
-                (f'{c["symbol"][:3]}/USDT:USDT', ts - 899999),
+                (_ccxt_symbol(c["symbol"]), ts - 899999),
             ).fetchone()
             if not source:
                 errors.append({"symbol": c["symbol"], "reason": "SOURCE_CANDLE_NOT_STORED"})
@@ -147,7 +152,7 @@ def simulate_pending_events(limit=100):
             bars = db.execute(
                 "SELECT * FROM vike_market_candles WHERE symbol=? AND timeframe='15m' "
                 "AND open_time_ms>? ORDER BY open_time_ms LIMIT ?",
-                (f'{e["symbol"][:3]}/USDT:USDT', entry_ts - 899999, HORIZON_BARS),
+                (_ccxt_symbol(e["symbol"]), entry_ts - 899999, HORIZON_BARS),
             ).fetchall()
         if len(bars) < HORIZON_BARS:
             pending += 1
@@ -186,7 +191,7 @@ def simulate_pending_events(limit=100):
             funding_rows = db.execute(
                 "SELECT funding_rate, mark_price FROM vike_funding_observations "
                 "WHERE symbol=? AND funding_time_ms>? AND funding_time_ms<=?",
-                (f'{e["symbol"][:3]}/USDT:USDT', entry_ts, exit_ts),
+                (_ccxt_symbol(e["symbol"]), entry_ts, exit_ts),
             ).fetchall()
         for fr in funding_rows:
             mark = float(fr["mark_price"] or entry_fill)
