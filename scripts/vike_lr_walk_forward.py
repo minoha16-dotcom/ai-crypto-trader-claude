@@ -145,9 +145,10 @@ def evaluate_group(rows, symbol, side):
         })
 
     evaluated = [f for f in fold_reports if f["verdict"] == "EVALUATED"]
-    lower = bootstrap_lower_bound(uplifts)
+    lower_raw = bootstrap_lower_bound(uplifts)
+    lower = lower_raw if math.isfinite(lower_raw) else None
     valid = len(evaluated) == FOLDS
-    positive = valid and all(f["uplift_net_r"] > 0 for f in evaluated) and lower > 0
+    positive = valid and lower is not None and all(f["uplift_net_r"] > 0 for f in evaluated) and lower > 0
     verdict = (
         "RESEARCH_UPLIFT_CANDIDATE_NOT_APPROVED" if positive
         else "REJECTED_INSUFFICIENT_VALID_FOLDS" if not valid
