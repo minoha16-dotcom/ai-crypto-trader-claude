@@ -136,6 +136,9 @@ def test_research_capture_persists_opportunity_and_shadow_with_identical_key(mon
 def test_acceptance_gate_requires_complete_linked_chain_and_rejects_missing_shadow(monkeypatch, tmp_path):
     db_path = tmp_path / "vike-acceptance.sqlite3"
     monkeypatch.setattr(database.settings, "database_url", f"sqlite:///{db_path}")
+    monkeypatch.setattr(research.settings, "ml_shadow_mode_enabled", False)
+    monkeypatch.setattr(research.settings, "ml_shadow_model_path", "")
+    monkeypatch.delenv("ML_SHADOW_MODEL_JSON_BASE64", raising=False)
     database.init_db()
     research.ensure_research_schema()
 
