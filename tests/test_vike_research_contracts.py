@@ -33,14 +33,15 @@ def test_ccxt_symbol_mapping_handles_variable_base_lengths(symbol, expected):
 
 def test_shadow_parent_guard_rejects_missing_or_mismatched_opportunity():
     expected = {
-        "event_key": "BTCUSDT:LONG:15m:1800000000899999",
+        "event_key": "v2|binance_usdm|BINANCE_USDM_PERPETUAL|BTCUSDT|LONG|15m|1800000000899999",
+        "source_exchange": "binance_usdm", "market_scope": "BINANCE_USDM_PERPETUAL",
         "symbol": "BTCUSDT", "side": "LONG", "timeframe": "15m",
         "signal_time_ms": 1800000000899999,
         "feature_available_time_ms": 1800000000899999,
         "htf_1h_close_time_ms": 1799999999999,
         "htf_4h_close_time_ms": 1799999999999,
         "entry_price": 100.0,
-        "source_candle_key": "BTCUSDT|15m|1800000000000000",
+        "source_candle_key": "binance_usdm|BTCUSDT|15m|1800000000000000",
     }
     class Cursor:
         def __init__(self, row): self.row = row
@@ -65,10 +66,24 @@ def test_opportunity_and_shadow_share_the_same_event_key():
         "signal_time_ms": 1800000000899999,
         "event_source": "DONCHIAN_20_CLOSED_15M",
     }
-    expected = "BTCUSDT:LONG:15m:1800000000899999"
+    expected = "v2|binance_usdm|BINANCE_USDM_PERPETUAL|BTCUSDT|LONG|15m|1800000000899999"
     assert vike_event_key(candidate) == expected
     assert research._event_key(candidate) == expected
 
+
+
+def test_event_identity_isolated_by_exchange_and_market_scope():
+    base = {
+        "symbol": "BTCUSDT", "side": "LONG", "timeframe": "15m",
+        "signal_time_ms": 1800000000899999,
+        "source_exchange": "binance_usdm",
+        "market_scope": "BINANCE_USDM_PERPETUAL",
+    }
+    kucoin = dict(base, source_exchange="kucoin_futures",
+                  market_scope="KUCOIN_FUTURES_PERPETUAL")
+    assert vike_event_key(base) != vike_event_key(kucoin)
+    with pytest.raises(ValueError, match="source exchange and market scope"):
+        vike_event_key(dict(kucoin, market_scope="BINANCE_USDM_PERPETUAL"))
 
 def test_simulation_horizon_requires_exact_next_48_contiguous_closed_bars():
     entry_time = 1_800_000_000_000
@@ -132,15 +147,17 @@ def test_research_capture_persists_opportunity_and_shadow_with_identical_key(mon
                 return Cursor({"close_time_ms": params[1]})
             if "timeframe='4h'" in normalized:
                 return Cursor({"close_time_ms": params[1]})
-            if normalized.startswith("select event_key,symbol,side,timeframe,signal_time_ms"):
+            if normalized.startswith("select event_key,source_exchange,market_scope,symbol,side,timeframe,signal_time_ms"):
                 return Cursor({
-                    "event_key": params[0], "symbol": "BTCUSDT", "side": "LONG",
+                    "event_key": params[0], "source_exchange": "binance_usdm",
+                    "market_scope": "BINANCE_USDM_PERPETUAL",
+                    "symbol": "BTCUSDT", "side": "LONG",
                     "timeframe": "15m", "signal_time_ms": signal_time,
                     "feature_available_time_ms": signal_time,
                     "htf_1h_close_time_ms": int(candidate["htf_1h_close_time_ms"]),
                     "htf_4h_close_time_ms": int(candidate["htf_4h_close_time_ms"]),
                     "entry_price": 100.0,
-                    "source_candle_key": "BTCUSDT|15m|" + str(source_open),
+                    "source_candle_key": "binance_usdm|BTCUSDT|15m|" + str(source_open),
                 })
             if normalized.startswith("insert into vike_shadow_observations"):
                 return Cursor({"id": 1})
@@ -188,7 +205,7 @@ def test_acceptance_gate_requires_complete_linked_chain_and_rejects_missing_shad
     h4_close = signal_time - signal_time % 14_400_000 + 14_399_999
     if h4_close > signal_time:
         h4_close -= 14_400_000
-    event_key = f"BTCUSDT:LONG:15m:{signal_time}"
+    event_key = f"v2|binance_usdm|BINANCE_USDM_PERPETUAL|BTCUSDT|LONG|15m|{signal_time}"
     symbol = "BTC/USDT:USDT"
     assumptions = {
         "simulation_contract_version": research.SIMULATION_CONTRACT_VERSION,
@@ -220,7 +237,7 @@ def test_acceptance_gate_requires_complete_linked_chain_and_rejects_missing_shad
             "entry_price,atr,stop_price,target_price,feature_json,source_candle_key,status,created_at_ms) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (event_key, "BTCUSDT", "LONG", "15m", signal_time, signal_time, h1_close, h4_close,
-             100.0, 1.0, 98.5, 103.0, "{}", f"BTCUSDT|15m|{source_open}", "SIMULATED", now),
+             100.0, 1.0, 98.5, 103.0, "{}", f"binance_usdm|BTCUSDT|15m|{source_open}", "SIMULATED", now),
         )
         db.execute(
             "INSERT INTO vike_shadow_observations(event_key,symbol,side,timeframe,signal_time_ms,"
