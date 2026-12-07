@@ -1,9 +1,12 @@
 import csv
+from contextlib import contextmanager
 
 import pytest
 
+from backend import database
 from backend import vike_research as research
 from backend.ml_shadow import RAW_FEATURE_NAMES, FEATURE_NAMES
+from backend.vike_live import vike_event_key
 from scripts import vike_lr_walk_forward as wfo
 
 
@@ -25,6 +28,196 @@ def test_event_key_is_deterministic_and_direction_specific():
 ])
 def test_ccxt_symbol_mapping_handles_variable_base_lengths(symbol, expected):
     assert research._ccxt_symbol(symbol) == expected
+
+
+
+def test_opportunity_and_shadow_share_the_same_event_key():
+    candidate = {
+        "symbol": "BTCUSDT", "side": "LONG", "timeframe": "15m",
+        "signal_time_ms": 1800000000899999,
+        "event_source": "DONCHIAN_20_CLOSED_15M",
+    }
+    expected = "BTCUSDT:LONG:15m:1800000000899999"
+    assert vike_event_key(candidate) == expected
+    assert research._event_key(candidate) == expected
+
+
+def test_simulation_horizon_requires_exact_next_48_contiguous_closed_bars():
+    entry_time = 1_800_000_000_000
+    bars = []
+    for index in range(research.HORIZON_BARS):
+        open_time = entry_time + 1 + index * research.BAR_MS
+        bars.append({
+            "open_time_ms": open_time,
+            "close_time_ms": open_time + research.BAR_MS - 1,
+        })
+    now = bars[-1]["close_time_ms"] + 1
+    assert research._has_complete_horizon(bars, entry_time, now)
+
+    gap = [dict(bar) for bar in bars]
+    gap[20]["open_time_ms"] += research.BAR_MS
+    gap[20]["close_time_ms"] += research.BAR_MS
+    assert not research._has_complete_horizon(gap, entry_time, now)
+
+    missing_first = bars[1:]
+    assert not research._has_complete_horizon(missing_first, entry_time, now)
+
+
+
+
+def test_research_capture_persists_opportunity_and_shadow_with_identical_key(monkeypatch):
+    signal_time = research.LIVE_RESEARCH_START_MS + research.BAR_MS - 1
+    source_open = signal_time - research.BAR_MS + 1
+    candidate = {
+        "symbol": "BTCUSDT", "side": "LONG", "timeframe": "15m",
+        "market_scope": "BINANCE_USDM_PERPETUAL",
+        "signal_time_ms": signal_time, "feature_available_time_ms": signal_time,
+        "htf_1h_close_time_ms": (signal_time - signal_time % 3_600_000 + 3_599_999) if (signal_time - signal_time % 3_600_000 + 3_599_999) <= signal_time else (signal_time - signal_time % 3_600_000 - 1),
+        "htf_4h_close_time_ms": (signal_time - signal_time % 14_400_000 + 14_399_999) if (signal_time - signal_time % 14_400_000 + 14_399_999) <= signal_time else (signal_time - signal_time % 14_400_000 - 1),
+        "raw_features": {
+            "ret_1": 0.01, "ret_4": 0.02, "ret_16": 0.03,
+            "atr_pct": 0.01, "donchian_width_pct": 0.02,
+            "channel_position": 1.2, "volume_ratio": 2.0, "rsi14": 0.6,
+            "hour_sin": 0.0, "hour_cos": 1.0,
+            "htf_1h_ret_1": 0.01, "htf_1h_ret_4": 0.02,
+            "htf_4h_ret_1": 0.03, "htf_4h_ret_4": 0.04,
+        },
+        "price": 100.0, "atr": 1.0,
+        "event_source": "DONCHIAN_20_CLOSED_15M",
+    }
+    statements = []
+
+    class Cursor:
+        rowcount = 1
+        def __init__(self, row=None):
+            self.row = row
+        def fetchone(self):
+            return self.row
+
+    class DB:
+        def execute(self, sql, params=()):
+            normalized = " ".join(sql.lower().split())
+            statements.append((normalized, params))
+            if normalized.startswith("select close_time_ms,close"):
+                return Cursor({"close_time_ms": signal_time, "close": 100.0})
+            if "timeframe='1h'" in normalized:
+                return Cursor({"close_time_ms": params[1]})
+            if "timeframe='4h'" in normalized:
+                return Cursor({"close_time_ms": params[1]})
+            if normalized.startswith("insert into vike_shadow_observations"):
+                return Cursor({"id": 1})
+            return Cursor({"id": 1})
+
+    @contextmanager
+    def fake_connect():
+        yield DB()
+
+    monkeypatch.setattr(research, "ensure_research_schema", lambda: None)
+    monkeypatch.setattr(research, "connect", fake_connect)
+    monkeypatch.setattr(research.settings, "ml_shadow_mode_enabled", False)
+    monkeypatch.setattr(research.settings, "ml_shadow_model_path", "")
+    monkeypatch.delenv("ML_SHADOW_MODEL_JSON_BASE64", raising=False)
+
+    result = research.persist_candidates([candidate])
+    event_key = research._event_key(candidate)
+    opportunity = next(params for sql, params in statements if sql.startswith("insert into vike_opportunity_events"))
+    shadow = next(params for sql, params in statements if sql.startswith("insert into vike_shadow_observations"))
+
+    assert opportunity[0] == shadow[0] == event_key
+    assert result["inserted"] == 1
+    assert result["shadow_observations_inserted"] == 1
+    assert result["model_predictions_inserted"] == 0
+    source_lookup = next(params for sql, params in statements if sql.startswith("select close_time_ms,close"))
+    assert source_lookup[1] == source_open
+
+
+
+
+def test_acceptance_gate_requires_complete_linked_chain_and_rejects_missing_shadow(monkeypatch, tmp_path):
+    db_path = tmp_path / "vike-acceptance.sqlite3"
+    monkeypatch.setattr(database.settings, "database_url", f"sqlite:///{db_path}")
+    monkeypatch.setattr(research.settings, "ml_shadow_mode_enabled", False)
+    monkeypatch.setattr(research.settings, "ml_shadow_model_path", "")
+    monkeypatch.delenv("ML_SHADOW_MODEL_JSON_BASE64", raising=False)
+    database.init_db()
+    research.ensure_research_schema()
+
+    signal_time = research.LIVE_RESEARCH_START_MS + research.BAR_MS - 1
+    source_open = signal_time - research.BAR_MS + 1
+    h1_close = signal_time - signal_time % 3_600_000 + 3_599_999
+    if h1_close > signal_time:
+        h1_close -= 3_600_000
+    h4_close = signal_time - signal_time % 14_400_000 + 14_399_999
+    if h4_close > signal_time:
+        h4_close -= 14_400_000
+    event_key = f"BTCUSDT:LONG:15m:{signal_time}"
+    symbol = "BTC/USDT:USDT"
+    assumptions = {
+        "simulation_contract_version": research.SIMULATION_CONTRACT_VERSION,
+        "horizon_bars": research.HORIZON_BARS,
+        "horizon_minutes": research.HORIZON_BARS * 15,
+    }
+    now = int(__import__("time").time() * 1000)
+    exit_time = signal_time + research.HORIZON_BARS * research.BAR_MS
+
+    with database.connect() as db:
+        db.execute(
+            "INSERT INTO vike_market_candles(exchange,symbol,timeframe,open_time_ms,close_time_ms,"
+            "open,high,low,close,volume,collected_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            ("binance_usdm", symbol, "15m", source_open, signal_time, 100.0, 101.0, 99.0, 100.0, 10.0, now),
+        )
+        for timeframe, close_time, duration in (
+            ("1h", h1_close, 3_600_000), ("4h", h4_close, 14_400_000)
+        ):
+            open_time = close_time - duration + 1
+            db.execute(
+                "INSERT INTO vike_market_candles(exchange,symbol,timeframe,open_time_ms,close_time_ms,"
+                "open,high,low,close,volume,collected_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("binance_usdm", symbol, timeframe, open_time, close_time,
+                 100.0, 101.0, 99.0, 100.0, 10.0, now),
+            )
+        db.execute(
+            "INSERT INTO vike_opportunity_events(event_key,symbol,side,timeframe,signal_time_ms,"
+            "feature_available_time_ms,htf_1h_close_time_ms,htf_4h_close_time_ms,"
+            "entry_price,atr,stop_price,target_price,feature_json,source_candle_key,status,created_at_ms) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (event_key, "BTCUSDT", "LONG", "15m", signal_time, signal_time, h1_close, h4_close,
+             100.0, 1.0, 98.5, 103.0, "{}", f"BTCUSDT|15m|{source_open}", "SIMULATED", now),
+        )
+        db.execute(
+            "INSERT INTO vike_shadow_observations(event_key,symbol,side,timeframe,signal_time_ms,"
+            "technical_score,features_sha256,model_probability,model_version,artifact_sha256,"
+            "observation_status,outcome_status,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (event_key, "BTCUSDT", "LONG", "15m", signal_time, 75.0, "a" * 64,
+             None, None, None, "OBSERVED", "PENDING", "{}"),
+        )
+        db.execute(
+            "INSERT INTO vike_paper_simulations(event_key,symbol,side,entry_time_ms,exit_time_ms,"
+            "entry_price,exit_price,stop_price,target_price,exit_reason,gross_r,fees_r,funding_r,"
+            "net_r,bars_held,status,assumptions_json,created_at_ms) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (event_key, "BTCUSDT", "LONG", signal_time, exit_time, 100.0, 101.0, 98.5, 103.0,
+             "TIME", 0.5, 0.1, 0.0, 0.4, 48, "CLOSED",
+             __import__("json").dumps(assumptions), now),
+        )
+        db.execute(
+            "INSERT INTO vike_matured_labels(event_key,symbol,side,signal_time_ms,feature_json,"
+            "gross_r,fees_r,funding_r,net_r,label,exit_reason,matured_at_ms,training_eligible) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (event_key, "BTCUSDT", "LONG", signal_time, "{}", 0.5, 0.1, 0.0, 0.4,
+             1, "TIME", now, 0),
+        )
+
+    accepted = research.acceptance_report()
+    assert accepted["verdict"] == "ACCEPTED"
+    assert all(accepted["checks"].values())
+
+    with database.connect() as db:
+        db.execute("DELETE FROM vike_shadow_observations WHERE event_key=?", (event_key,))
+    rejected = research.acceptance_report()
+    assert rejected["verdict"] == "REJECTED"
+    assert "every_opportunity_has_shadow" in rejected["blockers"]
+
 
 
 def test_forward_research_gate_is_after_locked_holdout():

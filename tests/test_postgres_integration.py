@@ -1,5 +1,6 @@
 """PostgreSQL integration tests. Run against a disposable CI database only."""
 import os
+import time
 
 import pytest
 
@@ -141,3 +142,41 @@ def test_postgres_monitor_advisory_lock_has_one_leader(postgres_db):
         assert first is True
         with _monitor_leader_lock() as second:
             assert second is False
+
+
+
+def test_postgres_vike_event_key_schema_and_shadow_prediction_idempotency(postgres_db):
+    from backend.vike_research import ensure_research_schema
+
+    init_db()
+    ensure_research_schema()
+    event_key = f"BTCUSDT:LONG:15m:{time.time_ns()}"
+    values = (
+        "postgres-shadow-test", "a" * 64, "BTCUSDT", "LONG", "15m",
+        1796543099999, 0.64, "b" * 64, "{}", event_key,
+    )
+    insert = (
+        "INSERT INTO ml_shadow_predictions(model_version,artifact_sha256,symbol,side,timeframe,"
+        "signal_time_ms,probability,features_sha256,payload,event_key) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id"
+    )
+
+    with connect() as db:
+        first = db.execute(insert, values).fetchone()
+        duplicate = db.execute(
+            insert,
+            ("postgres-shadow-test", "c" * 64, "BTCUSDT", "LONG", "15m",
+             1796543099999, 0.81, "d" * 64, "{}", event_key),
+        ).fetchone()
+        count = db.execute(
+            "SELECT COUNT(*) AS count FROM ml_shadow_predictions WHERE event_key=? AND model_version=?",
+            (event_key, "postgres-shadow-test"),
+        ).fetchone()["count"]
+        event_table = db.execute(
+            "SELECT to_regclass('public.vike_opportunity_events') AS table_name"
+        ).fetchone()["table_name"]
+
+    assert first is not None
+    assert duplicate is None
+    assert count == 1
+    assert event_table == "vike_opportunity_events"
