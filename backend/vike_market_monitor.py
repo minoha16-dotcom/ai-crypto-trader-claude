@@ -129,7 +129,20 @@ def _persist_candle(symbol, timeframe, candle, collected_at_ms):
             ("binance_usdm", symbol, timeframe, int(open_time), close_time,
              *values, int(collected_at_ms)),
         )
-        return max(0, cursor.rowcount)
+        if cursor.rowcount > 0:
+            return cursor.rowcount
+        existing = db.execute(
+            "SELECT close_time_ms,open,high,low,close,volume FROM vike_market_candles "
+            "WHERE exchange=? AND symbol=? AND timeframe=? AND open_time_ms=?",
+            ("binance_usdm", symbol, timeframe, int(open_time)),
+        ).fetchone()
+        expected = (close_time, *values)
+        actual = tuple(existing[name] for name in (
+            "close_time_ms", "open", "high", "low", "close", "volume"
+        )) if existing else None
+        if actual != expected:
+            raise ValueError("Conflicting duplicate candle differs from the stored OHLCV row")
+        return 0
 
 
 def _persist_funding(symbol, funding, collected_at_ms):
