@@ -1,0 +1,60 @@
+name: Vike bounded market-data cycle
+
+on:
+  schedule:
+    # One bounded collection pass per quarter-hour; no persistent worker or loop.
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vike-bounded-market-data-cycle
+  cancel-in-progress: false
+
+jobs:
+  collect-once:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Validate runtime secrets
+        env:
+          VIKE_BASE_URL: ${{ secrets.VIKE_BASE_URL }}
+          VIKE_DASHBOARD_USERNAME: ${{ secrets.VIKE_DASHBOARD_USERNAME }}
+          VIKE_DASHBOARD_PASSWORD: ${{ secrets.VIKE_DASHBOARD_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$VIKE_BASE_URL"
+          test -n "$VIKE_DASHBOARD_USERNAME"
+          test -n "$VIKE_DASHBOARD_PASSWORD"
+          case "$VIKE_BASE_URL" in
+            https://*) ;;
+            *) echo "VIKE_BASE_URL must use HTTPS" >&2; exit 1 ;;
+          esac
+
+      - name: Run exactly one authenticated Vike collection cycle
+        env:
+          VIKE_BASE_URL: ${{ secrets.VIKE_BASE_URL }}
+          VIKE_DASHBOARD_USERNAME: ${{ secrets.VIKE_DASHBOARD_USERNAME }}
+          VIKE_DASHBOARD_PASSWORD: ${{ secrets.VIKE_DASHBOARD_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          curl --fail-with-body --silent --show-error \
+            --connect-timeout 15 --max-time 420 \
+            --user "$VIKE_DASHBOARD_USERNAME:$VIKE_DASHBOARD_PASSWORD" \
+            --header "Accept: application/json" \
+            --request POST \
+            --output artifacts/vike-cycle-response.json \
+            --write-out "HTTP %{http_code}\\n" \
+            "${VIKE_BASE_URL%/}/api/vike/research/cycle"
+
+      - name: Preserve cycle response
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vike-cycle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
