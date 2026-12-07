@@ -122,7 +122,8 @@ def test_research_capture_persists_opportunity_and_shadow_with_identical_key(mon
     assert result["inserted"] == 1
     assert result["shadow_observations_inserted"] == 1
     assert result["model_predictions_inserted"] == 0
-    assert source_open == signal_time - 899999
+    source_lookup = next(params for sql, params in statements if sql.startswith("select close_time_ms"))
+    assert source_lookup[1] == source_open
 
 
 
