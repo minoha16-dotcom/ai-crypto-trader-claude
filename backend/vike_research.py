@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 
 from .config import settings
 from .database import connect, _is_postgres
-from .ml_shadow import ShadowModelError, load_artifact, run_shadow_prediction
+from .ml_shadow import ShadowModelError, load_artifact, run_shadow_prediction, validate_causal_timestamps
 from .vike_live import scan_vike_candidates, technical_rank_score, vike_event_key
 from .vike_market_monitor import ensure_market_monitor_schema
 
@@ -38,6 +38,8 @@ def ensure_research_schema():
         db.execute(f"""CREATE TABLE IF NOT EXISTS vike_opportunity_events (
             id {ident}, event_key TEXT NOT NULL UNIQUE, symbol TEXT NOT NULL,
             side TEXT NOT NULL, timeframe TEXT NOT NULL, signal_time_ms BIGINT NOT NULL,
+            feature_available_time_ms BIGINT NOT NULL,
+            htf_1h_close_time_ms BIGINT NOT NULL, htf_4h_close_time_ms BIGINT NOT NULL,
             entry_price DOUBLE PRECISION NOT NULL, atr DOUBLE PRECISION NOT NULL,
             stop_price DOUBLE PRECISION NOT NULL, target_price DOUBLE PRECISION NOT NULL,
             feature_json TEXT NOT NULL, source_candle_key TEXT NOT NULL,
@@ -62,6 +64,15 @@ def ensure_research_schema():
             exit_reason TEXT NOT NULL, matured_at_ms BIGINT NOT NULL,
             training_eligible INTEGER NOT NULL DEFAULT 0
         )""")
+        if _is_postgres():
+            db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS feature_available_time_ms BIGINT")
+            db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS htf_1h_close_time_ms BIGINT")
+            db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS htf_4h_close_time_ms BIGINT")
+        else:
+            event_columns = {row["name"] for row in db.execute("PRAGMA table_info(vike_opportunity_events)").fetchall()}
+            for column in ("feature_available_time_ms", "htf_1h_close_time_ms", "htf_4h_close_time_ms"):
+                if column not in event_columns:
+                    db.execute(f"ALTER TABLE vike_opportunity_events ADD COLUMN {column} BIGINT")
         db.execute("CREATE INDEX IF NOT EXISTS idx_vike_events_time ON vike_opportunity_events(signal_time_ms)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_vike_labels_time ON vike_matured_labels(signal_time_ms, training_eligible)")
 
