@@ -122,6 +122,14 @@ def persist_candidates(candidates):
             errors.append({"symbol": c.get("symbol"), "reason": "INVALID_PRICE_OR_ATR"})
             continue
         side = c["side"]
+        try:
+            validate_causal_timestamps(
+                int(c["signal_time_ms"]), int(c["feature_available_time_ms"]),
+                int(c["htf_1h_close_time_ms"]), int(c["htf_4h_close_time_ms"]),
+            )
+        except (KeyError, TypeError, ValueError, ShadowModelError):
+            errors.append({"symbol": c["symbol"], "reason": "CAUSAL_TIMESTAMP_REJECTED"})
+            continue
         stop = entry - 1.5 * atr if side == "LONG" else entry + 1.5 * atr
         target = entry + 3.0 * atr if side == "LONG" else entry - 3.0 * atr
         key = _event_key(c)
@@ -165,21 +173,39 @@ def persist_candidates(candidates):
         with connect() as db:
             # The opportunity must reference the exact closed source candle.
             source = db.execute(
-                "SELECT close_time_ms FROM vike_market_candles "
+                "SELECT close_time_ms,close FROM vike_market_candles "
                 "WHERE symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
                 (_ccxt_symbol(c["symbol"]), source_open_time),
             ).fetchone()
-            if not source or int(source["close_time_ms"]) != ts:
-                errors.append({"symbol": c["symbol"], "reason": "SOURCE_CANDLE_MISSING_OR_TIMESTAMP_MISMATCH"})
+            h1_source = db.execute(
+                "SELECT close_time_ms FROM vike_market_candles "
+                "WHERE symbol=? AND timeframe='1h' AND close_time_ms=? LIMIT 1",
+                (_ccxt_symbol(c["symbol"]), int(c["htf_1h_close_time_ms"])),
+            ).fetchone()
+            h4_source = db.execute(
+                "SELECT close_time_ms FROM vike_market_candles "
+                "WHERE symbol=? AND timeframe='4h' AND close_time_ms=? LIMIT 1",
+                (_ccxt_symbol(c["symbol"]), int(c["htf_4h_close_time_ms"])),
+            ).fetchone()
+            if (
+                not source or int(source["close_time_ms"]) != ts
+                or float(source["close"]) != entry
+                or not h1_source or not h4_source
+                or int(h1_source["close_time_ms"]) > ts
+                or int(h4_source["close_time_ms"]) > ts
+            ):
+                errors.append({"symbol": c["symbol"], "reason": "SOURCE_OR_HTF_CANDLE_MISSING_OR_MISMATCHED"})
                 continue
 
             cur = db.execute(
                 """INSERT INTO vike_opportunity_events
-                (event_key,symbol,side,timeframe,signal_time_ms,entry_price,atr,stop_price,target_price,
+                (event_key,symbol,side,timeframe,signal_time_ms,feature_available_time_ms,
+                 htf_1h_close_time_ms,htf_4h_close_time_ms,entry_price,atr,stop_price,target_price,
                  feature_json,source_candle_key,status,created_at_ms)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
-                (key, c["symbol"], side, "15m", ts, entry, atr, stop, target,
-                 json.dumps(c["raw_features"], sort_keys=True, allow_nan=False),
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
+                (key, c["symbol"], side, "15m", ts, int(c["feature_available_time_ms"]),
+                 int(c["htf_1h_close_time_ms"]), int(c["htf_4h_close_time_ms"]),
+                 entry, atr, stop, target, json.dumps(c["raw_features"], sort_keys=True, allow_nan=False),
                  candle_key, "PENDING", int(time.time()*1000)),
             )
             inserted += max(0, cur.rowcount)
