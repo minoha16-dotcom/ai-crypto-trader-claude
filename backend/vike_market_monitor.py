@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import re
 import time
 
 import ccxt.async_support as ccxt
@@ -27,6 +28,88 @@ TIMEFRAME_MS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000}
 # Backfill enough history for Donchian/indicator warmup and the 48-bar
 # (12-hour) paper horizon. Binance USD-M supports this bounded page size.
 OHLCV_LIMIT = 200
+
+# Serialize collector cycles in this process and pause after exchange rate limits.
+_COLLECTION_LOCK = asyncio.Lock()
+_RATE_LIMIT_UNTIL_MONOTONIC = 0.0
+_RATE_LIMIT_REASON = None
+
+
+class BinanceMarketDataCooldown(RuntimeError):
+    """Fail-closed local cooldown after a Binance 418/429/DDoS response."""
+
+    def __init__(self, retry_after_seconds, reason):
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+        self.reason = reason
+        super().__init__(
+            f"Binance market-data cooldown active for {self.retry_after_seconds}s "
+            f"({reason}); no request was sent"
+        )
+
+
+def _rate_limit_status(exc):
+    current, visited = exc, set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        name = type(current).__name__.lower()
+        if name == "ddosprotection":
+            return 418
+        if name == "ratelimitexceeded":
+            return 429
+        for attr in ("status_code", "http_status", "status"):
+            try:
+                code = int(getattr(current, attr, None))
+            except (TypeError, ValueError):
+                continue
+            if code in (418, 429):
+                return code
+        current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
+    return None
+
+
+def _activate_rate_limit_cooldown(client, exc):
+    global _RATE_LIMIT_UNTIL_MONOTONIC, _RATE_LIMIT_REASON
+    status = _rate_limit_status(exc)
+    if status is None:
+        return None
+    delay = 300 if status == 418 else 60
+    headers = getattr(client, "last_response_headers", None) or {}
+    if hasattr(headers, "items"):
+        for key, value in headers.items():
+            if str(key).lower() == "retry-after":
+                try:
+                    delay = max(delay, int(float(value)))
+                except (TypeError, ValueError, OverflowError):
+                    pass
+    response_text = " ".join((
+        str(exc), str(getattr(client, "last_http_response", "") or "")
+    ))
+    banned = re.search(
+        r"(?:IP\s+)?banned\s+until\s+(\d{10,13})",
+        response_text, re.IGNORECASE,
+    )
+    if banned:
+        ban_until = int(banned.group(1))
+        if ban_until > 10_000_000_000:
+            ban_until //= 1000
+        delay = max(delay, int(ban_until - time.time()))
+    _RATE_LIMIT_UNTIL_MONOTONIC = max(
+        _RATE_LIMIT_UNTIL_MONOTONIC, time.monotonic() + max(1, delay)
+    )
+    _RATE_LIMIT_REASON = f"{type(exc).__name__} HTTP {status}"
+    remaining = max(1, int(_RATE_LIMIT_UNTIL_MONOTONIC - time.monotonic() + 0.999))
+    return BinanceMarketDataCooldown(remaining, _RATE_LIMIT_REASON)
+
+
+def _ensure_rate_limit_cooldown():
+    global _RATE_LIMIT_UNTIL_MONOTONIC, _RATE_LIMIT_REASON
+    remaining = _RATE_LIMIT_UNTIL_MONOTONIC - time.monotonic()
+    if remaining > 0:
+        raise BinanceMarketDataCooldown(
+            int(remaining + 0.999), _RATE_LIMIT_REASON or "rate limit"
+        )
+    _RATE_LIMIT_UNTIL_MONOTONIC = 0.0
+    _RATE_LIMIT_REASON = None
 
 
 def ensure_market_monitor_schema():
@@ -169,18 +252,28 @@ def _persist_funding(symbol, funding, collected_at_ms):
 
 async def collect_once(exchange=None, symbols=SYMBOLS, timeframes=TIMEFRAMES):
     """Collect one bounded public-data pass. Only fully closed candles are stored."""
+    # Prevent concurrent dashboard requests from creating parallel Binance bursts.
+    await _COLLECTION_LOCK.acquire()
     own_exchange = exchange is None
-    client = exchange or ccxt.binanceusdm({
-        "enableRateLimit": True,
-        "timeout": 20000,
-        "options": {"defaultType": "future"},
-    })
+    client = None
     started = _now_ms()
     collected = _now_ms()
     candles_inserted = funding_inserted = errors = 0
     details = []
     try:
-        await client.load_markets()
+        _ensure_rate_limit_cooldown()
+        client = exchange or ccxt.binanceusdm({
+            "enableRateLimit": True,
+            "timeout": 20000,
+            "options": {"defaultType": "future"},
+        })
+        try:
+            await client.load_markets()
+        except Exception as exc:
+            cooldown = _activate_rate_limit_cooldown(client, exc)
+            if cooldown is not None:
+                raise cooldown from exc
+            raise
         for symbol in symbols:
             if symbol not in client.markets:
                 errors += 1
@@ -203,6 +296,10 @@ async def collect_once(exchange=None, symbols=SYMBOLS, timeframes=TIMEFRAMES):
                             symbol, timeframe, candle, collected
                         )
                 except Exception as exc:
+                    cooldown = _activate_rate_limit_cooldown(client, exc)
+                    if cooldown is not None:
+                        # Never continue issuing requests after Binance signals a ban/limit.
+                        raise cooldown from exc
                     errors += 1
                     details.append({
                         "symbol": symbol, "timeframe": timeframe,
@@ -212,14 +309,20 @@ async def collect_once(exchange=None, symbols=SYMBOLS, timeframes=TIMEFRAMES):
                 funding = await client.fetch_funding_rate(symbol)
                 funding_inserted += _persist_funding(symbol, funding, collected)
             except Exception as exc:
+                cooldown = _activate_rate_limit_cooldown(client, exc)
+                if cooldown is not None:
+                    raise cooldown from exc
                 errors += 1
                 details.append({
                     "symbol": symbol, "operation": "funding",
                     "error": type(exc).__name__,
                 })
     finally:
-        if own_exchange:
-            await client.close()
+        try:
+            if own_exchange and client is not None:
+                await client.close()
+        finally:
+            _COLLECTION_LOCK.release()
 
     finished = _now_ms()
     status = "OK" if errors == 0 else ("PARTIAL" if candles_inserted or funding_inserted else "FAILED")
@@ -252,7 +355,16 @@ async def run_loop(interval_seconds=60, max_backoff_seconds=900, stop_after_cycl
     cycles = 0
     backoff = interval_seconds
     while stop_after_cycles is None or cycles < stop_after_cycles:
-        report = await collect_once()
+        try:
+            report = await collect_once()
+        except Exception as exc:
+            # A rate-limit cooldown is a failed cycle, not a reason to terminate
+            # the explicitly enabled monitor loop.
+            report = {
+                "status": "FAILED", "candles_inserted": 0,
+                "funding_inserted": 0, "errors": 1,
+                "details": [{"error": type(exc).__name__}],
+            }
         cycles += 1
         logger.info("Vike market monitor cycle: %s", report)
         if report["status"] == "OK":

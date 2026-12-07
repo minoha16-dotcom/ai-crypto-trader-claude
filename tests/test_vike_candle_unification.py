@@ -174,3 +174,23 @@ def test_candle_persistence_rejects_changed_values_for_existing_timestamp(monkey
     monkeypatch.setattr(monitor, "connect", Connection)
     with pytest.raises(ValueError, match="Conflicting duplicate candle"):
         monitor._persist_candle("BTC/USDT:USDT", "15m", candle, 2)
+
+
+def test_opportunity_scan_does_not_use_stored_candles_after_incomplete_collection(monkeypatch):
+    calls = []
+
+    async def fake_collect_once(symbols):
+        return {"status": "PARTIAL", "errors": 1, "candles_inserted": 100}
+
+    def forbidden_scan(symbol):
+        calls.append(symbol)
+        raise AssertionError("stored candles must not be scanned after partial collection")
+
+    monkeypatch.setattr(vike_live, "ensure_market_monitor_schema", lambda: None)
+    monkeypatch.setattr(vike_live, "collect_once", fake_collect_once)
+    monkeypatch.setattr(vike_live, "_scan_one", forbidden_scan)
+
+    result = asyncio.run(vike_live.scan_vike_candidates(["BTCUSDT", "ETHUSDT"]))
+    assert calls == []
+    assert [item["status"] for item in result] == ["DATA_UNAVAILABLE", "DATA_UNAVAILABLE"]
+    assert all("collection incomplete" in item["error"] for item in result)
