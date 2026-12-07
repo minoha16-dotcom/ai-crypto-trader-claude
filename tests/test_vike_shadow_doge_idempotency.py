@@ -167,6 +167,7 @@ def test_live_doge_technical_score_and_rank_are_identical_shadow_on_off(monkeypa
     assert shadow_off["model_predictions_recorded"] == 0
     assert shadow_on["model_predictions_recorded"] == 1
     assert on["shadow_status"] == "MODEL_PREDICTION_AVAILABLE"
+    assert on["event_key"] == "DOGEUSDT:LONG:15m:1796543099999"
     assert 0.0 < on["model_probability"] < 1.0
     assert off_trade_calls == on_trade_calls == []
     assert shadow_off_db.trade_insert_count == shadow_on_db.trade_insert_count == 0
