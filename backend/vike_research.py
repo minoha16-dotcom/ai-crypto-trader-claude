@@ -7,18 +7,23 @@ closed-candle Donchian-20 producer and linked to the stored market candle.
 from __future__ import annotations
 
 import json
+import hashlib
 import math
+import os
 import time
 from datetime import datetime, timezone
 
 from .config import settings
 from .database import connect, _is_postgres
-from .vike_live import scan_vike_candidates
+from .ml_shadow import ShadowModelError, load_artifact, run_shadow_prediction, validate_causal_timestamps
+from .vike_live import scan_vike_candidates, technical_rank_score, vike_event_key
 from .vike_market_monitor import ensure_market_monitor_schema
 
 LOCKED_START_MS = 1777593600000  # 2026-05-01T00:00:00Z
 LIVE_RESEARCH_START_MS = 1793491200000  # 2026-11-01T00:00:00Z
-HORIZON_BARS = 16
+# Simulation contract v2: 48 closed 15m bars (12 hours). PR #76 used 16.
+HORIZON_BARS = 48
+SIMULATION_CONTRACT_VERSION = 2
 BAR_MS = 900_000
 
 
@@ -33,6 +38,8 @@ def ensure_research_schema():
         db.execute(f"""CREATE TABLE IF NOT EXISTS vike_opportunity_events (
             id {ident}, event_key TEXT NOT NULL UNIQUE, symbol TEXT NOT NULL,
             side TEXT NOT NULL, timeframe TEXT NOT NULL, signal_time_ms BIGINT NOT NULL,
+            feature_available_time_ms BIGINT NOT NULL,
+            htf_1h_close_time_ms BIGINT NOT NULL, htf_4h_close_time_ms BIGINT NOT NULL,
             entry_price DOUBLE PRECISION NOT NULL, atr DOUBLE PRECISION NOT NULL,
             stop_price DOUBLE PRECISION NOT NULL, target_price DOUBLE PRECISION NOT NULL,
             feature_json TEXT NOT NULL, source_candle_key TEXT NOT NULL,
@@ -57,6 +64,15 @@ def ensure_research_schema():
             exit_reason TEXT NOT NULL, matured_at_ms BIGINT NOT NULL,
             training_eligible INTEGER NOT NULL DEFAULT 0
         )""")
+        if _is_postgres():
+            db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS feature_available_time_ms BIGINT")
+            db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS htf_1h_close_time_ms BIGINT")
+            db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS htf_4h_close_time_ms BIGINT")
+        else:
+            event_columns = {row["name"] for row in db.execute("PRAGMA table_info(vike_opportunity_events)").fetchall()}
+            for column in ("feature_available_time_ms", "htf_1h_close_time_ms", "htf_4h_close_time_ms"):
+                if column not in event_columns:
+                    db.execute(f"ALTER TABLE vike_opportunity_events ADD COLUMN {column} BIGINT")
         db.execute("CREATE INDEX IF NOT EXISTS idx_vike_events_time ON vike_opportunity_events(signal_time_ms)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_vike_labels_time ON vike_matured_labels(signal_time_ms, training_eligible)")
 
@@ -67,17 +83,30 @@ def _ccxt_symbol(symbol):
 
 
 def _event_key(candidate):
-    return "|".join((
-        "BINANCE_USDM", candidate["symbol"], candidate["side"],
-        candidate["timeframe"], str(int(candidate["signal_time_ms"])),
-        candidate["event_source"],
-    ))
+    return vike_event_key(candidate)
 
 
 def persist_candidates(candidates):
+    """Persist opportunities and their diagnostic Shadow observations under one event key."""
     ensure_research_schema()
     inserted = 0
+    shadow_inserted = 0
+    predictions_inserted = 0
     errors = []
+    model_state = "DISABLED"
+    artifact_configured = bool(
+        settings.ml_shadow_model_path or os.getenv("ML_SHADOW_MODEL_JSON_BASE64", "").strip()
+    )
+    if settings.ml_shadow_mode_enabled:
+        if not artifact_configured:
+            model_state = "ARTIFACT_NOT_CONFIGURED"
+        else:
+            try:
+                load_artifact(settings.ml_shadow_model_path or None)
+                model_state = "READY"
+            except ShadowModelError:
+                model_state = "ARTIFACT_INVALID"
+
     for c in candidates:
         if c.get("event_source") != "DONCHIAN_20_CLOSED_15M":
             continue
@@ -93,31 +122,126 @@ def persist_candidates(candidates):
             errors.append({"symbol": c.get("symbol"), "reason": "INVALID_PRICE_OR_ATR"})
             continue
         side = c["side"]
+        try:
+            validate_causal_timestamps(
+                int(c["signal_time_ms"]), int(c["feature_available_time_ms"]),
+                int(c["htf_1h_close_time_ms"]), int(c["htf_4h_close_time_ms"]),
+            )
+        except (KeyError, TypeError, ValueError, ShadowModelError):
+            errors.append({"symbol": c["symbol"], "reason": "CAUSAL_TIMESTAMP_REJECTED"})
+            continue
         stop = entry - 1.5 * atr if side == "LONG" else entry + 1.5 * atr
         target = entry + 3.0 * atr if side == "LONG" else entry - 3.0 * atr
         key = _event_key(c)
-        candle_key = f'{c["symbol"]}|15m|{ts - 899999}'
+        source_open_time = ts - 899999
+        candle_key = f'{c["symbol"]}|15m|{source_open_time}'
+
+        # The technical score controls ranking only. Shadow probability is
+        # diagnostic telemetry and is never used to reorder or authorize trades.
+        ranking = technical_rank_score(c)
+        prediction = None
+        shadow_status = model_state
+        if model_state == "READY":
+            try:
+                prediction = run_shadow_prediction(c, settings.ml_shadow_model_path or None)
+                shadow_status = "MODEL_PREDICTION_AVAILABLE"
+            except ShadowModelError:
+                shadow_status = "MODEL_INPUT_REJECTED"
+
+        if prediction:
+            prediction["event_key"] = key
+        feature_source = prediction["features"] if prediction else c["raw_features"]
+        feature_json = json.dumps(feature_source, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        feature_sha = hashlib.sha256(feature_json.encode("utf-8")).hexdigest()
+        probability = float(prediction["probability"]) if prediction else None
+        model_version = prediction["model_version"] if prediction else None
+        artifact_sha = prediction["artifact_sha256"] if prediction else None
+        observation = dict(c)
+        observation.update({
+            "event_key": key,
+            "technical_score": ranking["score"],
+            "technical_score_components": ranking["components"],
+            "ranking_policy": ranking["policy"],
+            "model_probability": probability,
+            "model_version": model_version,
+            "shadow_status": shadow_status,
+            "observation_status": "OBSERVED",
+            "outcome_status": "PENDING",
+            "diagnostic_only": True,
+            "trade_decision_changed": False,
+        })
+        audit_json = json.dumps(observation, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
         with connect() as db:
-            # Only persist an event when the source closed candle exists in the
-            # market collector table, establishing explicit data lineage.
+            # The opportunity must reference the exact closed source candle.
             source = db.execute(
-                "SELECT 1 FROM vike_market_candles WHERE symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
-                (_ccxt_symbol(c["symbol"]), ts - 899999),
+                "SELECT close_time_ms,close FROM vike_market_candles "
+                "WHERE exchange='binance_usdm' AND symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
+                (_ccxt_symbol(c["symbol"]), source_open_time),
             ).fetchone()
-            if not source:
-                errors.append({"symbol": c["symbol"], "reason": "SOURCE_CANDLE_NOT_STORED"})
+            h1_source = db.execute(
+                "SELECT close_time_ms FROM vike_market_candles "
+                "WHERE exchange='binance_usdm' AND symbol=? AND timeframe='1h' AND close_time_ms=? LIMIT 1",
+                (_ccxt_symbol(c["symbol"]), int(c["htf_1h_close_time_ms"])),
+            ).fetchone()
+            h4_source = db.execute(
+                "SELECT close_time_ms FROM vike_market_candles "
+                "WHERE exchange='binance_usdm' AND symbol=? AND timeframe='4h' AND close_time_ms=? LIMIT 1",
+                (_ccxt_symbol(c["symbol"]), int(c["htf_4h_close_time_ms"])),
+            ).fetchone()
+            if (
+                not source or int(source["close_time_ms"]) != ts
+                or float(source["close"]) != entry
+                or not h1_source or not h4_source
+                or int(h1_source["close_time_ms"]) > ts
+                or int(h4_source["close_time_ms"]) > ts
+            ):
+                errors.append({"symbol": c["symbol"], "reason": "SOURCE_OR_HTF_CANDLE_MISSING_OR_MISMATCHED"})
                 continue
+
             cur = db.execute(
                 """INSERT INTO vike_opportunity_events
-                (event_key,symbol,side,timeframe,signal_time_ms,entry_price,atr,stop_price,target_price,
+                (event_key,symbol,side,timeframe,signal_time_ms,feature_available_time_ms,
+                 htf_1h_close_time_ms,htf_4h_close_time_ms,entry_price,atr,stop_price,target_price,
                  feature_json,source_candle_key,status,created_at_ms)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
-                (key, c["symbol"], side, "15m", ts, entry, atr, stop, target,
-                 json.dumps(c["raw_features"], sort_keys=True, allow_nan=False),
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
+                (key, c["symbol"], side, "15m", ts, int(c["feature_available_time_ms"]),
+                 int(c["htf_1h_close_time_ms"]), int(c["htf_4h_close_time_ms"]),
+                 entry, atr, stop, target, json.dumps(c["raw_features"], sort_keys=True, allow_nan=False),
                  candle_key, "PENDING", int(time.time()*1000)),
             )
             inserted += max(0, cur.rowcount)
-    return {"inserted": inserted, "errors": errors}
+
+            if prediction:
+                pred = db.execute(
+                    "INSERT INTO ml_shadow_predictions(model_version,artifact_sha256,symbol,side,timeframe,"
+                    "signal_time_ms,probability,features_sha256,payload,event_key) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id",
+                    (model_version, artifact_sha, c["symbol"], side, "15m", ts,
+                     probability, feature_sha, json.dumps(prediction, sort_keys=True,
+                     separators=(",", ":"), allow_nan=False), key),
+                )
+                if pred.fetchone() is not None:
+                    predictions_inserted += 1
+
+            shadow = db.execute(
+                "INSERT INTO vike_shadow_observations(event_key,symbol,side,timeframe,signal_time_ms,"
+                "technical_score,features_sha256,model_probability,model_version,artifact_sha256,"
+                "observation_status,outcome_status,payload) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING RETURNING id",
+                (key, c["symbol"], side, "15m", ts, ranking["score"], feature_sha,
+                 probability, model_version, artifact_sha, "OBSERVED", "PENDING", audit_json),
+            )
+            if shadow.fetchone() is not None:
+                shadow_inserted += 1
+
+    return {
+        "inserted": inserted,
+        "shadow_observations_inserted": shadow_inserted,
+        "model_predictions_inserted": predictions_inserted,
+        "shadow_mode": model_state,
+        "errors": errors,
+    }
 
 
 def scan_and_store(symbols=None):
@@ -131,6 +255,22 @@ def _adverse_fill(price, side, action, slippage):
     # action is ENTRY or EXIT; slippage is adverse for both sides.
     direction = 1 if (side == "LONG" and action == "ENTRY") or (side == "SHORT" and action == "EXIT") else -1
     return price * (1 + direction * slippage)
+
+
+def _has_complete_horizon(bars, entry_time_ms, now_ms):
+    """Require the exact next 48 contiguous, fully closed 15m bars after entry."""
+    if len(bars) != HORIZON_BARS:
+        return False
+    expected_open = int(entry_time_ms) + 1  # Binance close_time_ms is inclusive.
+    for bar in bars:
+        open_time = int(bar["open_time_ms"])
+        close_time = int(bar["close_time_ms"])
+        if open_time != expected_open or close_time != open_time + BAR_MS - 1:
+            return False
+        if close_time >= int(now_ms):
+            return False
+        expected_open += BAR_MS
+    return True
 
 
 def simulate_pending_events(limit=100):
@@ -156,7 +296,9 @@ def simulate_pending_events(limit=100):
                 "AND open_time_ms>? ORDER BY open_time_ms LIMIT ?",
                 (_ccxt_symbol(e["symbol"]), entry_ts - 899999, HORIZON_BARS),
             ).fetchall()
-        if len(bars) < HORIZON_BARS:
+        if not _has_complete_horizon(bars, entry_ts, int(time.time() * 1000)):
+            # Never shorten, bridge, or silently skip missing candles. The event
+            # remains pending until the exact 48-bar horizon is complete.
             pending += 1
             continue
         side = e["side"]
@@ -202,8 +344,12 @@ def simulate_pending_events(limit=100):
         funding_r = funding_quote / risk_per_unit
         net_r = gross_r - fees_r - funding_r
         assumptions = {
+            "simulation_contract_version": SIMULATION_CONTRACT_VERSION,
+            "horizon_bars": HORIZON_BARS,
+            "horizon_minutes": HORIZON_BARS * 15,
+            "legacy_pr76_horizon_bars": 16,
             "fee_rate_per_side": fee, "slippage_rate_per_side": slip,
-            "horizon_bars": HORIZON_BARS, "stop_atr_multiple": 1.5,
+            "stop_atr_multiple": 1.5,
             "target_atr_multiple": 3.0, "same_bar_stop_target_policy": "STOP_FIRST",
             "funding_source": "STORED_PUBLIC_OBSERVATIONS_ONLY",
         }
@@ -221,11 +367,17 @@ def simulate_pending_events(limit=100):
             )
             db.execute("UPDATE vike_opportunity_events SET status='SIMULATED' WHERE event_key=?", (e["event_key"],))
         completed += 1
-    return {"completed": completed, "pending_maturity": pending}
+    return {
+        "completed": completed,
+        "pending_maturity": pending,
+        "simulation_contract_version": SIMULATION_CONTRACT_VERSION,
+        "horizon_bars": HORIZON_BARS,
+        "horizon_minutes": HORIZON_BARS * 15,
+    }
 
 
 def mature_labels(limit=500):
-    """Create labels only after the full fixed horizon has elapsed and a sim closed."""
+    """Create labels after simulation close; STOP/TARGET may exit early, TIME exits at bar 48."""
     ensure_research_schema()
     now = int(time.time() * 1000)
     with connect() as db:
@@ -254,6 +406,186 @@ def mature_labels(limit=500):
             )
             created += max(0, cur.rowcount)
     return {"labels_created": created, "training_eligible": 0}
+
+
+
+def acceptance_report():
+    """Audit referential integrity and causal/simulation contracts across the Vike pipeline."""
+    ensure_research_schema()
+    now = int(time.time() * 1000)
+    with connect() as db:
+        events = [dict(row) for row in db.execute("SELECT * FROM vike_opportunity_events").fetchall()]
+        shadows = [dict(row) for row in db.execute("SELECT * FROM vike_shadow_observations").fetchall()]
+        predictions = [dict(row) for row in db.execute(
+            "SELECT event_key,model_version FROM ml_shadow_predictions WHERE event_key IS NOT NULL"
+        ).fetchall()]
+        simulations = [dict(row) for row in db.execute("SELECT * FROM vike_paper_simulations").fetchall()]
+        labels = [dict(row) for row in db.execute("SELECT * FROM vike_matured_labels").fetchall()]
+
+        duplicate_counts = {}
+        for table in ("vike_opportunity_events", "vike_shadow_observations",
+                      "vike_paper_simulations", "vike_matured_labels"):
+            duplicate_counts[table] = int(db.execute(
+                f"SELECT COUNT(*) AS n FROM (SELECT event_key FROM {table} "
+                "GROUP BY event_key HAVING COUNT(*) > 1) duplicates"
+            ).fetchone()["n"])
+
+        source_mismatches = 0
+        noncanonical_event_keys = 0
+        events_outside_forward_window = 0
+        for event in events:
+            expected_key = (
+                f'{event["symbol"]}:{event["side"]}:{event["timeframe"]}:{int(event["signal_time_ms"])}'
+            )
+            if event["event_key"] != expected_key:
+                noncanonical_event_keys += 1
+            signal_time = int(event["signal_time_ms"])
+            source_open = signal_time - BAR_MS + 1
+            expected_candle_key = f'{event["symbol"]}|15m|{source_open}'
+            source = db.execute(
+                "SELECT close_time_ms,close FROM vike_market_candles "
+                "WHERE symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
+                (_ccxt_symbol(event["symbol"]), source_open),
+            ).fetchone()
+            h1_source = db.execute(
+                "SELECT close_time_ms FROM vike_market_candles "
+                "WHERE symbol=? AND timeframe='1h' AND close_time_ms=? LIMIT 1",
+                (_ccxt_symbol(event["symbol"]), event["htf_1h_close_time_ms"]),
+            ).fetchone() if event["htf_1h_close_time_ms"] is not None else None
+            h4_source = db.execute(
+                "SELECT close_time_ms FROM vike_market_candles "
+                "WHERE symbol=? AND timeframe='4h' AND close_time_ms=? LIMIT 1",
+                (_ccxt_symbol(event["symbol"]), event["htf_4h_close_time_ms"]),
+            ).fetchone() if event["htf_4h_close_time_ms"] is not None else None
+            causal_ok = False
+            try:
+                validate_causal_timestamps(
+                    signal_time, int(event["feature_available_time_ms"]),
+                    int(event["htf_1h_close_time_ms"]), int(event["htf_4h_close_time_ms"]),
+                )
+                causal_ok = True
+            except (TypeError, ValueError, ShadowModelError):
+                causal_ok = False
+            if (
+                not source or int(source["close_time_ms"]) != signal_time
+                or float(source["close"]) != float(event["entry_price"])
+                or event["source_candle_key"] != expected_candle_key
+                or not h1_source or not h4_source or not causal_ok
+            ):
+                source_mismatches += 1
+            if signal_time < LIVE_RESEARCH_START_MS:
+                events_outside_forward_window += 1
+
+    event_keys = {row["event_key"] for row in events}
+    shadow_keys = {row["event_key"] for row in shadows}
+    prediction_keys = {row["event_key"] for row in predictions}
+    simulation_keys = {row["event_key"] for row in simulations}
+    label_keys = {row["event_key"] for row in labels}
+
+    missing_shadow = len(event_keys - shadow_keys)
+    orphan_shadow = len(shadow_keys - event_keys)
+    orphan_predictions = len(prediction_keys - event_keys)
+    orphan_simulations = len(simulation_keys - event_keys)
+    orphan_labels = len(label_keys - simulation_keys)
+
+    closed_simulations = {
+        row["event_key"] for row in simulations
+        if row["status"] == "CLOSED" and row["exit_time_ms"] is not None
+        and int(row["exit_time_ms"]) <= now
+    }
+    closed_missing_labels = len(closed_simulations - label_keys)
+
+    invalid_simulations = 0
+    for row in simulations:
+        try:
+            assumptions = json.loads(row["assumptions_json"])
+        except (TypeError, json.JSONDecodeError):
+            assumptions = {}
+        if (
+            assumptions.get("simulation_contract_version") != SIMULATION_CONTRACT_VERSION
+            or assumptions.get("horizon_bars") != HORIZON_BARS
+            or assumptions.get("horizon_minutes") != HORIZON_BARS * 15
+            or not isinstance(row["bars_held"], int)
+            or row["bars_held"] < 1
+            or row["bars_held"] > HORIZON_BARS
+            or (row["exit_reason"] == "TIME" and row["bars_held"] != HORIZON_BARS)
+        ):
+            invalid_simulations += 1
+
+    invalid_labels = sum(
+        1 for row in labels
+        if int(row["label"]) != int(float(row["net_r"]) > 0)
+        or int(row["training_eligible"]) != 0
+    )
+    duplicate_total = sum(duplicate_counts.values())
+    orphan_total = orphan_shadow + orphan_predictions + orphan_simulations + orphan_labels
+    shadow_mode_enabled = bool(settings.ml_shadow_mode_enabled)
+    artifact_configured = bool(
+        settings.ml_shadow_model_path or os.getenv("ML_SHADOW_MODEL_JSON_BASE64", "").strip()
+    )
+    if not shadow_mode_enabled:
+        shadow_model_state = "DISABLED"
+    elif not artifact_configured:
+        shadow_model_state = "ARTIFACT_NOT_CONFIGURED"
+    else:
+        try:
+            load_artifact(settings.ml_shadow_model_path or None)
+            shadow_model_state = "READY"
+        except ShadowModelError:
+            shadow_model_state = "ARTIFACT_INVALID"
+    model_predictions_missing = len(event_keys - prediction_keys) if shadow_mode_enabled else 0
+    shadow_model_check = (
+        not shadow_mode_enabled
+        or (shadow_model_state == "READY" and model_predictions_missing == 0)
+    )
+    checks = {
+        "pipeline_has_matured_chain": bool(events and shadows and simulations and labels),
+        "source_candle_lineage": source_mismatches == 0,
+        "canonical_event_identity": noncanonical_event_keys == 0,
+        "every_opportunity_has_shadow": missing_shadow == 0,
+        "shadow_model_predictions_complete_when_enabled": shadow_model_check,
+        "no_orphan_records": orphan_total == 0,
+        "unique_event_chain": duplicate_total == 0,
+        "simulation_contract_v2_48_bars": invalid_simulations == 0,
+        "matured_labels_consistent_and_ineligible": invalid_labels == 0 and closed_missing_labels == 0,
+        "forward_research_holdout_guard": events_outside_forward_window == 0,
+    }
+    blockers = [name for name, passed in checks.items() if not passed]
+    counts = {
+        "opportunities": len(events),
+        "shadow_observations": len(shadows),
+        "model_predictions_linked": len(predictions),
+        "model_predictions_missing_when_enabled": model_predictions_missing,
+        "paper_simulations": len(simulations),
+        "matured_labels": len(labels),
+        "opportunities_missing_shadow": missing_shadow,
+        "orphan_shadow_observations": orphan_shadow,
+        "orphan_model_predictions": orphan_predictions,
+        "orphan_simulations": orphan_simulations,
+        "orphan_labels": orphan_labels,
+        "closed_simulations_missing_label": closed_missing_labels,
+        "source_candle_mismatches": source_mismatches,
+        "noncanonical_event_keys": noncanonical_event_keys,
+        "events_outside_forward_window": events_outside_forward_window,
+        "invalid_simulations": invalid_simulations,
+        "invalid_or_training_eligible_labels": invalid_labels,
+        "duplicate_event_groups": duplicate_counts,
+    }
+    return {
+        "verdict": "ACCEPTED" if not blockers else "REJECTED",
+        "generated_at_ms": now,
+        "simulation_contract_version": SIMULATION_CONTRACT_VERSION,
+        "horizon_bars": HORIZON_BARS,
+        "horizon_minutes": HORIZON_BARS * 15,
+        "mode": "RESEARCH_PAPER_ONLY",
+        "shadow_model_state": shadow_model_state,
+        "live_orders_enabled": False,
+        "checks": checks,
+        "blockers": blockers,
+        "counts": counts,
+        "note": "Acceptance verifies pipeline integrity, not strategy profitability or model promotion.",
+    }
+
 
 
 def research_status():

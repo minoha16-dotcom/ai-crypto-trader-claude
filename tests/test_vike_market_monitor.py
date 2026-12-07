@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from backend import vike_market_monitor as monitor
 
 
@@ -97,3 +99,24 @@ def test_loop_requires_safe_minimum_interval():
     import pytest
     with pytest.raises(ValueError):
         asyncio.run(monitor.run_loop(interval_seconds=1))
+
+
+
+def test_collector_normalizes_order_and_identical_duplicate_rows():
+    interval = monitor.TIMEFRAME_MS["15m"]
+    first = [0, 100, 110, 90, 105, 12]
+    second = [interval, 105, 115, 95, 110, 15]
+    result = monitor._normalize_ohlcv_batch([second, first, first], "15m")
+    assert [row[0] for row in result] == [0, interval]
+
+
+def test_collector_rejects_conflicting_duplicate_and_missing_intervals():
+    interval = monitor.TIMEFRAME_MS["15m"]
+    first = [0, 100, 110, 90, 105, 12]
+    conflicting = [0, 100, 111, 90, 106, 12]
+    second = [interval, 105, 115, 95, 110, 15]
+    with pytest.raises(ValueError, match="Conflicting duplicate"):
+        monitor._normalize_ohlcv_batch([first, conflicting], "15m")
+    gap = [3 * interval, 105, 115, 95, 110, 15]
+    with pytest.raises(ValueError, match="missing candle interval"):
+        monitor._normalize_ohlcv_batch([first, gap], "15m")

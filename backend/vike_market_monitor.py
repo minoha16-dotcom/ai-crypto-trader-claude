@@ -11,7 +11,6 @@ import argparse
 import asyncio
 import logging
 import time
-from datetime import datetime, timezone
 
 import ccxt.async_support as ccxt
 
@@ -25,7 +24,9 @@ SYMBOLS = (
 )
 TIMEFRAMES = ("15m", "1h", "4h")
 TIMEFRAME_MS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000}
-OHLCV_LIMIT = 3
+# Backfill enough history for Donchian/indicator warmup and the 48-bar
+# (12-hour) paper horizon. Binance USD-M supports this bounded page size.
+OHLCV_LIMIT = 200
 
 
 def ensure_market_monitor_schema():
@@ -79,8 +80,48 @@ def _now_ms():
     return int(time.time() * 1000)
 
 
+def _normalize_ohlcv_batch(rows, timeframe):
+    """Sort and deduplicate identical rows; reject conflicting, malformed, or gapped pages."""
+    if timeframe not in TIMEFRAME_MS:
+        raise ValueError(f"Unsupported timeframe: {timeframe}")
+    duration = TIMEFRAME_MS[timeframe]
+    unique = {}
+    for candle in rows:
+        if len(candle) < 6 or candle[0] is None:
+            raise ValueError("Malformed OHLCV response row")
+        open_time = int(candle[0])
+        if open_time % duration != 0:
+            raise ValueError("OHLCV open timestamp is not aligned to timeframe")
+        normalized = [open_time, *[float(value) for value in candle[1:6]]]
+        previous = unique.get(open_time)
+        if previous is not None and previous != normalized:
+            raise ValueError("Conflicting duplicate OHLCV timestamp")
+        unique[open_time] = normalized
+    ordered = [unique[key] for key in sorted(unique)]
+    if not ordered:
+        raise ValueError("Empty OHLCV response")
+    for previous, current in zip(ordered, ordered[1:]):
+        if current[0] - previous[0] != duration:
+            raise ValueError("OHLCV response contains a missing candle interval")
+    return ordered
+
+
 def _persist_candle(symbol, timeframe, candle, collected_at_ms):
+    """Idempotently persist a candle using its exchange/timeframe/open-time identity."""
+    if timeframe not in TIMEFRAME_MS:
+        raise ValueError(f"Unsupported timeframe: {timeframe}")
+    if len(candle) < 6 or candle[0] is None:
+        raise ValueError("Malformed OHLCV candle")
     open_time, open_, high, low, close, volume = candle[:6]
+    values = tuple(float(value) for value in (open_, high, low, close, volume))
+    if not all(__import__("math").isfinite(value) for value in values):
+        raise ValueError("Non-finite OHLCV value")
+    if min(values[:4]) <= 0 or values[4] < 0:
+        raise ValueError("Invalid OHLCV value")
+    if values[1] < max(values[0], values[3]) or values[2] > min(values[0], values[3]) or values[1] < values[2]:
+        raise ValueError("Invalid OHLC candle range")
+    if int(open_time) % TIMEFRAME_MS[timeframe] != 0:
+        raise ValueError("Candle open timestamp is not aligned to timeframe")
     close_time = int(open_time) + TIMEFRAME_MS[timeframe] - 1
     with connect() as db:
         cursor = db.execute(
@@ -88,10 +129,22 @@ def _persist_candle(symbol, timeframe, candle, collected_at_ms):
             (exchange,symbol,timeframe,open_time_ms,close_time_ms,open,high,low,close,volume,collected_at_ms)
             VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(exchange,symbol,timeframe,open_time_ms) DO NOTHING""",
             ("binance_usdm", symbol, timeframe, int(open_time), close_time,
-             float(open_), float(high), float(low), float(close), float(volume),
-             int(collected_at_ms)),
+             *values, int(collected_at_ms)),
         )
-        return max(0, cursor.rowcount)
+        if cursor.rowcount > 0:
+            return cursor.rowcount
+        existing = db.execute(
+            "SELECT close_time_ms,open,high,low,close,volume FROM vike_market_candles "
+            "WHERE exchange=? AND symbol=? AND timeframe=? AND open_time_ms=?",
+            ("binance_usdm", symbol, timeframe, int(open_time)),
+        ).fetchone()
+        expected = (close_time, *values)
+        actual = tuple(existing[name] for name in (
+            "close_time_ms", "open", "high", "low", "close", "volume"
+        )) if existing else None
+        if actual != expected:
+            raise ValueError("Conflicting duplicate candle differs from the stored OHLCV row")
+        return 0
 
 
 def _persist_funding(symbol, funding, collected_at_ms):
@@ -115,7 +168,7 @@ def _persist_funding(symbol, funding, collected_at_ms):
 
 
 async def collect_once(exchange=None, symbols=SYMBOLS, timeframes=TIMEFRAMES):
-    """Collect one bounded public-data pass. Only candles proven closed are stored."""
+    """Collect one bounded public-data pass. Only fully closed candles are stored."""
     own_exchange = exchange is None
     client = exchange or ccxt.binanceusdm({
         "enableRateLimit": True,
@@ -140,12 +193,11 @@ async def collect_once(exchange=None, symbols=SYMBOLS, timeframes=TIMEFRAMES):
                     rows = await client.fetch_ohlcv(
                         symbol, timeframe=timeframe, limit=OHLCV_LIMIT
                     )
+                    normalized = _normalize_ohlcv_batch(rows, timeframe)
                     now = _now_ms()
-                    for candle in rows:
-                        if len(candle) < 6 or candle[0] is None:
-                            continue
+                    for candle in normalized:
                         # A bar is closed only when its full interval has elapsed.
-                        if int(candle[0]) + TIMEFRAME_MS[timeframe] > now:
+                        if candle[0] + TIMEFRAME_MS[timeframe] > now:
                             continue
                         candles_inserted += _persist_candle(
                             symbol, timeframe, candle, collected
