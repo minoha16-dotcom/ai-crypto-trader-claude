@@ -2,7 +2,7 @@ name: Strategy validation research report
 
 on:
   pull_request:
-    branches: [deploy/render-supabase-postgres]
+    branches: [deploy/render-supabase-postgres, feat/vike-paper-horizon-48-bars]
   workflow_dispatch:
 
 permissions:
