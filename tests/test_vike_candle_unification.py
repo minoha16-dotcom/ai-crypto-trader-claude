@@ -146,3 +146,30 @@ def test_opportunity_scan_rejects_misaligned_candle_close_timestamp():
     ]
     with pytest.raises(vike_live.VikeMarketDataError, match="close timestamp mismatch"):
         vike_live._assert_contiguous(rows, interval, "BTC 15m")
+
+
+def test_candle_persistence_rejects_changed_values_for_existing_timestamp(monkeypatch):
+    candle = [1_800_000_000_000, 100, 110, 90, 105, 12]
+
+    class Cursor:
+        rowcount = 0
+        def fetchone(self):
+            return {
+                "close_time_ms": candle[0] + monitor.TIMEFRAME_MS["15m"] - 1,
+                "open": 100.0, "high": 111.0, "low": 90.0,
+                "close": 105.0, "volume": 12.0,
+            }
+
+    class DB:
+        def execute(self, sql, params=()):
+            return Cursor()
+
+    class Connection:
+        def __enter__(self):
+            return DB()
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(monitor, "connect", Connection)
+    with pytest.raises(ValueError, match="Conflicting duplicate candle"):
+        monitor._persist_candle("BTC/USDT:USDT", "15m", candle, 2)
