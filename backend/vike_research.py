@@ -218,6 +218,22 @@ def _adverse_fill(price, side, action, slippage):
     return price * (1 + direction * slippage)
 
 
+def _has_complete_horizon(bars, entry_time_ms, now_ms):
+    """Require the exact next 48 contiguous, fully closed 15m bars after entry."""
+    if len(bars) != HORIZON_BARS:
+        return False
+    expected_open = int(entry_time_ms) + 1  # Binance close_time_ms is inclusive.
+    for bar in bars:
+        open_time = int(bar["open_time_ms"])
+        close_time = int(bar["close_time_ms"])
+        if open_time != expected_open or close_time != open_time + BAR_MS - 1:
+            return False
+        if close_time >= int(now_ms):
+            return False
+        expected_open += BAR_MS
+    return True
+
+
 def simulate_pending_events(limit=100):
     """Simulate events against stored future candles; incomplete horizons remain pending."""
     ensure_research_schema()
@@ -241,7 +257,9 @@ def simulate_pending_events(limit=100):
                 "AND open_time_ms>? ORDER BY open_time_ms LIMIT ?",
                 (_ccxt_symbol(e["symbol"]), entry_ts - 899999, HORIZON_BARS),
             ).fetchall()
-        if len(bars) < HORIZON_BARS:
+        if not _has_complete_horizon(bars, entry_ts, int(time.time() * 1000)):
+            # Never shorten, bridge, or silently skip missing candles. The event
+            # remains pending until the exact 48-bar horizon is complete.
             pending += 1
             continue
         side = e["side"]
