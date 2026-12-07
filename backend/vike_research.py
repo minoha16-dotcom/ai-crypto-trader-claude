@@ -176,17 +176,17 @@ def persist_candidates(candidates):
             # The opportunity must reference the exact closed source candle.
             source = db.execute(
                 "SELECT close_time_ms,close FROM vike_market_candles "
-                "WHERE symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
+                "WHERE exchange='binance_usdm' AND symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
                 (_ccxt_symbol(c["symbol"]), source_open_time),
             ).fetchone()
             h1_source = db.execute(
                 "SELECT close_time_ms FROM vike_market_candles "
-                "WHERE symbol=? AND timeframe='1h' AND close_time_ms=? LIMIT 1",
+                "WHERE exchange='binance_usdm' AND symbol=? AND timeframe='1h' AND close_time_ms=? LIMIT 1",
                 (_ccxt_symbol(c["symbol"]), int(c["htf_1h_close_time_ms"])),
             ).fetchone()
             h4_source = db.execute(
                 "SELECT close_time_ms FROM vike_market_candles "
-                "WHERE symbol=? AND timeframe='4h' AND close_time_ms=? LIMIT 1",
+                "WHERE exchange='binance_usdm' AND symbol=? AND timeframe='4h' AND close_time_ms=? LIMIT 1",
                 (_ccxt_symbol(c["symbol"]), int(c["htf_4h_close_time_ms"])),
             ).fetchone()
             if (
