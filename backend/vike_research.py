@@ -36,8 +36,9 @@ def ensure_research_schema():
     ident = _identity()
     with connect() as db:
         db.execute(f"""CREATE TABLE IF NOT EXISTS vike_opportunity_events (
-            id {ident}, event_key TEXT NOT NULL UNIQUE, symbol TEXT NOT NULL,
-            side TEXT NOT NULL, timeframe TEXT NOT NULL, signal_time_ms BIGINT NOT NULL,
+            id {ident}, event_key TEXT NOT NULL UNIQUE, source_exchange TEXT NOT NULL DEFAULT 'binance_usdm',
+            market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL', symbol TEXT NOT NULL,
+            side TEXT NOT NULL, timeframe TEXT NOT NULL,
             feature_available_time_ms BIGINT NOT NULL,
             htf_1h_close_time_ms BIGINT NOT NULL, htf_4h_close_time_ms BIGINT NOT NULL,
             entry_price DOUBLE PRECISION NOT NULL, atr DOUBLE PRECISION NOT NULL,
@@ -46,7 +47,8 @@ def ensure_research_schema():
             status TEXT NOT NULL DEFAULT 'PENDING', created_at_ms BIGINT NOT NULL
         )""")
         db.execute(f"""CREATE TABLE IF NOT EXISTS vike_paper_simulations (
-            id {ident}, event_key TEXT NOT NULL UNIQUE, symbol TEXT NOT NULL,
+            id {ident}, event_key TEXT NOT NULL UNIQUE, source_exchange TEXT NOT NULL DEFAULT 'binance_usdm',
+            market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL', symbol TEXT NOT NULL,
             side TEXT NOT NULL, entry_time_ms BIGINT NOT NULL, exit_time_ms BIGINT,
             entry_price DOUBLE PRECISION NOT NULL, exit_price DOUBLE PRECISION,
             stop_price DOUBLE PRECISION NOT NULL, target_price DOUBLE PRECISION NOT NULL,
@@ -56,7 +58,8 @@ def ensure_research_schema():
             created_at_ms BIGINT NOT NULL
         )""")
         db.execute(f"""CREATE TABLE IF NOT EXISTS vike_matured_labels (
-            id {ident}, event_key TEXT NOT NULL UNIQUE, symbol TEXT NOT NULL,
+            id {ident}, event_key TEXT NOT NULL UNIQUE, source_exchange TEXT NOT NULL DEFAULT 'binance_usdm',
+            market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL', symbol TEXT NOT NULL,
             side TEXT NOT NULL, signal_time_ms BIGINT NOT NULL,
             feature_json TEXT NOT NULL, gross_r DOUBLE PRECISION NOT NULL,
             fees_r DOUBLE PRECISION NOT NULL, funding_r DOUBLE PRECISION NOT NULL,
@@ -65,10 +68,22 @@ def ensure_research_schema():
             training_eligible INTEGER NOT NULL DEFAULT 0
         )""")
         if _is_postgres():
+            db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS source_exchange TEXT NOT NULL DEFAULT 'binance_usdm'")
+            db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL'")
+            db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS source_exchange TEXT NOT NULL DEFAULT 'binance_usdm'")
+            db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL'")
+            db.execute("ALTER TABLE vike_matured_labels ADD COLUMN IF NOT EXISTS source_exchange TEXT NOT NULL DEFAULT 'binance_usdm'")
+            db.execute("ALTER TABLE vike_matured_labels ADD COLUMN IF NOT EXISTS market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL'")
             db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS feature_available_time_ms BIGINT")
             db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS htf_1h_close_time_ms BIGINT")
             db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS htf_4h_close_time_ms BIGINT")
         else:
+            for table in ("vike_opportunity_events", "vike_paper_simulations", "vike_matured_labels"):
+                columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
+                for column, definition in (("source_exchange", "TEXT NOT NULL DEFAULT 'binance_usdm'"),
+                                           ("market_scope", "TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL'")):
+                    if column not in columns:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
             event_columns = {row["name"] for row in db.execute("PRAGMA table_info(vike_opportunity_events)").fetchall()}
             for column in ("feature_available_time_ms", "htf_1h_close_time_ms", "htf_4h_close_time_ms"):
                 if column not in event_columns:
@@ -155,9 +170,16 @@ def persist_candidates(candidates):
             continue
         stop = entry - 1.5 * atr if side == "LONG" else entry + 1.5 * atr
         target = entry + 3.0 * atr if side == "LONG" else entry - 3.0 * atr
+        source_exchange = str(c.get("source_exchange", "binance_usdm")).lower()
+        market_scope = str(c.get("market_scope", "BINANCE_USDM_PERPETUAL")).upper()
+        # The live collector currently supports Binance USD-M only. Other
+        # source identities are valid namespaces but cannot be ingested yet.
+        if source_exchange != "binance_usdm" or market_scope != "BINANCE_USDM_PERPETUAL":
+            errors.append({"symbol": c["symbol"], "reason": "SOURCE_NOT_ENABLED_FOR_COLLECTION"})
+            continue
         key = _event_key(c)
         source_open_time = ts - 899999
-        candle_key = f'{c["symbol"]}|15m|{source_open_time}'
+        candle_key = f'{source_exchange}|{c["symbol"]}|15m|{source_open_time}'
 
         # The technical score controls ranking only. Shadow probability is
         # diagnostic telemetry and is never used to reorder or authorize trades.
@@ -224,11 +246,11 @@ def persist_candidates(candidates):
 
             cur = db.execute(
                 """INSERT INTO vike_opportunity_events
-                (event_key,symbol,side,timeframe,signal_time_ms,feature_available_time_ms,
+                (event_key,source_exchange,market_scope,symbol,side,timeframe,signal_time_ms,feature_available_time_ms,
                  htf_1h_close_time_ms,htf_4h_close_time_ms,entry_price,atr,stop_price,target_price,
                  feature_json,source_candle_key,status,created_at_ms)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
-                (key, c["symbol"], side, "15m", ts, int(c["feature_available_time_ms"]),
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
+                (key, source_exchange, market_scope, c["symbol"], side, "15m", ts, int(c["feature_available_time_ms"]),
                  int(c["htf_1h_close_time_ms"]), int(c["htf_4h_close_time_ms"]),
                  entry, atr, stop, target, json.dumps(c["raw_features"], sort_keys=True, allow_nan=False),
                  candle_key, "PENDING", int(time.time()*1000)),
@@ -325,9 +347,9 @@ def simulate_pending_events(limit=100):
         entry_ts = int(e["signal_time_ms"])
         with connect() as db:
             bars = db.execute(
-                "SELECT * FROM vike_market_candles WHERE symbol=? AND timeframe='15m' "
+                "SELECT * FROM vike_market_candles WHERE exchange=? AND symbol=? AND timeframe='15m' "
                 "AND open_time_ms>? ORDER BY open_time_ms LIMIT ?",
-                (_ccxt_symbol(e["symbol"]), entry_ts - 899999, HORIZON_BARS),
+                (e["source_exchange"], _ccxt_symbol(e["symbol"]), entry_ts - 899999, HORIZON_BARS),
             ).fetchall()
         if not _has_complete_horizon(bars, entry_ts, int(time.time() * 1000)):
             # Never shorten, bridge, or silently skip missing candles. The event
@@ -367,8 +389,8 @@ def simulate_pending_events(limit=100):
         with connect() as db:
             funding_rows = db.execute(
                 "SELECT funding_rate, mark_price FROM vike_funding_observations "
-                "WHERE symbol=? AND funding_time_ms>? AND funding_time_ms<=?",
-                (_ccxt_symbol(e["symbol"]), entry_ts, exit_ts),
+                "WHERE exchange=? AND symbol=? AND funding_time_ms>? AND funding_time_ms<=?",
+                (e["source_exchange"], _ccxt_symbol(e["symbol"]), entry_ts, exit_ts),
             ).fetchall()
         for fr in funding_rows:
             mark = float(fr["mark_price"] or entry_fill)
@@ -389,11 +411,11 @@ def simulate_pending_events(limit=100):
         with connect() as db:
             db.execute(
                 """INSERT INTO vike_paper_simulations
-                (event_key,symbol,side,entry_time_ms,exit_time_ms,entry_price,exit_price,
+                (event_key,source_exchange,market_scope,symbol,side,entry_time_ms,exit_time_ms,entry_price,exit_price,
                  stop_price,target_price,exit_reason,gross_r,fees_r,funding_r,net_r,bars_held,
                  status,assumptions_json,created_at_ms)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
-                (e["event_key"], e["symbol"], side, entry_ts, exit_ts, entry_fill,
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
+                (e["event_key"], e["source_exchange"], e["market_scope"], e["symbol"], side, entry_ts, exit_ts, entry_fill,
                  exit_fill, e["stop_price"], e["target_price"], exit_reason, gross_r,
                  fees_r, funding_r, net_r, bars_held, "CLOSED",
                  json.dumps(assumptions, sort_keys=True), int(time.time()*1000)),
@@ -430,10 +452,10 @@ def mature_labels(limit=500):
         with connect() as db:
             cur = db.execute(
                 """INSERT INTO vike_matured_labels
-                (event_key,symbol,side,signal_time_ms,feature_json,gross_r,fees_r,funding_r,
+                (event_key,source_exchange,market_scope,symbol,side,signal_time_ms,feature_json,gross_r,fees_r,funding_r,
                  net_r,label,exit_reason,matured_at_ms,training_eligible)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
-                (r["event_key"],r["symbol"],r["side"],r["signal_time_ms"],r["feature_json"],
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
+                (r["event_key"],r["source_exchange"],r["market_scope"],r["symbol"],r["side"],r["signal_time_ms"],r["feature_json"],
                  r["gross_r"],r["fees_r"],r["funding_r"],r["net_r"],
                  int(float(r["net_r"]) > 0),r["exit_reason"],now,eligible),
             )
