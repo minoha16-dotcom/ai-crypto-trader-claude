@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from backend import vike_live
