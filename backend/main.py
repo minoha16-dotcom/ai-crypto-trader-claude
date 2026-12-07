@@ -3,6 +3,8 @@ import base64
 import hmac
 import hashlib
 import json
+import logging
+import uuid
 import ipaddress
 import math
 import os
@@ -66,6 +68,8 @@ app = FastAPI(
 
 
 app.include_router(vike_research_router)
+
+logger = logging.getLogger(__name__)
 
 
 def _dashboard_credentials():
@@ -746,7 +750,10 @@ async def run_scan(exchange=settings.default_exchange, market_type="spot", symbo
 
 
 @app.post("/api/vike/scan")
-async def vike_ai_scan(symbols: str | None = None):
+async def vike_ai_scan(request: Request, symbols: str | None = None):
+    request_id = request.headers.get("x-request-id", "").strip()
+    if not request_id or len(request_id) > 80:
+        request_id = uuid.uuid4().hex
     """Scan and technically rank live Vike events; optional model telemetry is isolated."""
     requested = [item.strip().upper().replace("/", "") for item in symbols.split(",") if item.strip()] if symbols else None
     try:
@@ -819,15 +826,23 @@ async def vike_ai_scan(symbols: str | None = None):
             "trading_enabled": False,
         }
     except VikeMarketDataError as exc:
-        raise HTTPException(502, str(exc))
+        logger.warning("Vike scan upstream data failure request_id=%s error_type=%s", request_id, type(exc).__name__)
+        raise HTTPException(502, {"code": "VIKE_MARKET_DATA_UNAVAILABLE", "message": str(exc), "request_id": request_id})
     except ShadowModelError as exc:
-        raise HTTPException(422, str(exc))
+        logger.warning("Vike scan shadow failure request_id=%s error_type=%s", request_id, type(exc).__name__)
+        raise HTTPException(422, {"code": "VIKE_SHADOW_INPUT_ERROR", "message": str(exc), "request_id": request_id})
     except ExchangeRateLimitCooldown:
+        logger.warning("Vike scan exchange cooldown request_id=%s", request_id)
         raise
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(502, f"Vike scan unavailable: {exc}")
+        logger.exception("Unexpected Vike scan failure request_id=%s", request_id)
+        raise HTTPException(502, {
+            "code": "VIKE_SCAN_INTERNAL_ERROR",
+            "message": "Vike scan failed unexpectedly; inspect server logs using request_id.",
+            "request_id": request_id,
+        })
 
 
 @app.get("/api/vike/observations")
