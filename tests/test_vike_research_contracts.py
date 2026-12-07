@@ -149,13 +149,15 @@ def test_research_capture_persists_opportunity_and_shadow_with_identical_key(mon
                 return Cursor({"close_time_ms": params[1]})
             if normalized.startswith("select event_key,source_exchange,market_scope,symbol,side,timeframe,signal_time_ms"):
                 return Cursor({
-                    "event_key": params[0], "symbol": "BTCUSDT", "side": "LONG",
+                    "event_key": params[0], "source_exchange": "binance_usdm",
+                    "market_scope": "BINANCE_USDM_PERPETUAL",
+                    "symbol": "BTCUSDT", "side": "LONG",
                     "timeframe": "15m", "signal_time_ms": signal_time,
                     "feature_available_time_ms": signal_time,
                     "htf_1h_close_time_ms": int(candidate["htf_1h_close_time_ms"]),
                     "htf_4h_close_time_ms": int(candidate["htf_4h_close_time_ms"]),
                     "entry_price": 100.0,
-                    "source_candle_key": "BTCUSDT|15m|" + str(source_open),
+                    "source_candle_key": "binance_usdm|BTCUSDT|15m|" + str(source_open),
                 })
             if normalized.startswith("insert into vike_shadow_observations"):
                 return Cursor({"id": 1})
