@@ -103,7 +103,9 @@ def _event_key(candidate):
 
 def _require_opportunity_parent(db, *, event_key, symbol, side, signal_time_ms,
                                 feature_available_time_ms, htf_1h_close_time_ms,
-                                htf_4h_close_time_ms, entry_price, source_candle_key):
+                                htf_4h_close_time_ms, entry_price, source_candle_key,
+                                source_exchange="binance_usdm",
+                                market_scope="BINANCE_USDM_PERPETUAL"):
     """Fail closed unless the exact canonical Opportunity parent exists."""
     parent = db.execute(
         "SELECT event_key,source_exchange,market_scope,symbol,side,timeframe,signal_time_ms,feature_available_time_ms,"
@@ -112,8 +114,8 @@ def _require_opportunity_parent(db, *, event_key, symbol, side, signal_time_ms,
         (event_key,),
     ).fetchone()
     expected = {
-        "event_key": event_key, "source_exchange": "binance_usdm",
-        "market_scope": "BINANCE_USDM_PERPETUAL", "symbol": symbol, "side": side, "timeframe": "15m",
+        "event_key": event_key, "source_exchange": source_exchange,
+        "market_scope": market_scope, "symbol": symbol, "side": side, "timeframe": "15m",
         "signal_time_ms": int(signal_time_ms),
         "feature_available_time_ms": int(feature_available_time_ms),
         "htf_1h_close_time_ms": int(htf_1h_close_time_ms),
@@ -266,6 +268,7 @@ def persist_candidates(candidates):
                 htf_1h_close_time_ms=int(c["htf_1h_close_time_ms"]),
                 htf_4h_close_time_ms=int(c["htf_4h_close_time_ms"]),
                 entry_price=entry, source_candle_key=candle_key,
+                source_exchange=source_exchange, market_scope=market_scope,
             )
 
             if prediction:
