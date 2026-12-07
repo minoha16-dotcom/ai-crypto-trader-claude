@@ -441,12 +441,35 @@ def acceptance_report():
             source_open = signal_time - BAR_MS + 1
             expected_candle_key = f'{event["symbol"]}|15m|{source_open}'
             source = db.execute(
-                "SELECT close_time_ms FROM vike_market_candles "
+                "SELECT close_time_ms,close FROM vike_market_candles "
                 "WHERE symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
                 (_ccxt_symbol(event["symbol"]), source_open),
             ).fetchone()
-            if (not source or int(source["close_time_ms"]) != signal_time
-                    or event["source_candle_key"] != expected_candle_key):
+            h1_source = db.execute(
+                "SELECT close_time_ms FROM vike_market_candles "
+                "WHERE symbol=? AND timeframe='1h' AND close_time_ms=? LIMIT 1",
+                (_ccxt_symbol(event["symbol"]), event["htf_1h_close_time_ms"]),
+            ).fetchone() if event["htf_1h_close_time_ms"] is not None else None
+            h4_source = db.execute(
+                "SELECT close_time_ms FROM vike_market_candles "
+                "WHERE symbol=? AND timeframe='4h' AND close_time_ms=? LIMIT 1",
+                (_ccxt_symbol(event["symbol"]), event["htf_4h_close_time_ms"]),
+            ).fetchone() if event["htf_4h_close_time_ms"] is not None else None
+            causal_ok = False
+            try:
+                validate_causal_timestamps(
+                    signal_time, int(event["feature_available_time_ms"]),
+                    int(event["htf_1h_close_time_ms"]), int(event["htf_4h_close_time_ms"]),
+                )
+                causal_ok = True
+            except (TypeError, ValueError, ShadowModelError):
+                causal_ok = False
+            if (
+                not source or int(source["close_time_ms"]) != signal_time
+                or float(source["close"]) != float(event["entry_price"])
+                or event["source_candle_key"] != expected_candle_key
+                or not h1_source or not h4_source or not causal_ok
+            ):
                 source_mismatches += 1
             if signal_time < LIVE_RESEARCH_START_MS:
                 events_outside_forward_window += 1
