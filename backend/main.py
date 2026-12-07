@@ -30,7 +30,7 @@ from .futures import liquidation_price, margin_snapshot
 from .advisor import analyze_closed_trade_history
 from .version import APP_VERSION
 from .ml_shadow import ShadowModelError, load_artifact, run_shadow_prediction
-from .vike_live import scan_vike_candidates, technical_rank_score, VikeMarketDataError
+from .vike_live import scan_vike_candidates, technical_rank_score, vike_event_key, VikeMarketDataError
 from .vike_api import router as vike_research_router
 
 
@@ -792,7 +792,7 @@ async def vike_ai_scan(symbols: str | None = None):
             feature_source = prediction["features"] if prediction else candidate["raw_features"]
             feature_json = json.dumps(feature_source, sort_keys=True, separators=(",", ":"), allow_nan=False)
             feature_sha = hashlib.sha256(feature_json.encode("utf-8")).hexdigest()
-            event_key = f'{candidate["symbol"]}:{candidate["side"]}:{candidate["timeframe"]}:{candidate["signal_time_ms"]}'
+            event_key = vike_event_key(candidate)
             candidate["observation_status"] = "OBSERVED"
             candidate["outcome_status"] = "PENDING"
             audit_json = json.dumps(candidate, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -800,12 +800,12 @@ async def vike_ai_scan(symbols: str | None = None):
             with connect() as db:
                 if prediction:
                     prediction_cursor = db.execute(
-                        "INSERT INTO ml_shadow_predictions(model_version,artifact_sha256,symbol,side,timeframe,signal_time_ms,probability,features_sha256,payload) "
-                        "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id",
+                        "INSERT INTO ml_shadow_predictions(model_version,artifact_sha256,symbol,side,timeframe,signal_time_ms,probability,features_sha256,payload,event_key) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id",
                         (prediction["model_version"], prediction["artifact_sha256"], prediction["symbol"],
                          prediction["side"], prediction["timeframe"], prediction["signal_time_ms"],
                          prediction["probability"], feature_sha, json.dumps(prediction, sort_keys=True,
-                         separators=(",", ":"), allow_nan=False)),
+                         separators=(",", ":"), allow_nan=False), event_key),
                     )
                     if prediction_cursor.fetchone() is not None:
                         model_predictions_recorded += 1
