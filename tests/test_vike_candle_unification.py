@@ -83,3 +83,47 @@ def test_candle_persistence_is_idempotent_on_repeated_source_rows(monkeypatch):
     assert monitor._persist_candle("BTC/USDT:USDT", "15m", candle, 1) == 1
     inserted["count"] = 0
     assert monitor._persist_candle("BTC/USDT:USDT", "15m", candle, 2) == 0
+
+
+def test_opportunity_loader_reads_canonical_persisted_candles_in_ascending_order(monkeypatch):
+    rows = [
+        {"open_time_ms": 1_800_000_000_000 + i * monitor.TIMEFRAME_MS["15m"],
+         "open": 100.0 + i, "high": 102.0 + i, "low": 99.0 + i,
+         "close": 101.0 + i, "volume": 10.0 + i,
+         "close_time_ms": 1_800_000_000_000 + (i + 1) * monitor.TIMEFRAME_MS["15m"] - 1}
+        for i in reversed(range(3))
+    ]
+
+    class DB:
+        def execute(self, sql, params=()):
+            assert "FROM vike_market_candles" in sql
+            assert params == ("BTC/USDT:USDT", "15m", 3)
+            return type("Cursor", (), {"fetchall": lambda self: rows})()
+
+    class Connection:
+        def __enter__(self):
+            return DB()
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(vike_live, "connect", Connection)
+    result = vike_live._load_stored_klines("BTCUSDT", "15m", 3)
+    assert [row[0] for row in result] == sorted(row[0] for row in result)
+
+
+def test_opportunity_scan_uses_one_shared_collection_pass(monkeypatch):
+    calls = []
+
+    async def fake_collect_once(symbols):
+        calls.append(tuple(symbols))
+        return {"status": "OK"}
+
+    monkeypatch.setattr(vike_live, "ensure_market_monitor_schema", lambda: None)
+    monkeypatch.setattr(vike_live, "collect_once", fake_collect_once)
+    monkeypatch.setattr(vike_live, "_scan_one", lambda symbol: {"symbol": symbol, "status": "NO_FRESH_DONCHIAN_EVENT"})
+
+    first = asyncio.run(vike_live.scan_vike_candidates(["BTCUSDT"]))
+    second = asyncio.run(vike_live.scan_vike_candidates(["BTCUSDT"], collect=False))
+
+    assert calls == [("BTC/USDT:USDT",)]
+    assert first == second == [{"symbol": "BTCUSDT", "status": "NO_FRESH_DONCHIAN_EVENT"}]
