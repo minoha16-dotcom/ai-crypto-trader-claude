@@ -789,41 +789,14 @@ async def vike_ai_scan(symbols: str | None = None):
                 except ShadowModelError:
                     candidate["shadow_status"] = "MODEL_INPUT_REJECTED"
 
-            feature_source = prediction["features"] if prediction else candidate["raw_features"]
-            feature_json = json.dumps(feature_source, sort_keys=True, separators=(",", ":"), allow_nan=False)
-            feature_sha = hashlib.sha256(feature_json.encode("utf-8")).hexdigest()
             event_key = vike_event_key(candidate)
             candidate["event_key"] = event_key
             if prediction:
                 prediction["event_key"] = event_key
-            candidate["observation_status"] = "OBSERVED"
-            candidate["outcome_status"] = "PENDING"
-            audit_json = json.dumps(candidate, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-            with connect() as db:
-                if prediction:
-                    prediction_cursor = db.execute(
-                        "INSERT INTO ml_shadow_predictions(model_version,artifact_sha256,symbol,side,timeframe,signal_time_ms,probability,features_sha256,payload,event_key) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id",
-                        (prediction["model_version"], prediction["artifact_sha256"], prediction["symbol"],
-                         prediction["side"], prediction["timeframe"], prediction["signal_time_ms"],
-                         prediction["probability"], feature_sha, json.dumps(prediction, sort_keys=True,
-                         separators=(",", ":"), allow_nan=False), event_key),
-                    )
-                    if prediction_cursor.fetchone() is not None:
-                        model_predictions_recorded += 1
-                cursor = db.execute(
-                    "INSERT INTO vike_shadow_observations(event_key,symbol,side,timeframe,signal_time_ms,technical_score,features_sha256,model_probability,model_version,artifact_sha256,observation_status,outcome_status,payload) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING RETURNING id",
-                    (event_key, candidate["symbol"], candidate["side"], candidate["timeframe"],
-                     candidate["signal_time_ms"], candidate["technical_score"], feature_sha,
-                     candidate["model_probability"],
-                     prediction["model_version"] if prediction else None,
-                     prediction["artifact_sha256"] if prediction else None,
-                     "OBSERVED", "PENDING", audit_json),
-                )
-                if cursor.fetchone() is not None:
-                    new_observations += 1
+            # Interactive scans are read-only for linked Vike research tables.
+            # Durable Opportunity -> Shadow writes belong to the research cycle,
+            # where the parent event is verified before any child row is inserted.
+            candidate["shadow_persistence"] = "RESEARCH_CYCLE_ONLY"
             ranked.append(candidate)
 
         opportunity_rows = [item for item in ranked if "technical_score" in item]

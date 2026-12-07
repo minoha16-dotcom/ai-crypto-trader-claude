@@ -165,8 +165,9 @@ def test_live_doge_technical_score_and_rank_are_identical_shadow_on_off(monkeypa
     assert off["technical_score"] == on["technical_score"] == 81.48
     assert off["rank"] == on["rank"] == 1
     assert shadow_off["model_predictions_recorded"] == 0
-    assert shadow_on["model_predictions_recorded"] == 1
+    assert shadow_on["model_predictions_recorded"] == 0
     assert on["shadow_status"] == "MODEL_PREDICTION_AVAILABLE"
+    assert on["shadow_persistence"] == "RESEARCH_CYCLE_ONLY"
     assert on["event_key"] == "DOGEUSDT:LONG:15m:1796543099999"
     assert 0.0 < on["model_probability"] < 1.0
     assert off_trade_calls == on_trade_calls == []
@@ -182,15 +183,13 @@ def test_repeated_scan_does_not_duplicate_doge_prediction_or_observation(monkeyp
     second, second_trade_calls = _run_scan(monkeypatch, db, True)
 
     assert first["candidate_count"] == second["candidate_count"] == 1
-    assert first["model_predictions_recorded"] == 1
-    assert first["new_observations"] == 1
-    assert second["model_predictions_recorded"] == 0
-    assert second["new_observations"] == 0
-    assert len(db.predictions) == 1
-    assert len(db.observations) == 1
+    assert first["model_predictions_recorded"] == second["model_predictions_recorded"] == 0
+    assert first["new_observations"] == second["new_observations"] == 0
+    assert db.predictions == {}
+    assert db.observations == {}
     expected_event_key = "DOGEUSDT:LONG:15m:1796543099999"
-    assert list(db.observations) == [expected_event_key]
-    assert next(iter(db.predictions.values()))["event_key"] == expected_event_key
+    assert first["results"][0]["event_key"] == second["results"][0]["event_key"] == expected_event_key
+    assert first["results"][0]["shadow_persistence"] == "RESEARCH_CYCLE_ONLY"
     assert first["results"][0]["technical_score"] == second["results"][0]["technical_score"]
     assert first["results"][0]["rank"] == second["results"][0]["rank"] == 1
     assert first_trade_calls == second_trade_calls == []

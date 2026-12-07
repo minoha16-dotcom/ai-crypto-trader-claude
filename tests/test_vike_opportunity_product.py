@@ -52,7 +52,7 @@ def test_technical_rank_score_is_bounded_and_not_a_probability():
     }
 
 
-def test_vike_scan_works_without_model_and_deduplicates_shadow_observations(monkeypatch, tmp_path):
+def test_vike_scan_works_without_model_and_does_not_persist_shadow(monkeypatch, tmp_path):
     db_path = tmp_path / "vike-observations.db"
     monkeypatch.setattr(settings, "database_url", f"sqlite:///{db_path}")
     monkeypatch.setattr(settings, "ml_shadow_mode_enabled", False)
@@ -71,7 +71,7 @@ def test_vike_scan_works_without_model_and_deduplicates_shadow_observations(monk
 
     assert first.status_code == 200
     assert first.json()["ranked_count"] == 1
-    assert first.json()["new_observations"] == 1
+    assert first.json()["new_observations"] == 0
     assert first.json()["model_shadow_status"] == "DISABLED"
     assert first.json()["trading_enabled"] is False
     assert first.json()["results"][0]["technical_score"] == 100.0
@@ -79,12 +79,12 @@ def test_vike_scan_works_without_model_and_deduplicates_shadow_observations(monk
     assert second.status_code == 200
     assert second.json()["new_observations"] == 0
     assert journal.status_code == 200
-    assert journal.json()["total"] == 1
-    assert journal.json()["items"][0]["outcome_status"] == "PENDING"
+    assert journal.json()["total"] == 0
+    assert first.json()["results"][0]["shadow_persistence"] == "RESEARCH_CYCLE_ONLY"
     assert ready.status_code == 200
 
     with sqlite3.connect(db_path) as db:
-        assert db.execute("SELECT COUNT(*) FROM vike_shadow_observations").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM vike_shadow_observations").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 0
 
 
