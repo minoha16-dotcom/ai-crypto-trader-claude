@@ -168,7 +168,7 @@ def test_live_doge_technical_score_and_rank_are_identical_shadow_on_off(monkeypa
     assert shadow_on["model_predictions_recorded"] == 0
     assert on["shadow_status"] == "MODEL_PREDICTION_AVAILABLE"
     assert on["shadow_persistence"] == "RESEARCH_CYCLE_ONLY"
-    assert on["event_key"] == "DOGEUSDT:LONG:15m:1796543099999"
+    assert on["event_key"] == "v2|binance_usdm|BINANCE_USDM_PERPETUAL|DOGEUSDT|LONG|15m|1796543099999"
     assert 0.0 < on["model_probability"] < 1.0
     assert off_trade_calls == on_trade_calls == []
     assert shadow_off_db.trade_insert_count == shadow_on_db.trade_insert_count == 0
@@ -187,7 +187,7 @@ def test_repeated_scan_does_not_duplicate_doge_prediction_or_observation(monkeyp
     assert first["new_observations"] == second["new_observations"] == 0
     assert db.predictions == {}
     assert db.observations == {}
-    expected_event_key = "DOGEUSDT:LONG:15m:1796543099999"
+    expected_event_key = "v2|binance_usdm|BINANCE_USDM_PERPETUAL|DOGEUSDT|LONG|15m|1796543099999"
     assert first["results"][0]["event_key"] == second["results"][0]["event_key"] == expected_event_key
     assert first["results"][0]["shadow_persistence"] == "RESEARCH_CYCLE_ONLY"
     assert first["results"][0]["technical_score"] == second["results"][0]["technical_score"]
