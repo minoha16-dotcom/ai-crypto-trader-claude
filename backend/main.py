@@ -793,6 +793,9 @@ async def vike_ai_scan(symbols: str | None = None):
             feature_json = json.dumps(feature_source, sort_keys=True, separators=(",", ":"), allow_nan=False)
             feature_sha = hashlib.sha256(feature_json.encode("utf-8")).hexdigest()
             event_key = vike_event_key(candidate)
+            candidate["event_key"] = event_key
+            if prediction:
+                prediction["event_key"] = event_key
             candidate["observation_status"] = "OBSERVED"
             candidate["outcome_status"] = "PENDING"
             audit_json = json.dumps(candidate, sort_keys=True, separators=(",", ":"), allow_nan=False)
