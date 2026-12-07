@@ -28,7 +28,7 @@ def _cycle_guard():
     and local development; production is PostgreSQL-backed.
     """
     if _is_postgres():
-        with connect() as db:
+        with connect(autocommit=True) as db:
             row = db.execute(
                 "SELECT pg_try_advisory_lock(?) AS acquired",
                 (_VIKE_CYCLE_ADVISORY_LOCK_KEY,),
