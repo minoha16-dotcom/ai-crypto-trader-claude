@@ -519,11 +519,31 @@ def acceptance_report():
     )
     duplicate_total = sum(duplicate_counts.values())
     orphan_total = orphan_shadow + orphan_predictions + orphan_simulations + orphan_labels
+    shadow_mode_enabled = bool(settings.ml_shadow_mode_enabled)
+    artifact_configured = bool(
+        settings.ml_shadow_model_path or os.getenv("ML_SHADOW_MODEL_JSON_BASE64", "").strip()
+    )
+    if not shadow_mode_enabled:
+        shadow_model_state = "DISABLED"
+    elif not artifact_configured:
+        shadow_model_state = "ARTIFACT_NOT_CONFIGURED"
+    else:
+        try:
+            load_artifact(settings.ml_shadow_model_path or None)
+            shadow_model_state = "READY"
+        except ShadowModelError:
+            shadow_model_state = "ARTIFACT_INVALID"
+    model_predictions_missing = len(event_keys - prediction_keys) if shadow_mode_enabled else 0
+    shadow_model_check = (
+        not shadow_mode_enabled
+        or (shadow_model_state == "READY" and model_predictions_missing == 0)
+    )
     checks = {
         "pipeline_has_matured_chain": bool(events and shadows and simulations and labels),
         "source_candle_lineage": source_mismatches == 0,
         "canonical_event_identity": noncanonical_event_keys == 0,
         "every_opportunity_has_shadow": missing_shadow == 0,
+        "shadow_model_predictions_complete_when_enabled": shadow_model_check,
         "no_orphan_records": orphan_total == 0,
         "unique_event_chain": duplicate_total == 0,
         "simulation_contract_v2_48_bars": invalid_simulations == 0,
@@ -535,6 +555,7 @@ def acceptance_report():
         "opportunities": len(events),
         "shadow_observations": len(shadows),
         "model_predictions_linked": len(predictions),
+        "model_predictions_missing_when_enabled": model_predictions_missing,
         "paper_simulations": len(simulations),
         "matured_labels": len(labels),
         "opportunities_missing_shadow": missing_shadow,
@@ -557,6 +578,7 @@ def acceptance_report():
         "horizon_bars": HORIZON_BARS,
         "horizon_minutes": HORIZON_BARS * 15,
         "mode": "RESEARCH_PAPER_ONLY",
+        "shadow_model_state": shadow_model_state,
         "live_orders_enabled": False,
         "checks": checks,
         "blockers": blockers,
