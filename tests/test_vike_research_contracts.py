@@ -4,6 +4,7 @@ import pytest
 
 from backend import vike_research as research
 from backend.ml_shadow import RAW_FEATURE_NAMES, FEATURE_NAMES
+from backend.vike_live import vike_event_key
 from scripts import vike_lr_walk_forward as wfo
 
 
@@ -25,6 +26,40 @@ def test_event_key_is_deterministic_and_direction_specific():
 ])
 def test_ccxt_symbol_mapping_handles_variable_base_lengths(symbol, expected):
     assert research._ccxt_symbol(symbol) == expected
+
+
+
+def test_opportunity_and_shadow_share_the_same_event_key():
+    candidate = {
+        "symbol": "BTCUSDT", "side": "LONG", "timeframe": "15m",
+        "signal_time_ms": 1800000000899999,
+        "event_source": "DONCHIAN_20_CLOSED_15M",
+    }
+    expected = "BTCUSDT:LONG:15m:1800000000899999"
+    assert vike_event_key(candidate) == expected
+    assert research._event_key(candidate) == expected
+
+
+def test_simulation_horizon_requires_exact_next_48_contiguous_closed_bars():
+    entry_time = 1_800_000_000_000
+    bars = []
+    for index in range(research.HORIZON_BARS):
+        open_time = entry_time + 1 + index * research.BAR_MS
+        bars.append({
+            "open_time_ms": open_time,
+            "close_time_ms": open_time + research.BAR_MS - 1,
+        })
+    now = bars[-1]["close_time_ms"] + 1
+    assert research._has_complete_horizon(bars, entry_time, now)
+
+    gap = [dict(bar) for bar in bars]
+    gap[20]["open_time_ms"] += research.BAR_MS
+    gap[20]["close_time_ms"] += research.BAR_MS
+    assert not research._has_complete_horizon(gap, entry_time, now)
+
+    missing_first = bars[1:]
+    assert not research._has_complete_horizon(missing_first, entry_time, now)
+
 
 
 def test_forward_research_gate_is_after_locked_holdout():
