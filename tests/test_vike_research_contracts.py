@@ -72,8 +72,8 @@ def test_research_capture_persists_opportunity_and_shadow_with_identical_key(mon
         "symbol": "BTCUSDT", "side": "LONG", "timeframe": "15m",
         "market_scope": "BINANCE_USDM_PERPETUAL",
         "signal_time_ms": signal_time, "feature_available_time_ms": signal_time,
-        "htf_1h_close_time_ms": signal_time - 1_000,
-        "htf_4h_close_time_ms": signal_time - 1_000,
+        "htf_1h_close_time_ms": (signal_time - signal_time % 3_600_000 + 3_599_999) if (signal_time - signal_time % 3_600_000 + 3_599_999) <= signal_time else (signal_time - signal_time % 3_600_000 - 1),
+        "htf_4h_close_time_ms": (signal_time - signal_time % 14_400_000 + 14_399_999) if (signal_time - signal_time % 14_400_000 + 14_399_999) <= signal_time else (signal_time - signal_time % 14_400_000 - 1),
         "raw_features": {
             "ret_1": 0.01, "ret_4": 0.02, "ret_16": 0.03,
             "atr_pct": 0.01, "donchian_width_pct": 0.02,
@@ -98,8 +98,12 @@ def test_research_capture_persists_opportunity_and_shadow_with_identical_key(mon
         def execute(self, sql, params=()):
             normalized = " ".join(sql.lower().split())
             statements.append((normalized, params))
-            if normalized.startswith("select close_time_ms"):
-                return Cursor({"close_time_ms": signal_time})
+            if normalized.startswith("select close_time_ms,close"):
+                return Cursor({"close_time_ms": signal_time, "close": 100.0})
+            if "timeframe='1h'" in normalized:
+                return Cursor({"close_time_ms": params[1]})
+            if "timeframe='4h'" in normalized:
+                return Cursor({"close_time_ms": params[1]})
             if normalized.startswith("insert into vike_shadow_observations"):
                 return Cursor({"id": 1})
             return Cursor({"id": 1})
@@ -123,7 +127,7 @@ def test_research_capture_persists_opportunity_and_shadow_with_identical_key(mon
     assert result["inserted"] == 1
     assert result["shadow_observations_inserted"] == 1
     assert result["model_predictions_inserted"] == 0
-    source_lookup = next(params for sql, params in statements if sql.startswith("select close_time_ms"))
+    source_lookup = next(params for sql, params in statements if sql.startswith("select close_time_ms,close"))
     assert source_lookup[1] == source_open
 
 
