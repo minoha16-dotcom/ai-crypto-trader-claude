@@ -85,7 +85,7 @@ def _activate_rate_limit_cooldown(client, exc):
         str(exc), str(getattr(client, "last_http_response", "") or "")
     ))
     banned = re.search(
-        r"(?:IP\\s+)?banned\\s+until\\s+(\\d{10,13})",
+        r"(?:IP\s+)?banned\s+until\s+(\d{10,13})",
         response_text, re.IGNORECASE,
     )
     if banned:
