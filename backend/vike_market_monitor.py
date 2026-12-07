@@ -80,6 +80,30 @@ def _now_ms():
     return int(time.time() * 1000)
 
 
+def _normalize_ohlcv_batch(rows, timeframe):
+    """Sort and deduplicate identical rows; reject conflicting, malformed, or gapped pages."""
+    if timeframe not in TIMEFRAME_MS:
+        raise ValueError(f"Unsupported timeframe: {timeframe}")
+    duration = TIMEFRAME_MS[timeframe]
+    unique = {}
+    for candle in rows:
+        if len(candle) < 6 or candle[0] is None:
+            raise ValueError("Malformed OHLCV response row")
+        open_time = int(candle[0])
+        if open_time % duration != 0:
+            raise ValueError("OHLCV open timestamp is not aligned to timeframe")
+        normalized = [open_time, *[float(value) for value in candle[1:6]]]
+        previous = unique.get(open_time)
+        if previous is not None and previous != normalized:
+            raise ValueError("Conflicting duplicate OHLCV timestamp")
+        unique[open_time] = normalized
+    ordered = [unique[key] for key in sorted(unique)]
+    for previous, current in zip(ordered, ordered[1:]):
+        if current[0] - previous[0] != duration:
+            raise ValueError("OHLCV response contains a missing candle interval")
+    return ordered
+
+
 def _persist_candle(symbol, timeframe, candle, collected_at_ms):
     """Idempotently persist a candle using its exchange/timeframe/open-time identity."""
     if timeframe not in TIMEFRAME_MS:
@@ -94,6 +118,8 @@ def _persist_candle(symbol, timeframe, candle, collected_at_ms):
         raise ValueError("Invalid OHLCV value")
     if values[1] < max(values[0], values[3]) or values[2] > min(values[0], values[3]) or values[1] < values[2]:
         raise ValueError("Invalid OHLC candle range")
+    if int(open_time) % TIMEFRAME_MS[timeframe] != 0:
+        raise ValueError("Candle open timestamp is not aligned to timeframe")
     close_time = int(open_time) + TIMEFRAME_MS[timeframe] - 1
     with connect() as db:
         cursor = db.execute(
@@ -152,12 +178,11 @@ async def collect_once(exchange=None, symbols=SYMBOLS, timeframes=TIMEFRAMES):
                     rows = await client.fetch_ohlcv(
                         symbol, timeframe=timeframe, limit=OHLCV_LIMIT
                     )
+                    normalized = _normalize_ohlcv_batch(rows, timeframe)
                     now = _now_ms()
-                    for candle in rows:
-                        if len(candle) < 6 or candle[0] is None:
-                            raise ValueError("Malformed OHLCV response row")
+                    for candle in normalized:
                         # A bar is closed only when its full interval has elapsed.
-                        if int(candle[0]) + TIMEFRAME_MS[timeframe] > now:
+                        if candle[0] + TIMEFRAME_MS[timeframe] > now:
                             continue
                         candles_inserted += _persist_candle(
                             symbol, timeframe, candle, collected
