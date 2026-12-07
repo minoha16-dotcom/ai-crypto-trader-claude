@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import re
 import time
 
 import ccxt.async_support as ccxt
@@ -80,6 +81,18 @@ def _activate_rate_limit_cooldown(client, exc):
                     delay = max(delay, int(float(value)))
                 except (TypeError, ValueError, OverflowError):
                     pass
+    response_text = " ".join((
+        str(exc), str(getattr(client, "last_http_response", "") or "")
+    ))
+    banned = re.search(
+        r"(?:IP\\s+)?banned\\s+until\\s+(\\d{10,13})",
+        response_text, re.IGNORECASE,
+    )
+    if banned:
+        ban_until = int(banned.group(1))
+        if ban_until > 10_000_000_000:
+            ban_until //= 1000
+        delay = max(delay, int(ban_until - time.time()))
     _RATE_LIMIT_UNTIL_MONOTONIC = max(
         _RATE_LIMIT_UNTIL_MONOTONIC, time.monotonic() + max(1, delay)
     )
