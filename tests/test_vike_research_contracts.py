@@ -141,6 +141,12 @@ def test_acceptance_gate_requires_complete_linked_chain_and_rejects_missing_shad
 
     signal_time = research.LIVE_RESEARCH_START_MS + research.BAR_MS - 1
     source_open = signal_time - research.BAR_MS + 1
+    h1_close = signal_time - signal_time % 3_600_000 + 3_599_999
+    if h1_close > signal_time:
+        h1_close -= 3_600_000
+    h4_close = signal_time - signal_time % 14_400_000 + 14_399_999
+    if h4_close > signal_time:
+        h4_close -= 14_400_000
     event_key = f"BTCUSDT:LONG:15m:{signal_time}"
     symbol = "BTC/USDT:USDT"
     assumptions = {
@@ -155,14 +161,25 @@ def test_acceptance_gate_requires_complete_linked_chain_and_rejects_missing_shad
         db.execute(
             "INSERT INTO vike_market_candles(exchange,symbol,timeframe,open_time_ms,close_time_ms,"
             "open,high,low,close,volume,collected_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            ("binance_usdm", symbol, "15m", source_open, signal_time, 100.0, 101.0, 99.0, 100.5, 10.0, now),
+            ("binance_usdm", symbol, "15m", source_open, signal_time, 100.0, 101.0, 99.0, 100.0, 10.0, now),
         )
+        for timeframe, close_time, duration in (
+            ("1h", h1_close, 3_600_000), ("4h", h4_close, 14_400_000)
+        ):
+            open_time = close_time - duration + 1
+            db.execute(
+                "INSERT INTO vike_market_candles(exchange,symbol,timeframe,open_time_ms,close_time_ms,"
+                "open,high,low,close,volume,collected_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("binance_usdm", symbol, timeframe, open_time, close_time,
+                 100.0, 101.0, 99.0, 100.0, 10.0, now),
+            )
         db.execute(
             "INSERT INTO vike_opportunity_events(event_key,symbol,side,timeframe,signal_time_ms,"
+            "feature_available_time_ms,htf_1h_close_time_ms,htf_4h_close_time_ms,"
             "entry_price,atr,stop_price,target_price,feature_json,source_candle_key,status,created_at_ms) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (event_key, "BTCUSDT", "LONG", "15m", signal_time, 100.0, 1.0, 98.5, 103.0,
-             "{}", f"BTCUSDT|15m|{source_open}", "SIMULATED", now),
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (event_key, "BTCUSDT", "LONG", "15m", signal_time, signal_time, h1_close, h4_close,
+             100.0, 1.0, 98.5, 103.0, "{}", f"BTCUSDT|15m|{source_open}", "SIMULATED", now),
         )
         db.execute(
             "INSERT INTO vike_shadow_observations(event_key,symbol,side,timeframe,signal_time_ms,"
