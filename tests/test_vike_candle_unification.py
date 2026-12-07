@@ -49,12 +49,13 @@ def test_higher_timeframe_context_never_reads_a_candle_closed_after_signal():
     interval = monitor.TIMEFRAME_MS["1h"]
     rows = [
         _row(i * interval, (i + 1) * interval - 1, close=100.0 + i)
-        for i in range(6)
+        for i in range(7)
     ]
-    signal_close_ms = rows[3][6]
+    signal_close_ms = rows[4][6]
     _, _, selected_close_ms = vike_live._context_returns(rows, signal_close_ms, interval)
     assert selected_close_ms == signal_close_ms
     assert selected_close_ms <= signal_close_ms
+    assert selected_close_ms < rows[5][6]
 
 
 def test_candle_persistence_is_idempotent_on_repeated_source_rows(monkeypatch):
