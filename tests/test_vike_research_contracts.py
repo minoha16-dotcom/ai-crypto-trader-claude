@@ -31,6 +31,33 @@ def test_ccxt_symbol_mapping_handles_variable_base_lengths(symbol, expected):
 
 
 
+def test_shadow_parent_guard_rejects_missing_or_mismatched_opportunity():
+    expected = {
+        "event_key": "BTCUSDT:LONG:15m:1800000000899999",
+        "symbol": "BTCUSDT", "side": "LONG", "timeframe": "15m",
+        "signal_time_ms": 1800000000899999,
+        "feature_available_time_ms": 1800000000899999,
+        "htf_1h_close_time_ms": 1799999999999,
+        "htf_4h_close_time_ms": 1799999999999,
+        "entry_price": 100.0,
+        "source_candle_key": "BTCUSDT|15m|1800000000000000",
+    }
+    class Cursor:
+        def __init__(self, row): self.row = row
+        def fetchone(self): return self.row
+    class DB:
+        def __init__(self, row): self.row = row
+        def execute(self, sql, params=()):
+            assert "FROM vike_opportunity_events WHERE event_key=?" in sql
+            assert params == (expected["event_key"],)
+            return Cursor(self.row)
+    research._require_opportunity_parent(DB(expected), **expected)
+    with pytest.raises(RuntimeError, match="Opportunity parent missing or mismatched"):
+        research._require_opportunity_parent(DB(None), **expected)
+    mismatch = dict(expected, side="SHORT")
+    with pytest.raises(RuntimeError, match="Opportunity parent missing or mismatched"):
+        research._require_opportunity_parent(DB(mismatch), **expected)
+
 def test_opportunity_and_shadow_share_the_same_event_key():
     candidate = {
         "symbol": "BTCUSDT", "side": "LONG", "timeframe": "15m",
@@ -104,6 +131,16 @@ def test_research_capture_persists_opportunity_and_shadow_with_identical_key(mon
                 return Cursor({"close_time_ms": params[1]})
             if "timeframe='4h'" in normalized:
                 return Cursor({"close_time_ms": params[1]})
+            if normalized.startswith("select event_key,symbol,side,timeframe,signal_time_ms"):
+                return Cursor({
+                    "event_key": params[0], "symbol": "BTCUSDT", "side": "LONG",
+                    "timeframe": "15m", "signal_time_ms": signal_time,
+                    "feature_available_time_ms": signal_time,
+                    "htf_1h_close_time_ms": int(candidate["htf_1h_close_time_ms"]),
+                    "htf_4h_close_time_ms": int(candidate["htf_4h_close_time_ms"]),
+                    "entry_price": 100.0,
+                    "source_candle_key": "BTCUSDT|15m|" + str(source_open),
+                })
             if normalized.startswith("insert into vike_shadow_observations"):
                 return Cursor({"id": 1})
             return Cursor({"id": 1})

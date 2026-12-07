@@ -120,7 +120,7 @@ def isolated_runtime(monkeypatch):
     return db
 
 
-def test_vike_scan_runs_real_shadow_prediction_and_persists_telemetry(
+def test_vike_scan_runs_real_shadow_prediction_without_persisting_telemetry(
     monkeypatch, isolated_runtime
 ):
     candidates = [
@@ -143,8 +143,8 @@ def test_vike_scan_runs_real_shadow_prediction_and_persists_telemetry(
 
     assert result["candidate_count"] == 2
     assert result["model_shadow_status"] == "READY"
-    assert result["model_predictions_recorded"] == 2
-    assert result["new_observations"] == 2
+    assert result["model_predictions_recorded"] == 0
+    assert result["new_observations"] == 0
     assert result["diagnostic_only"] is True
     assert result["trade_decision_changed"] is False
     assert result["trading_enabled"] is False
@@ -153,10 +153,12 @@ def test_vike_scan_runs_real_shadow_prediction_and_persists_telemetry(
     assert all(0.0 < row["model_probability"] < 1.0
                for row in result["results"][:2])
     assert [row["rank"] for row in result["results"][:2]] == [1, 2]
-    assert sum("insert into ml_shadow_predictions" in sql.lower()
-               for sql, _ in isolated_runtime.statements) == 2
-    assert sum("insert into vike_shadow_observations" in sql.lower()
-               for sql, _ in isolated_runtime.statements) == 2
+    assert not any("insert into ml_shadow_predictions" in sql.lower()
+                   for sql, _ in isolated_runtime.statements)
+    assert not any("insert into vike_shadow_observations" in sql.lower()
+                   for sql, _ in isolated_runtime.statements)
+    assert all(row["shadow_persistence"] == "RESEARCH_CYCLE_ONLY"
+               for row in result["results"][:2])
     assert trade_calls == []
 
 
@@ -197,7 +199,7 @@ def test_shadow_probability_never_changes_technical_ranking(monkeypatch):
     enabled_order = [(row["symbol"], row["side"], row["technical_score"], row["rank"])
                      for row in enabled["results"][:2]]
     assert enabled_order == disabled_order
-    assert enabled["model_predictions_recorded"] == 2
+    assert enabled["model_predictions_recorded"] == 0
     assert disabled["model_predictions_recorded"] == 0
 
 

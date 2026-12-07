@@ -86,6 +86,28 @@ def _event_key(candidate):
     return vike_event_key(candidate)
 
 
+def _require_opportunity_parent(db, *, event_key, symbol, side, signal_time_ms,
+                                feature_available_time_ms, htf_1h_close_time_ms,
+                                htf_4h_close_time_ms, entry_price, source_candle_key):
+    """Fail closed unless the exact canonical Opportunity parent exists."""
+    parent = db.execute(
+        "SELECT event_key,symbol,side,timeframe,signal_time_ms,feature_available_time_ms,"
+        "htf_1h_close_time_ms,htf_4h_close_time_ms,entry_price,source_candle_key "
+        "FROM vike_opportunity_events WHERE event_key=? LIMIT 1",
+        (event_key,),
+    ).fetchone()
+    expected = {
+        "event_key": event_key, "symbol": symbol, "side": side, "timeframe": "15m",
+        "signal_time_ms": int(signal_time_ms),
+        "feature_available_time_ms": int(feature_available_time_ms),
+        "htf_1h_close_time_ms": int(htf_1h_close_time_ms),
+        "htf_4h_close_time_ms": int(htf_4h_close_time_ms),
+        "entry_price": float(entry_price), "source_candle_key": source_candle_key,
+    }
+    if parent is None or any(parent.get(name) != value for name, value in expected.items()):
+        raise RuntimeError("Vike Shadow persistence blocked: Opportunity parent missing or mismatched.")
+    return parent
+
 def persist_candidates(candidates):
     """Persist opportunities and their diagnostic Shadow observations under one event key."""
     ensure_research_schema()
@@ -211,6 +233,16 @@ def persist_candidates(candidates):
                  candle_key, "PENDING", int(time.time()*1000)),
             )
             inserted += max(0, cur.rowcount)
+
+            # ON CONFLICT may mean the event already exists. Verify its full
+            # identity before writing any linked prediction or Shadow row.
+            _require_opportunity_parent(
+                db, event_key=key, symbol=c["symbol"], side=side, signal_time_ms=ts,
+                feature_available_time_ms=int(c["feature_available_time_ms"]),
+                htf_1h_close_time_ms=int(c["htf_1h_close_time_ms"]),
+                htf_4h_close_time_ms=int(c["htf_4h_close_time_ms"]),
+                entry_price=entry, source_candle_key=candle_key,
+            )
 
             if prediction:
                 pred = db.execute(
