@@ -1,6 +1,10 @@
 """Authenticated Vike research API: monitor, event capture, paper sim, labels."""
+from contextlib import contextmanager
+import threading
+
 from fastapi import APIRouter, HTTPException
 
+from .database import connect, _is_postgres
 from .vike_market_monitor import collect_once, ensure_market_monitor_schema
 from .vike_research import (
     acceptance_report, ensure_research_schema, mature_labels, persist_candidates,
@@ -9,6 +13,43 @@ from .vike_research import (
 from .vike_live import scan_vike_candidates
 
 router = APIRouter(prefix="/api/vike/research", tags=["vike-research"])
+
+# Dedicated namespace: never reuse the paper-trading transaction lock.
+_VIKE_CYCLE_ADVISORY_LOCK_KEY = 721904222
+_SQLITE_CYCLE_LOCK = threading.Lock()
+
+
+@contextmanager
+def _cycle_guard():
+    """Hold a cross-process PostgreSQL session lock for one complete cycle.
+
+    PostgreSQL releases the session lock automatically if the process or
+    connection dies. SQLite uses a non-blocking process-local guard for tests
+    and local development; production is PostgreSQL-backed.
+    """
+    if _is_postgres():
+        with connect() as db:
+            row = db.execute(
+                "SELECT pg_try_advisory_lock(?) AS acquired",
+                (_VIKE_CYCLE_ADVISORY_LOCK_KEY,),
+            ).fetchone()
+            acquired = bool(row["acquired"])
+            try:
+                yield acquired
+            finally:
+                if acquired:
+                    db.execute(
+                        "SELECT pg_advisory_unlock(?)",
+                        (_VIKE_CYCLE_ADVISORY_LOCK_KEY,),
+                    )
+        return
+
+    acquired = _SQLITE_CYCLE_LOCK.acquire(blocking=False)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            _SQLITE_CYCLE_LOCK.release()
 
 
 @router.get("/acceptance")
@@ -32,23 +73,30 @@ def status():
 async def cycle():
     """Run one bounded public-data cycle and capture fresh Donchian events."""
     try:
-        ensure_market_monitor_schema()
-        ensure_research_schema()
-        market = await collect_once()
-        candidates = await scan_vike_candidates(collect=False)
-        events = persist_candidates([
-            item for item in candidates
-            if item.get("event_source") == "DONCHIAN_20_CLOSED_15M"
-        ])
-        return {
-            "market_monitor": market,
-            "opportunity_capture": {
-                "candidate_count": sum(1 for x in candidates if x.get("event_source")),
-                **events,
-            },
-            "mode": "READ_ONLY_RESEARCH",
-            "live_orders_enabled": False,
-        }
+        with _cycle_guard() as acquired:
+            if not acquired:
+                raise HTTPException(
+                    409, "A Vike research cycle is already in progress; retry on the next scheduled interval."
+                )
+            ensure_market_monitor_schema()
+            ensure_research_schema()
+            market = await collect_once()
+            candidates = await scan_vike_candidates(collect=False)
+            events = persist_candidates([
+                item for item in candidates
+                if item.get("event_source") == "DONCHIAN_20_CLOSED_15M"
+            ])
+            return {
+                "market_monitor": market,
+                "opportunity_capture": {
+                    "candidate_count": sum(1 for x in candidates if x.get("event_source")),
+                    **events,
+                },
+                "mode": "READ_ONLY_RESEARCH",
+                "live_orders_enabled": False,
+            }
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(503, "Vike research cycle failed; inspect sanitized server logs")
 
