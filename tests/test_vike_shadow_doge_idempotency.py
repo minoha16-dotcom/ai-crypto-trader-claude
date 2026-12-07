@@ -101,6 +101,7 @@ class _IdempotentDB:
                 "id": len(self.predictions) + 1,
                 "artifact_sha256": artifact_sha,
                 "probability": params[6],
+                "event_key": params[9],
             }
             return _Cursor({"id": self.predictions[key]["id"]})
 
@@ -186,9 +187,9 @@ def test_repeated_scan_does_not_duplicate_doge_prediction_or_observation(monkeyp
     assert second["new_observations"] == 0
     assert len(db.predictions) == 1
     assert len(db.observations) == 1
-    assert list(db.observations) == [
-        "DOGEUSDT:LONG:15m:1796543099999"
-    ]
+    expected_event_key = "DOGEUSDT:LONG:15m:1796543099999"
+    assert list(db.observations) == [expected_event_key]
+    assert next(iter(db.predictions.values()))["event_key"] == expected_event_key
     assert first["results"][0]["technical_score"] == second["results"][0]["technical_score"]
     assert first["results"][0]["rank"] == second["results"][0]["rank"] == 1
     assert first_trade_calls == second_trade_calls == []
