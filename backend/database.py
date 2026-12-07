@@ -217,6 +217,18 @@ def init_db():
                 if column not in columns:
                     db.execute(f"ALTER TABLE trades ADD COLUMN {column} {definition}")
             db.execute("UPDATE trades SET contract_type = 'legacy_base' WHERE market_type = 'futures' AND contract_type = 'spot'")
+        # Attach each Vike model prediction to the same stable event key used
+        # by opportunity, Shadow observation, paper simulation and matured label rows.
+        if _is_postgres():
+            db.execute("ALTER TABLE ml_shadow_predictions ADD COLUMN IF NOT EXISTS event_key TEXT")
+        else:
+            shadow_columns = {row["name"] for row in db.execute("PRAGMA table_info(ml_shadow_predictions)").fetchall()}
+            if "event_key" not in shadow_columns:
+                db.execute("ALTER TABLE ml_shadow_predictions ADD COLUMN event_key TEXT")
+        db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_ml_shadow_event_model "
+            "ON ml_shadow_predictions(event_key, model_version) WHERE event_key IS NOT NULL"
+        )
         # Support the monitor, account, journal and latest-signal read paths.
         db.execute("CREATE INDEX IF NOT EXISTS idx_trades_status_id ON trades(status, id)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_trades_status_closed_at ON trades(status, closed_at)")
