@@ -129,3 +129,13 @@ def test_opportunity_scan_uses_one_shared_collection_pass(monkeypatch):
 
     assert calls == [("BTC/USDT:USDT",)]
     assert first == second == [{"symbol": "BTCUSDT", "status": "NO_FRESH_DONCHIAN_EVENT"}]
+
+
+def test_opportunity_scan_rejects_misaligned_candle_close_timestamp():
+    interval = monitor.TIMEFRAME_MS["15m"]
+    rows = [
+        _row(0, interval - 2),
+        _row(interval, 2 * interval - 1),
+    ]
+    with pytest.raises(vike_live.VikeMarketDataError, match="close timestamp mismatch"):
+        vike_live._assert_contiguous(rows, interval, "BTC 15m")
