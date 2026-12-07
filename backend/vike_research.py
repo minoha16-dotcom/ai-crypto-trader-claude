@@ -106,13 +106,14 @@ def _require_opportunity_parent(db, *, event_key, symbol, side, signal_time_ms,
                                 htf_4h_close_time_ms, entry_price, source_candle_key):
     """Fail closed unless the exact canonical Opportunity parent exists."""
     parent = db.execute(
-        "SELECT event_key,symbol,side,timeframe,signal_time_ms,feature_available_time_ms,"
+        "SELECT event_key,source_exchange,market_scope,symbol,side,timeframe,signal_time_ms,feature_available_time_ms,"
         "htf_1h_close_time_ms,htf_4h_close_time_ms,entry_price,source_candle_key "
         "FROM vike_opportunity_events WHERE event_key=? LIMIT 1",
         (event_key,),
     ).fetchone()
     expected = {
-        "event_key": event_key, "symbol": symbol, "side": side, "timeframe": "15m",
+        "event_key": event_key, "source_exchange": "binance_usdm",
+        "market_scope": "BINANCE_USDM_PERPETUAL", "symbol": symbol, "side": side, "timeframe": "15m",
         "signal_time_ms": int(signal_time_ms),
         "feature_available_time_ms": int(feature_available_time_ms),
         "htf_1h_close_time_ms": int(htf_1h_close_time_ms),
@@ -489,28 +490,32 @@ def acceptance_report():
         noncanonical_event_keys = 0
         events_outside_forward_window = 0
         for event in events:
+            source_exchange = str(event.get("source_exchange") or "binance_usdm")
+            market_scope = str(event.get("market_scope") or "BINANCE_USDM_PERPETUAL")
             expected_key = (
-                f'{event["symbol"]}:{event["side"]}:{event["timeframe"]}:{int(event["signal_time_ms"])}'
+                f'v2|{source_exchange}|{market_scope}|{event["symbol"]}|{event["side"]}|'
+                f'{event["timeframe"]}|{int(event["signal_time_ms"])}'
             )
-            if event["event_key"] != expected_key:
+            legacy_key = f'{event["symbol"]}:{event["side"]}:{event["timeframe"]}:{int(event["signal_time_ms"])}'
+            if event["event_key"] not in (expected_key, legacy_key):
                 noncanonical_event_keys += 1
             signal_time = int(event["signal_time_ms"])
             source_open = signal_time - BAR_MS + 1
-            expected_candle_key = f'{event["symbol"]}|15m|{source_open}'
+            expected_candle_key = f'{source_exchange}|{event["symbol"]}|15m|{source_open}'
             source = db.execute(
                 "SELECT close_time_ms,close FROM vike_market_candles "
-                "WHERE symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
-                (_ccxt_symbol(event["symbol"]), source_open),
+                "WHERE exchange=? AND symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
+                (source_exchange, _ccxt_symbol(event["symbol"]), source_open),
             ).fetchone()
             h1_source = db.execute(
                 "SELECT close_time_ms FROM vike_market_candles "
-                "WHERE symbol=? AND timeframe='1h' AND close_time_ms=? LIMIT 1",
-                (_ccxt_symbol(event["symbol"]), event["htf_1h_close_time_ms"]),
+                "WHERE exchange=? AND symbol=? AND timeframe='1h' AND close_time_ms=? LIMIT 1",
+                (source_exchange, _ccxt_symbol(event["symbol"]), event["htf_1h_close_time_ms"]),
             ).fetchone() if event["htf_1h_close_time_ms"] is not None else None
             h4_source = db.execute(
                 "SELECT close_time_ms FROM vike_market_candles "
-                "WHERE symbol=? AND timeframe='4h' AND close_time_ms=? LIMIT 1",
-                (_ccxt_symbol(event["symbol"]), event["htf_4h_close_time_ms"]),
+                "WHERE exchange=? AND symbol=? AND timeframe='4h' AND close_time_ms=? LIMIT 1",
+                (source_exchange, _ccxt_symbol(event["symbol"]), event["htf_4h_close_time_ms"]),
             ).fetchone() if event["htf_4h_close_time_ms"] is not None else None
             causal_ok = False
             try:
