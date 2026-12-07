@@ -71,6 +71,20 @@ def test_opportunity_and_shadow_share_the_same_event_key():
     assert research._event_key(candidate) == expected
 
 
+
+def test_event_identity_isolated_by_exchange_and_market_scope():
+    base = {
+        "symbol": "BTCUSDT", "side": "LONG", "timeframe": "15m",
+        "signal_time_ms": 1800000000899999,
+        "source_exchange": "binance_usdm",
+        "market_scope": "BINANCE_USDM_PERPETUAL",
+    }
+    kucoin = dict(base, source_exchange="kucoin_futures",
+                  market_scope="KUCOIN_FUTURES_PERPETUAL")
+    assert vike_event_key(base) != vike_event_key(kucoin)
+    with pytest.raises(ValueError, match="source exchange and market scope"):
+        vike_event_key(dict(kucoin, market_scope="BINANCE_USDM_PERPETUAL"))
+
 def test_simulation_horizon_requires_exact_next_48_contiguous_closed_bars():
     entry_time = 1_800_000_000_000
     bars = []
@@ -133,7 +147,7 @@ def test_research_capture_persists_opportunity_and_shadow_with_identical_key(mon
                 return Cursor({"close_time_ms": params[1]})
             if "timeframe='4h'" in normalized:
                 return Cursor({"close_time_ms": params[1]})
-            if normalized.startswith("select event_key,symbol,side,timeframe,signal_time_ms"):
+            if normalized.startswith("select event_key,source_exchange,market_scope,symbol,side,timeframe,signal_time_ms"):
                 return Cursor({
                     "event_key": params[0], "symbol": "BTCUSDT", "side": "LONG",
                     "timeframe": "15m", "signal_time_ms": signal_time,
