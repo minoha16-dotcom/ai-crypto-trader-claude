@@ -120,3 +120,64 @@ def test_collector_rejects_conflicting_duplicate_and_missing_intervals():
     gap = [3 * interval, 105, 115, 95, 110, 15]
     with pytest.raises(ValueError, match="missing candle interval"):
         monitor._normalize_ohlcv_batch([first, gap], "15m")
+
+
+def test_ddos_protection_stops_collection_immediately_and_sets_process_cooldown(monkeypatch):
+    class DDoSProtection(Exception):
+        pass
+
+    class LimitedExchange(FakeExchange):
+        def __init__(self, now_ms):
+            super().__init__(now_ms)
+            self.ohlcv_calls = 0
+            self.funding_calls = 0
+
+        async def fetch_ohlcv(self, symbol, timeframe, limit):
+            self.ohlcv_calls += 1
+            raise DDoSProtection("Binance DDoSProtection")
+
+        async def fetch_funding_rate(self, symbol):
+            self.funding_calls += 1
+            return await super().fetch_funding_rate(symbol)
+
+    async def run():
+        now = 1_800_000_000_000
+        monkeypatch.setattr(monitor, "_RATE_LIMIT_UNTIL_MONOTONIC", 0.0)
+        monkeypatch.setattr(monitor, "_RATE_LIMIT_REASON", None)
+        fake = LimitedExchange(now)
+        with pytest.raises(monitor.BinanceMarketDataCooldown):
+            await monitor.collect_once(
+                exchange=fake, symbols=monitor.SYMBOLS[:2],
+                timeframes=("15m", "1h", "4h"),
+            )
+        assert fake.ohlcv_calls == 1
+        assert fake.funding_calls == 0
+        with pytest.raises(monitor.BinanceMarketDataCooldown):
+            await monitor.collect_once(
+                exchange=FakeExchange(now), symbols=monitor.SYMBOLS[:1],
+                timeframes=("15m",),
+            )
+
+    asyncio.run(run())
+
+
+def test_http_429_retry_after_is_respected(monkeypatch):
+    class TooManyRequests(Exception):
+        status_code = 429
+
+    class Client:
+        last_response_headers = {"Retry-After": "125"}
+
+    monkeypatch.setattr(monitor, "_RATE_LIMIT_UNTIL_MONOTONIC", 0.0)
+    monkeypatch.setattr(monitor, "_RATE_LIMIT_REASON", None)
+    cooldown = monitor._activate_rate_limit_cooldown(Client(), TooManyRequests("429"))
+    assert cooldown.retry_after_seconds >= 124
+    with pytest.raises(monitor.BinanceMarketDataCooldown):
+        monitor._ensure_rate_limit_cooldown()
+
+
+def test_non_rate_limit_errors_do_not_activate_binance_cooldown():
+    class NetworkError(Exception):
+        pass
+
+    assert monitor._activate_rate_limit_cooldown(object(), NetworkError("timeout")) is None
