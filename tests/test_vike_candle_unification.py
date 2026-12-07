@@ -64,12 +64,19 @@ def test_candle_persistence_is_idempotent_on_repeated_source_rows(monkeypatch):
     inserted = {"count": 1}
 
     class Cursor:
-        @property
-        def rowcount(self):
-            return inserted["count"]
+        def __init__(self, row=None):
+            self.row = row
+            self.rowcount = inserted["count"]
+        def fetchone(self):
+            return self.row
 
     class DB:
         def execute(self, sql, params=()):
+            if sql.lstrip().lower().startswith("select close_time_ms"):
+                return Cursor({
+                    "close_time_ms": row[0] + monitor.TIMEFRAME_MS["15m"] - 1,
+                    "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5, "volume": 10.0,
+                })
             assert "ON CONFLICT(exchange,symbol,timeframe,open_time_ms) DO NOTHING" in sql
             return Cursor()
 
