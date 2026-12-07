@@ -2,7 +2,9 @@
 
 Feature definitions mirror scripts/vike_v31_research_pipeline.py:
 Donchian-20 breakout events on closed 15m bars; closed 1h/4h context only.
-No private API keys, account endpoints, orders, or trade execution.
+Every candle used for opportunity generation is also persisted by the shared
+market collector contract, so the event's source candle and HTF inputs have
+durable, deduplicated lineage. No orders or private exchange endpoints.
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .ml_shadow import SYMBOLS, direction_aligned_features, validate_causal_timestamps
+from .vike_market_monitor import TIMEFRAME_MS, _persist_candle
 
 BAR_MS = 900_000
 HOUR_MS = 3_600_000
@@ -35,7 +38,7 @@ def _fetch_klines(symbol: str, interval: str, limit: int) -> list[list]:
         raise VikeMarketDataError(f"{symbol} {interval}: public Binance data unavailable") from exc
     if not isinstance(payload, list):
         raise VikeMarketDataError(f"{symbol} {interval}: invalid kline response")
-    rows = []
+    rows_by_open = {}
     for item in payload:
         if not isinstance(item, list) or len(item) < 7:
             continue
@@ -50,8 +53,11 @@ def _fetch_klines(symbol: str, interval: str, limit: int) -> list[list]:
             continue
         if row[3] > min(row[1], row[4]) or row[2] < max(row[1], row[4]) or row[2] < row[3]:
             continue
-        rows.append(row)
-    rows.sort(key=lambda x: x[0])
+        previous = rows_by_open.get(row[0])
+        if previous is not None and previous != row:
+            raise VikeMarketDataError(f"{symbol} {interval}: conflicting duplicate candle")
+        rows_by_open[row[0]] = row
+    rows = [rows_by_open[key] for key in sorted(rows_by_open)]
     if len(rows) < 55:
         raise VikeMarketDataError(f"{symbol} {interval}: insufficient valid candles")
     return rows
@@ -63,6 +69,16 @@ def _closed(rows: list[list], now_ms: int) -> list[list]:
     if not result:
         raise VikeMarketDataError("no fully closed candles returned")
     return result
+
+
+def _assert_contiguous(rows: list[list], interval_ms: int, label: str) -> None:
+    """Fail closed on missing or repeated intervals; never calculate across a gap."""
+    if len(rows) < 2:
+        raise VikeMarketDataError(f"{label}: insufficient candles for continuity check")
+    for previous, current in zip(rows, rows[1:]):
+        delta = int(current[0]) - int(previous[0])
+        if delta != interval_ms:
+            raise VikeMarketDataError(f"{label}: candle gap or duplicate detected")
 
 
 def _rsi_normalized(closes: list[float], end: int, period: int = 14) -> float:
@@ -171,8 +187,22 @@ def _scan_one(symbol: str) -> dict:
     base = _closed(_fetch_klines(symbol, "15m", 160), now_ms)
     h1 = _closed(_fetch_klines(symbol, "1h", 80), now_ms)
     h4 = _closed(_fetch_klines(symbol, "4h", 80), now_ms)
+    _assert_contiguous(base, BAR_MS, f"{symbol} 15m")
+    _assert_contiguous(h1, HOUR_MS, f"{symbol} 1h")
+    _assert_contiguous(h4, FOUR_HOUR_MS, f"{symbol} 4h")
     if len(base) < 55 or len(h1) < 5 or len(h4) < 5:
         raise VikeMarketDataError(f"{symbol}: insufficient closed 15m/1h/4h context")
+
+    # Persist exactly the same closed candles used by the opportunity producer.
+    # The unique DB key makes repeated scans idempotent; no second candle source
+    # is allowed to supply the event's source row or higher-timeframe features.
+    collected_at_ms = now_ms
+    for timeframe, rows in (("15m", base), ("1h", h1), ("4h", h4)):
+        for row in rows:
+            _persist_candle(
+                f"{symbol}/USDT:USDT" if not symbol.endswith("USDT") else symbol,
+                timeframe, row[:6], collected_at_ms,
+            )
     candidate = _latest_breakout(symbol, base, h1, h4, now_ms)
     return candidate or {"symbol": symbol, "status": "NO_FRESH_DONCHIAN_EVENT"}
 
@@ -190,6 +220,7 @@ async def scan_vike_candidates(symbols: list[str] | None = None) -> list[dict]:
         else:
             output.append(result)
     return output
+
 
 def technical_rank_score(candidate: dict) -> dict:
     """Transparent rule-based ordering score; not a probability or profitability estimate."""
@@ -227,4 +258,3 @@ def technical_rank_score(candidate: dict) -> dict:
         "components": components,
         "policy": "TECHNICAL_HEURISTIC_V1_NOT_A_PROBABILITY",
     }
-
