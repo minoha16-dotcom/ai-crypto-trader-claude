@@ -84,6 +84,23 @@ def _iso_utc(timestamp_ms):
     return datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc).isoformat()
 
 
+# The project holdout is locked from this instant onward. The boundary is
+# exclusive: a candle is eligible only when its full close time is <= cutoff.
+HOLDOUT_CUTOFF_UTC = datetime(2026, 5, 1, tzinfo=timezone.utc)
+HOLDOUT_CUTOFF_MS = int(HOLDOUT_CUTOFF_UTC.timestamp() * 1000)
+
+
+def _filter_research_candles(candles, timeframe_ms, cutoff_ms, now_ms):
+    eligible = [
+        row for row in candles
+        if int(row[0]) + timeframe_ms <= now_ms
+        and int(row[0]) + timeframe_ms <= cutoff_ms
+    ]
+    if any(int(row[0]) >= cutoff_ms for row in eligible):
+        raise ValueError("holdout guard violated: input candle starts at/after cutoff")
+    return eligible
+
+
 def _benchmark_return(candles, start, end):
     """Long buy-and-hold comparator with round-trip fee/slippage estimate."""
     if end - start < 2:
@@ -148,18 +165,20 @@ def _summarize(result, candles):
 
 
 async def _fetch_dataset(
-    registry, exchange_id, market_type, requested_symbol, timeframe, timeframe_ms, limit
+    registry, exchange_id, market_type, requested_symbol, timeframe, timeframe_ms, limit,
+    cutoff_ms,
 ):
     spec = await registry.market_spec(exchange_id, requested_symbol, market_type)
     candles, metadata = await registry.ohlcv_with_metadata(
-        exchange_id, spec["symbol"], timeframe, limit, market_type
+        exchange_id, spec["symbol"], timeframe, limit, market_type,
+        until_ms=cutoff_ms,
     )
-    # CCXT may include the still-forming candle. Never score it.
+    # Fail closed: only fully closed candles ending no later than the locked
+    # holdout boundary may enter any train/validation/test fold.
     now_ms = int(time.time() * 1000)
-    closed = [
-        row for row in candles
-        if int(row[0]) + timeframe_ms <= now_ms
-    ]
+    closed = _filter_research_candles(candles, timeframe_ms, cutoff_ms, now_ms)
+    if not closed:
+        raise ValueError("no pre-holdout closed candles available")
     if len(closed) < MINIMUM_CANDLES:
         raise ValueError(
             f"insufficient closed candles: received={len(closed)}, "
@@ -198,7 +217,7 @@ async def run():
                     try:
                         spec, candles, source_meta = await _fetch_dataset(
                             registry, exchange_id, market_type, requested_symbol,
-                            timeframe, timeframe_ms, limit
+                            timeframe, timeframe_ms, limit, HOLDOUT_CUTOFF_MS
                         )
                         # The runner fails closed on any missing bar instead of
                         # interpolating or forward-filling market prices.
@@ -228,6 +247,8 @@ async def run():
                             "candle_count": len(candles),
                             "first_candle_utc": _iso_utc(candles[0][0]),
                             "last_candle_utc": _iso_utc(candles[-1][0]),
+                            "max_input_candle_open_utc": _iso_utc(max(int(row[0]) for row in candles)),
+                            "holdout_cutoff_exclusive_utc": HOLDOUT_CUTOFF_UTC.isoformat(),
                             "source_metadata": source_meta,
                         })
                         scenarios = [
@@ -303,6 +324,14 @@ async def run():
     report = {
         "report_version": 1,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "holdout_policy": {
+            "status": "ENFORCED_PRE_HOLDOUT_ONLY",
+            "cutoff_exclusive_utc": HOLDOUT_CUTOFF_UTC.isoformat(),
+            "max_input_candle_open_utc": max(
+                (item["max_input_candle_open_utc"] for item in datasets), default=None
+            ),
+            "policy": "all input candles must be fully closed at or before 2026-05-01T00:00:00Z",
+        },
         "code_sha": os.getenv("GITHUB_SHA", "local"),
         "timeframes": list(timeframes),
         "exchanges_requested": list(exchanges),
