@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-import threading
 import time
 
 import ccxt.async_support as ccxt
@@ -30,7 +29,7 @@ TIMEFRAME_MS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000}
 OHLCV_LIMIT = 200
 
 # Serialize collector cycles in this process and pause after exchange rate limits.
-_COLLECTION_LOCK = threading.Lock()
+_COLLECTION_LOCK = asyncio.Lock()
 _RATE_LIMIT_UNTIL_MONOTONIC = 0.0
 _RATE_LIMIT_REASON = None
 
@@ -84,7 +83,7 @@ def _activate_rate_limit_cooldown(client, exc):
     _RATE_LIMIT_UNTIL_MONOTONIC = max(
         _RATE_LIMIT_UNTIL_MONOTONIC, time.monotonic() + max(1, delay)
     )
-    _RATE_LIMIT_REASON = f"HTTP {status}"
+    _RATE_LIMIT_REASON = f"{type(exc).__name__} HTTP {status}"
     remaining = max(1, int(_RATE_LIMIT_UNTIL_MONOTONIC - time.monotonic() + 0.999))
     return BinanceMarketDataCooldown(remaining, _RATE_LIMIT_REASON)
 
@@ -241,7 +240,7 @@ def _persist_funding(symbol, funding, collected_at_ms):
 async def collect_once(exchange=None, symbols=SYMBOLS, timeframes=TIMEFRAMES):
     """Collect one bounded public-data pass. Only fully closed candles are stored."""
     # Prevent concurrent dashboard requests from creating parallel Binance bursts.
-    await asyncio.to_thread(_COLLECTION_LOCK.acquire)
+    await _COLLECTION_LOCK.acquire()
     own_exchange = exchange is None
     client = None
     started = _now_ms()
