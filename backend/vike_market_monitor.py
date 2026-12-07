@@ -98,6 +98,8 @@ def _normalize_ohlcv_batch(rows, timeframe):
             raise ValueError("Conflicting duplicate OHLCV timestamp")
         unique[open_time] = normalized
     ordered = [unique[key] for key in sorted(unique)]
+    if not ordered:
+        raise ValueError("Empty OHLCV response")
     for previous, current in zip(ordered, ordered[1:]):
         if current[0] - previous[0] != duration:
             raise ValueError("OHLCV response contains a missing candle interval")
