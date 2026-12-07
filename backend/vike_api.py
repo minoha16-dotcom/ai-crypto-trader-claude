@@ -3,12 +3,21 @@ from fastapi import APIRouter, HTTPException
 
 from .vike_market_monitor import collect_once, ensure_market_monitor_schema
 from .vike_research import (
-    ensure_research_schema, mature_labels, persist_candidates,
+    acceptance_report, ensure_research_schema, mature_labels, persist_candidates,
     research_status, simulate_pending_events,
 )
 from .vike_live import scan_vike_candidates
 
 router = APIRouter(prefix="/api/vike/research", tags=["vike-research"])
+
+
+@router.get("/acceptance")
+def acceptance():
+    """Return a fail-closed audit of Opportunity -> Shadow -> Simulation -> Label."""
+    try:
+        return acceptance_report()
+    except Exception:
+        raise HTTPException(503, "Vike acceptance audit is unavailable")
 
 
 @router.get("/status")
