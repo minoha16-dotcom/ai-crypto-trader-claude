@@ -369,6 +369,140 @@ def mature_labels(limit=500):
     return {"labels_created": created, "training_eligible": 0}
 
 
+
+def acceptance_report():
+    """Audit referential integrity and causal/simulation contracts across the Vike pipeline."""
+    ensure_research_schema()
+    now = int(time.time() * 1000)
+    with connect() as db:
+        events = [dict(row) for row in db.execute("SELECT * FROM vike_opportunity_events").fetchall()]
+        shadows = [dict(row) for row in db.execute("SELECT * FROM vike_shadow_observations").fetchall()]
+        predictions = [dict(row) for row in db.execute(
+            "SELECT event_key,model_version FROM ml_shadow_predictions WHERE event_key IS NOT NULL"
+        ).fetchall()]
+        simulations = [dict(row) for row in db.execute("SELECT * FROM vike_paper_simulations").fetchall()]
+        labels = [dict(row) for row in db.execute("SELECT * FROM vike_matured_labels").fetchall()]
+
+        duplicate_counts = {}
+        for table in ("vike_opportunity_events", "vike_shadow_observations",
+                      "vike_paper_simulations", "vike_matured_labels"):
+            duplicate_counts[table] = int(db.execute(
+                f"SELECT COUNT(*) AS n FROM (SELECT event_key FROM {table} "
+                "GROUP BY event_key HAVING COUNT(*) > 1) duplicates"
+            ).fetchone()["n"])
+
+        source_mismatches = 0
+        noncanonical_event_keys = 0
+        events_outside_forward_window = 0
+        for event in events:
+            expected_key = (
+                f'{event["symbol"]}:{event["side"]}:{event["timeframe"]}:{int(event["signal_time_ms"])}'
+            )
+            if event["event_key"] != expected_key:
+                noncanonical_event_keys += 1
+            signal_time = int(event["signal_time_ms"])
+            source_open = signal_time - BAR_MS + 1
+            expected_candle_key = f'{event["symbol"]}|15m|{source_open}'
+            source = db.execute(
+                "SELECT close_time_ms FROM vike_market_candles "
+                "WHERE symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
+                (_ccxt_symbol(event["symbol"]), source_open),
+            ).fetchone()
+            if (not source or int(source["close_time_ms"]) != signal_time
+                    or event["source_candle_key"] != expected_candle_key):
+                source_mismatches += 1
+            if signal_time < LIVE_RESEARCH_START_MS:
+                events_outside_forward_window += 1
+
+    event_keys = {row["event_key"] for row in events}
+    shadow_keys = {row["event_key"] for row in shadows}
+    prediction_keys = {row["event_key"] for row in predictions}
+    simulation_keys = {row["event_key"] for row in simulations}
+    label_keys = {row["event_key"] for row in labels}
+
+    missing_shadow = len(event_keys - shadow_keys)
+    orphan_shadow = len(shadow_keys - event_keys)
+    orphan_predictions = len(prediction_keys - event_keys)
+    orphan_simulations = len(simulation_keys - event_keys)
+    orphan_labels = len(label_keys - simulation_keys)
+
+    closed_simulations = {
+        row["event_key"] for row in simulations
+        if row["status"] == "CLOSED" and row["exit_time_ms"] is not None
+        and int(row["exit_time_ms"]) <= now
+    }
+    closed_missing_labels = len(closed_simulations - label_keys)
+
+    invalid_simulations = 0
+    for row in simulations:
+        try:
+            assumptions = json.loads(row["assumptions_json"])
+        except (TypeError, json.JSONDecodeError):
+            assumptions = {}
+        if (
+            assumptions.get("simulation_contract_version") != SIMULATION_CONTRACT_VERSION
+            or assumptions.get("horizon_bars") != HORIZON_BARS
+            or assumptions.get("horizon_minutes") != HORIZON_BARS * 15
+            or not isinstance(row["bars_held"], int)
+            or row["bars_held"] < 1
+            or row["bars_held"] > HORIZON_BARS
+            or (row["exit_reason"] == "TIME" and row["bars_held"] != HORIZON_BARS)
+        ):
+            invalid_simulations += 1
+
+    invalid_labels = sum(
+        1 for row in labels
+        if int(row["label"]) != int(float(row["net_r"]) > 0)
+        or int(row["training_eligible"]) != 0
+    )
+    duplicate_total = sum(duplicate_counts.values())
+    orphan_total = orphan_shadow + orphan_predictions + orphan_simulations + orphan_labels
+    checks = {
+        "source_candle_lineage": source_mismatches == 0,
+        "canonical_event_identity": noncanonical_event_keys == 0,
+        "every_opportunity_has_shadow": missing_shadow == 0,
+        "no_orphan_records": orphan_total == 0,
+        "unique_event_chain": duplicate_total == 0,
+        "simulation_contract_v2_48_bars": invalid_simulations == 0,
+        "matured_labels_consistent_and_ineligible": invalid_labels == 0 and closed_missing_labels == 0,
+        "forward_research_holdout_guard": events_outside_forward_window == 0,
+    }
+    blockers = [name for name, passed in checks.items() if not passed]
+    counts = {
+        "opportunities": len(events),
+        "shadow_observations": len(shadows),
+        "model_predictions_linked": len(predictions),
+        "paper_simulations": len(simulations),
+        "matured_labels": len(labels),
+        "opportunities_missing_shadow": missing_shadow,
+        "orphan_shadow_observations": orphan_shadow,
+        "orphan_model_predictions": orphan_predictions,
+        "orphan_simulations": orphan_simulations,
+        "orphan_labels": orphan_labels,
+        "closed_simulations_missing_label": closed_missing_labels,
+        "source_candle_mismatches": source_mismatches,
+        "noncanonical_event_keys": noncanonical_event_keys,
+        "events_outside_forward_window": events_outside_forward_window,
+        "invalid_simulations": invalid_simulations,
+        "invalid_or_training_eligible_labels": invalid_labels,
+        "duplicate_event_groups": duplicate_counts,
+    }
+    return {
+        "verdict": "ACCEPTED" if not blockers else "REJECTED",
+        "generated_at_ms": now,
+        "simulation_contract_version": SIMULATION_CONTRACT_VERSION,
+        "horizon_bars": HORIZON_BARS,
+        "horizon_minutes": HORIZON_BARS * 15,
+        "mode": "RESEARCH_PAPER_ONLY",
+        "live_orders_enabled": False,
+        "checks": checks,
+        "blockers": blockers,
+        "counts": counts,
+        "note": "Acceptance verifies pipeline integrity, not strategy profitability or model promotion.",
+    }
+
+
+
 def research_status():
     ensure_research_schema()
     with connect() as db:
