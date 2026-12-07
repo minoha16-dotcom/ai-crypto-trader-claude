@@ -72,6 +72,9 @@ def _assert_contiguous(rows: list[list], interval_ms: int, label: str) -> None:
     """Fail closed on missing or repeated intervals; never calculate across a gap."""
     if len(rows) < 2:
         raise VikeMarketDataError(f"{label}: insufficient candles for continuity check")
+    for row in rows:
+        if int(row[6]) != int(row[0]) + interval_ms - 1:
+            raise VikeMarketDataError(f"{label}: candle close timestamp mismatch")
     for previous, current in zip(rows, rows[1:]):
         delta = int(current[0]) - int(previous[0])
         if delta != interval_ms:
