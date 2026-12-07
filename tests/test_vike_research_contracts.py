@@ -51,12 +51,13 @@ def test_shadow_parent_guard_rejects_missing_or_mismatched_opportunity():
             assert "FROM vike_opportunity_events WHERE event_key=?" in sql
             assert params == (expected["event_key"],)
             return Cursor(self.row)
-    research._require_opportunity_parent(DB(expected), **expected)
+    guard_args = {name: value for name, value in expected.items() if name != "timeframe"}
+    research._require_opportunity_parent(DB(expected), **guard_args)
     with pytest.raises(RuntimeError, match="Opportunity parent missing or mismatched"):
-        research._require_opportunity_parent(DB(None), **expected)
+        research._require_opportunity_parent(DB(None), **guard_args)
     mismatch = dict(expected, side="SHORT")
     with pytest.raises(RuntimeError, match="Opportunity parent missing or mismatched"):
-        research._require_opportunity_parent(DB(mismatch), **expected)
+        research._require_opportunity_parent(DB(mismatch), **guard_args)
 
 def test_opportunity_and_shadow_share_the_same_event_key():
     candidate = {
