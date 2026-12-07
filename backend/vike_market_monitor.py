@@ -343,7 +343,16 @@ async def run_loop(interval_seconds=60, max_backoff_seconds=900, stop_after_cycl
     cycles = 0
     backoff = interval_seconds
     while stop_after_cycles is None or cycles < stop_after_cycles:
-        report = await collect_once()
+        try:
+            report = await collect_once()
+        except Exception as exc:
+            # A rate-limit cooldown is a failed cycle, not a reason to terminate
+            # the explicitly enabled monitor loop.
+            report = {
+                "status": "FAILED", "candles_inserted": 0,
+                "funding_inserted": 0, "errors": 1,
+                "details": [{"error": type(exc).__name__}],
+            }
         cycles += 1
         logger.info("Vike market monitor cycle: %s", report)
         if report["status"] == "OK":
