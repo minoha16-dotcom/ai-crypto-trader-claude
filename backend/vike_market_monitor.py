@@ -92,7 +92,7 @@ def _persist_candle(symbol, timeframe, candle, collected_at_ms):
         raise ValueError("Non-finite OHLCV value")
     if min(values[:4]) <= 0 or values[4] < 0:
         raise ValueError("Invalid OHLCV value")
-    if values[2] < max(values[0], values[3]) or values[3] > min(values[0], values[2], values[1]):
+    if values[1] < max(values[0], values[3]) or values[2] > min(values[0], values[3]) or values[1] < values[2]:
         raise ValueError("Invalid OHLC candle range")
     close_time = int(open_time) + TIMEFRAME_MS[timeframe] - 1
     with connect() as db:
