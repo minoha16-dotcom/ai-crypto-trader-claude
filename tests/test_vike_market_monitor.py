@@ -181,3 +181,18 @@ def test_non_rate_limit_errors_do_not_activate_binance_cooldown():
         pass
 
     assert monitor._activate_rate_limit_cooldown(object(), NetworkError("timeout")) is None
+
+
+def test_binance_ip_ban_timestamp_extends_local_cooldown(monkeypatch):
+    class DDoSProtection(Exception):
+        pass
+
+    class Client:
+        last_response_headers = {}
+        last_http_response = '{"code":-1003,"msg":"IP banned until 2000"}'
+
+    monkeypatch.setattr(monitor, "_RATE_LIMIT_UNTIL_MONOTONIC", 0.0)
+    monkeypatch.setattr(monitor, "_RATE_LIMIT_REASON", None)
+    monkeypatch.setattr(monitor.time, "time", lambda: 1000.0)
+    cooldown = monitor._activate_rate_limit_cooldown(Client(), DDoSProtection("banned"))
+    assert cooldown.retry_after_seconds >= 999
