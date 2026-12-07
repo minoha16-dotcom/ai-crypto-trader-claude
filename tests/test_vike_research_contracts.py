@@ -1,4 +1,5 @@
 import csv
+from contextlib import contextmanager
 
 import pytest
 
@@ -59,6 +60,69 @@ def test_simulation_horizon_requires_exact_next_48_contiguous_closed_bars():
 
     missing_first = bars[1:]
     assert not research._has_complete_horizon(missing_first, entry_time, now)
+
+
+
+
+def test_research_capture_persists_opportunity_and_shadow_with_identical_key(monkeypatch):
+    signal_time = research.LIVE_RESEARCH_START_MS + research.BAR_MS - 1
+    source_open = signal_time - research.BAR_MS + 1
+    candidate = {
+        "symbol": "BTCUSDT", "side": "LONG", "timeframe": "15m",
+        "market_scope": "BINANCE_USDM_PERPETUAL",
+        "signal_time_ms": signal_time, "feature_available_time_ms": signal_time,
+        "htf_1h_close_time_ms": signal_time - 1_000,
+        "htf_4h_close_time_ms": signal_time - 1_000,
+        "raw_features": {
+            "ret_1": 0.01, "ret_4": 0.02, "ret_16": 0.03,
+            "atr_pct": 0.01, "donchian_width_pct": 0.02,
+            "channel_position": 1.2, "volume_ratio": 2.0, "rsi14": 0.6,
+            "hour_sin": 0.0, "hour_cos": 1.0,
+            "htf_1h_ret_1": 0.01, "htf_1h_ret_4": 0.02,
+            "htf_4h_ret_1": 0.03, "htf_4h_ret_4": 0.04,
+        },
+        "price": 100.0, "atr": 1.0,
+        "event_source": "DONCHIAN_20_CLOSED_15M",
+    }
+    statements = []
+
+    class Cursor:
+        rowcount = 1
+        def __init__(self, row=None):
+            self.row = row
+        def fetchone(self):
+            return self.row
+
+    class DB:
+        def execute(self, sql, params=()):
+            normalized = " ".join(sql.lower().split())
+            statements.append((normalized, params))
+            if normalized.startswith("select close_time_ms"):
+                return Cursor({"close_time_ms": signal_time})
+            if normalized.startswith("insert into vike_shadow_observations"):
+                return Cursor({"id": 1})
+            return Cursor({"id": 1})
+
+    @contextmanager
+    def fake_connect():
+        yield DB()
+
+    monkeypatch.setattr(research, "ensure_research_schema", lambda: None)
+    monkeypatch.setattr(research, "connect", fake_connect)
+    monkeypatch.setattr(research.settings, "ml_shadow_mode_enabled", False)
+    monkeypatch.setattr(research.settings, "ml_shadow_model_path", "")
+    monkeypatch.delenv("ML_SHADOW_MODEL_JSON_BASE64", raising=False)
+
+    result = research.persist_candidates([candidate])
+    event_key = research._event_key(candidate)
+    opportunity = next(params for sql, params in statements if sql.startswith("insert into vike_opportunity_events"))
+    shadow = next(params for sql, params in statements if sql.startswith("insert into vike_shadow_observations"))
+
+    assert opportunity[0] == shadow[0] == event_key
+    assert result["inserted"] == 1
+    assert result["shadow_observations_inserted"] == 1
+    assert result["model_predictions_inserted"] == 0
+    assert source_open == signal_time - 899999
 
 
 
