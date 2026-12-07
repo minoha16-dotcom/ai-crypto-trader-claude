@@ -35,7 +35,7 @@ async def cycle():
         ensure_market_monitor_schema()
         ensure_research_schema()
         market = await collect_once()
-        candidates = await scan_vike_candidates()
+        candidates = await scan_vike_candidates(collect=False)
         events = persist_candidates([
             item for item in candidates
             if item.get("event_source") == "DONCHIAN_20_CLOSED_15M"
