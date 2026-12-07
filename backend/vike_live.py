@@ -9,19 +9,16 @@ durable, deduplicated lineage. No orders or private exchange endpoints.
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 import time
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
+from .database import connect
 from .ml_shadow import SYMBOLS, direction_aligned_features, validate_causal_timestamps
-from .vike_market_monitor import _persist_candle
+from .vike_market_monitor import collect_once, ensure_market_monitor_schema
 
 BAR_MS = 900_000
 HOUR_MS = 3_600_000
 FOUR_HOUR_MS = 14_400_000
-BASE_URL = "https://fapi.binance.com/fapi/v1/klines"
 
 
 class VikeMarketDataError(ValueError):
@@ -42,39 +39,25 @@ def vike_event_key(candidate: dict) -> str:
     return f"{symbol}:{side}:{timeframe}:{signal_time_ms}"
 
 
-def _fetch_klines(symbol: str, interval: str, limit: int) -> list[list]:
-    url = f"{BASE_URL}?symbol={symbol}&interval={interval}&limit={limit}"
-    request = Request(url, headers={"User-Agent": "AI-Crypto-Trader-Vike-Shadow/1.0"})
-    try:
-        with urlopen(request, timeout=12) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
-        raise VikeMarketDataError(f"{symbol} {interval}: public Binance data unavailable") from exc
-    if not isinstance(payload, list):
-        raise VikeMarketDataError(f"{symbol} {interval}: invalid kline response")
-    rows_by_open = {}
-    for item in payload:
-        if not isinstance(item, list) or len(item) < 7:
-            continue
-        try:
-            row = [int(item[0]), float(item[1]), float(item[2]), float(item[3]),
-                   float(item[4]), float(item[5]), int(item[6])]
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if not all(math.isfinite(v) for v in row[1:6]):
-            continue
-        if min(row[1:5]) <= 0 or row[5] < 0:
-            continue
-        if row[3] > min(row[1], row[4]) or row[2] < max(row[1], row[4]) or row[2] < row[3]:
-            continue
-        previous = rows_by_open.get(row[0])
-        if previous is not None and previous != row:
-            raise VikeMarketDataError(f"{symbol} {interval}: conflicting duplicate candle")
-        rows_by_open[row[0]] = row
-    rows = [rows_by_open[key] for key in sorted(rows_by_open)]
-    if len(rows) < 55:
-        raise VikeMarketDataError(f"{symbol} {interval}: insufficient valid candles")
-    return rows
+def _ccxt_symbol(symbol: str) -> str:
+    return f"{symbol.removesuffix('USDT')}/USDT:USDT"
+
+
+def _load_stored_klines(symbol: str, timeframe: str, limit: int) -> list[list]:
+    """Read only canonical candles written by the shared market collector."""
+    with connect() as db:
+        rows = db.execute(
+            "SELECT open_time_ms,open,high,low,close,volume,close_time_ms "
+            "FROM vike_market_candles WHERE exchange='binance_usdm' "
+            "AND symbol=? AND timeframe=? ORDER BY open_time_ms DESC LIMIT ?",
+            (_ccxt_symbol(symbol), timeframe, int(limit)),
+        ).fetchall()
+    return [
+        [int(row["open_time_ms"]), float(row["open"]), float(row["high"]),
+         float(row["low"]), float(row["close"]), float(row["volume"]),
+         int(row["close_time_ms"])]
+        for row in reversed(rows)
+    ]
 
 
 def _closed(rows: list[list], now_ms: int) -> list[list]:
@@ -198,33 +181,37 @@ def _latest_breakout(symbol: str, bars: list[list], h1: list[list], h4: list[lis
 
 def _scan_one(symbol: str) -> dict:
     now_ms = int(time.time() * 1000)
-    base = _closed(_fetch_klines(symbol, "15m", 160), now_ms)
-    h1 = _closed(_fetch_klines(symbol, "1h", 80), now_ms)
-    h4 = _closed(_fetch_klines(symbol, "4h", 80), now_ms)
+    base = _closed(_load_stored_klines(symbol, "15m", 160), now_ms)
+    h1 = _closed(_load_stored_klines(symbol, "1h", 80), now_ms)
+    h4 = _closed(_load_stored_klines(symbol, "4h", 80), now_ms)
     _assert_contiguous(base, BAR_MS, f"{symbol} 15m")
     _assert_contiguous(h1, HOUR_MS, f"{symbol} 1h")
     _assert_contiguous(h4, FOUR_HOUR_MS, f"{symbol} 4h")
     if len(base) < 55 or len(h1) < 5 or len(h4) < 5:
         raise VikeMarketDataError(f"{symbol}: insufficient closed 15m/1h/4h context")
-
-    # Persist exactly the same closed candles used by the opportunity producer.
-    # The unique DB key makes repeated scans idempotent; no second candle source
-    # is allowed to supply the event's source row or higher-timeframe features.
-    collected_at_ms = now_ms
-    for timeframe, rows in (("15m", base), ("1h", h1), ("4h", h4)):
-        for row in rows:
-            _persist_candle(
-                f"{symbol.removesuffix('USDT')}/USDT:USDT",
-                timeframe, row[:6], collected_at_ms,
-            )
+    if now_ms - base[-1][6] > 2 * BAR_MS:
+        raise VikeMarketDataError(f"{symbol}: stored 15m candle feed is stale")
     candidate = _latest_breakout(symbol, base, h1, h4, now_ms)
     return candidate or {"symbol": symbol, "status": "NO_FRESH_DONCHIAN_EVENT"}
 
 
-async def scan_vike_candidates(symbols: list[str] | None = None) -> list[dict]:
+async def scan_vike_candidates(
+    symbols: list[str] | None = None, *, collect: bool = True
+) -> list[dict]:
+    """Generate opportunities only from candles persisted by the shared collector."""
     selected = [str(s).upper().replace("/", "") for s in (symbols or list(SYMBOLS))]
     if not selected or len(selected) > 8 or any(s not in SYMBOLS for s in selected):
         raise VikeMarketDataError("symbols must be selected from the frozen 8-symbol Vike universe")
+    if collect:
+        ensure_market_monitor_schema()
+        try:
+            await collect_once(symbols=tuple(_ccxt_symbol(symbol) for symbol in selected))
+        except Exception as exc:
+            return [
+                {"symbol": symbol, "status": "DATA_UNAVAILABLE",
+                 "error": f"shared candle collection failed: {type(exc).__name__}"}
+                for symbol in selected
+            ]
     results = await asyncio.gather(*(asyncio.to_thread(_scan_one, symbol) for symbol in selected),
                                   return_exceptions=True)
     output = []
