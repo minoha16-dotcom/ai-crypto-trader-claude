@@ -16,7 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .ml_shadow import SYMBOLS, direction_aligned_features, validate_causal_timestamps
-from .vike_market_monitor import TIMEFRAME_MS, _persist_candle
+from .vike_market_monitor import _persist_candle
 
 BAR_MS = 900_000
 HOUR_MS = 3_600_000
@@ -200,7 +200,7 @@ def _scan_one(symbol: str) -> dict:
     for timeframe, rows in (("15m", base), ("1h", h1), ("4h", h4)):
         for row in rows:
             _persist_candle(
-                f"{symbol}/USDT:USDT" if not symbol.endswith("USDT") else symbol,
+                f"{symbol.removesuffix('USDT')}/USDT:USDT",
                 timeframe, row[:6], collected_at_ms,
             )
     candidate = _latest_breakout(symbol, base, h1, h4, now_ms)
