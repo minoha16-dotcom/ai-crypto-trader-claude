@@ -280,7 +280,44 @@ canvas#chart{width:100%;height:150px}
 <script>
 const $=id=>document.getElementById(id),escapeHtml=value=>String(value??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])),money=n=>Number(n||0).toLocaleString(undefined,{style:'currency',currency:'USD',maximumFractionDigits:2}),formatQuantity=value=>{const n=Number(value);return Number.isFinite(n)?n.toLocaleString(undefined,{useGrouping:false,maximumSignificantDigits:15}):'—'};
  let targetAutoMode=true,journalOffset=0,selectedSetupContext=null,defaultRewardRiskRatio=2,futuresSettingsTouched=false;
-async function api(path,opts={}){let r=await fetch(path,{headers:{'Content-Type':'application/json'},...opts}),d=await r.json();if(!r.ok)throw Error(d.detail||'Request failed');return d}
+class ApiResponseError extends Error{
+ constructor(message,meta={}){super(message);this.name='ApiResponseError';Object.assign(this,meta)}
+}
+function apiRequestId(){
+ try{return crypto.randomUUID()}catch(_){return 'ui-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10)}
+}
+async function api(path,opts={}){
+ const requestId=apiRequestId();
+ let response;
+ try{
+  response=await fetch(path,{headers:{'Content-Type':'application/json','X-Request-ID':requestId,...(opts.headers||{})},...opts});
+ }catch(error){
+  console.error('[API network failure]',{path,requestId,error:error?.message||String(error)});
+  throw new ApiResponseError('Network failure calling '+path+' · request '+requestId,{path,requestId,cause:error});
+ }
+ const contentType=response.headers.get('content-type')||'';
+ const raw=await response.text();
+ let data=null,parseError=null;
+ if(raw.trim()){
+  try{data=JSON.parse(raw)}catch(error){parseError=error}
+ }
+ const meta={path,requestId,status:response.status,contentType,bodyLength:raw.length};
+ if(parseError){
+  console.error('[API invalid JSON response]',{...meta,error:parseError.message});
+  throw new ApiResponseError('Invalid JSON from '+path+' · HTTP '+response.status+' · '+(contentType||'unknown content type')+' · '+raw.length+' response chars · request '+requestId,meta);
+ }
+ if(!raw.trim()){
+  console.error('[API empty response]',meta);
+  throw new ApiResponseError('Empty response from '+path+' · HTTP '+response.status+' · request '+requestId,meta);
+ }
+ if(!response.ok){
+  const detail=data&&typeof data==='object'?(data.detail||data.message):null;
+  const message=typeof detail==='string'?detail:'HTTP '+response.status+' from '+path;
+  console.error('[API HTTP error]',{...meta,detail:message});
+  throw new ApiResponseError(message+' · request '+(data.request_id||requestId),{...meta,serverRequestId:data.request_id||null});
+ }
+ return data;
+}
 
 function setSystemCard(name,state,value,detail){
  const card=$('system-card-'+name);
