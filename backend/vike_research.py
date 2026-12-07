@@ -148,6 +148,8 @@ def persist_candidates(candidates):
             except ShadowModelError:
                 shadow_status = "MODEL_INPUT_REJECTED"
 
+        if prediction:
+            prediction["event_key"] = key
         feature_source = prediction["features"] if prediction else c["raw_features"]
         feature_json = json.dumps(feature_source, sort_keys=True, separators=(",", ":"), allow_nan=False)
         feature_sha = hashlib.sha256(feature_json.encode("utf-8")).hexdigest()
