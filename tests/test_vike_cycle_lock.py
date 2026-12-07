@@ -31,7 +31,8 @@ class FakeDB:
 
 def _fake_connect(db):
     @contextmanager
-    def manager():
+    def manager(autocommit=False):
+        db.autocommit = autocommit
         yield db
     return manager
 
@@ -44,6 +45,7 @@ def test_postgres_cycle_lock_uses_dedicated_session_lock_and_releases(monkeypatc
     with vike_api._cycle_guard() as acquired:
         assert acquired is True
 
+    assert db.autocommit is True
     assert len(db.statements) == 2
     assert "pg_try_advisory_lock" in db.statements[0][0]
     assert "pg_advisory_unlock" in db.statements[1][0]
