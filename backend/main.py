@@ -13,7 +13,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, model_validator
@@ -750,8 +750,11 @@ async def run_scan(exchange=settings.default_exchange, market_type="spot", symbo
 
 
 @app.post("/api/vike/scan")
-async def vike_ai_scan(request: Request, symbols: str | None = None):
-    request_id = request.headers.get("x-request-id", "").strip()
+async def vike_ai_scan(
+    symbols: str | None = None,
+    request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
+    request_id = (request_id or "").strip()
     if not request_id or len(request_id) > 80:
         request_id = uuid.uuid4().hex
     """Scan and technically rank live Vike events; optional model telemetry is isolated."""
