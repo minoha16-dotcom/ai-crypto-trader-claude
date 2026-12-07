@@ -189,7 +189,7 @@ def test_binance_ip_ban_timestamp_extends_local_cooldown(monkeypatch):
 
     class Client:
         last_response_headers = {}
-        last_http_response = '{"code":-1003,"msg":"IP banned until 2000"}'
+        last_http_response = '{"code":-1003,"msg":"IP banned until 2000000000000"}'
 
     monkeypatch.setattr(monitor, "_RATE_LIMIT_UNTIL_MONOTONIC", 0.0)
     monkeypatch.setattr(monitor, "_RATE_LIMIT_REASON", None)
