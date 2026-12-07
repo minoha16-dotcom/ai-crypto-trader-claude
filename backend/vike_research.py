@@ -38,7 +38,7 @@ def ensure_research_schema():
         db.execute(f"""CREATE TABLE IF NOT EXISTS vike_opportunity_events (
             id {ident}, event_key TEXT NOT NULL UNIQUE, source_exchange TEXT NOT NULL DEFAULT 'binance_usdm',
             market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL', symbol TEXT NOT NULL,
-            side TEXT NOT NULL, timeframe TEXT NOT NULL,
+            side TEXT NOT NULL, timeframe TEXT NOT NULL, signal_time_ms BIGINT NOT NULL,
             feature_available_time_ms BIGINT NOT NULL,
             htf_1h_close_time_ms BIGINT NOT NULL, htf_4h_close_time_ms BIGINT NOT NULL,
             entry_price DOUBLE PRECISION NOT NULL, atr DOUBLE PRECISION NOT NULL,
@@ -502,6 +502,7 @@ def acceptance_report():
             signal_time = int(event["signal_time_ms"])
             source_open = signal_time - BAR_MS + 1
             expected_candle_key = f'{source_exchange}|{event["symbol"]}|15m|{source_open}'
+            legacy_candle_key = f'{event["symbol"]}|15m|{source_open}'
             source = db.execute(
                 "SELECT close_time_ms,close FROM vike_market_candles "
                 "WHERE exchange=? AND symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
@@ -529,7 +530,7 @@ def acceptance_report():
             if (
                 not source or int(source["close_time_ms"]) != signal_time
                 or float(source["close"]) != float(event["entry_price"])
-                or event["source_candle_key"] != expected_candle_key
+                or event["source_candle_key"] not in (expected_candle_key, legacy_candle_key)
                 or not h1_source or not h4_source or not causal_ok
             ):
                 source_mismatches += 1
