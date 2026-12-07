@@ -37,7 +37,7 @@ def _is_postgres():
 
 
 @contextmanager
-def connect():
+def connect(autocommit=False):
     url = settings.database_url
     if _is_postgres():
         import psycopg
@@ -46,6 +46,7 @@ def connect():
         connection = psycopg.connect(
             url, row_factory=dict_row, connect_timeout=10,
             sslmode=os.getenv("DATABASE_SSLMODE", "require"),
+            autocommit=autocommit,
         )
         db = _PostgresConnection(connection)
         try:
