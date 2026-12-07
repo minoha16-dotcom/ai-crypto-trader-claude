@@ -32,11 +32,19 @@ def vike_event_key(candidate: dict) -> str:
         side = str(candidate["side"]).upper()
         timeframe = str(candidate["timeframe"])
         signal_time_ms = int(candidate["signal_time_ms"])
+        source_exchange = str(candidate.get("source_exchange", "binance_usdm")).lower()
+        market_scope = str(candidate.get("market_scope", "BINANCE_USDM_PERPETUAL")).upper()
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise VikeMarketDataError("candidate cannot be assigned a stable event key") from exc
     if not symbol.endswith("USDT") or side not in ("LONG", "SHORT") or timeframe != "15m":
         raise VikeMarketDataError("candidate identity is outside the frozen Vike scope")
-    return f"{symbol}:{side}:{timeframe}:{signal_time_ms}"
+    allowed_scopes = {
+        "binance_usdm": "BINANCE_USDM_PERPETUAL",
+        "kucoin_futures": "KUCOIN_FUTURES_PERPETUAL",
+    }
+    if source_exchange not in allowed_scopes or market_scope != allowed_scopes[source_exchange]:
+        raise VikeMarketDataError("candidate source exchange and market scope are inconsistent")
+    return f"v2|{source_exchange}|{market_scope}|{symbol}|{side}|{timeframe}|{signal_time_ms}"
 
 
 def _ccxt_symbol(symbol: str) -> str:
@@ -172,6 +180,7 @@ def _latest_breakout(symbol: str, bars: list[list], h1: list[list], h4: list[lis
         last_event = {
             "symbol": symbol, "side": side, "timeframe": "15m",
             "market_scope": "BINANCE_USDM_PERPETUAL",
+            "source_exchange": "binance_usdm",
             "signal_time_ms": signal_time, "feature_available_time_ms": signal_time,
             "htf_1h_close_time_ms": h1close, "htf_4h_close_time_ms": h4close,
             "raw_features": raw, "price": bar[4], "atr": atr,
