@@ -28,6 +28,20 @@ class VikeMarketDataError(ValueError):
     pass
 
 
+def vike_event_key(candidate: dict) -> str:
+    """Stable identity shared by opportunity, Shadow, simulation, and label rows."""
+    try:
+        symbol = str(candidate["symbol"]).upper()
+        side = str(candidate["side"]).upper()
+        timeframe = str(candidate["timeframe"])
+        signal_time_ms = int(candidate["signal_time_ms"])
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise VikeMarketDataError("candidate cannot be assigned a stable event key") from exc
+    if not symbol.endswith("USDT") or side not in ("LONG", "SHORT") or timeframe != "15m":
+        raise VikeMarketDataError("candidate identity is outside the frozen Vike scope")
+    return f"{symbol}:{side}:{timeframe}:{signal_time_ms}"
+
+
 def _fetch_klines(symbol: str, interval: str, limit: int) -> list[list]:
     url = f"{BASE_URL}?symbol={symbol}&interval={interval}&limit={limit}"
     request = Request(url, headers={"User-Agent": "AI-Crypto-Trader-Vike-Shadow/1.0"})
