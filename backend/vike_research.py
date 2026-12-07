@@ -458,6 +458,7 @@ def acceptance_report():
     duplicate_total = sum(duplicate_counts.values())
     orphan_total = orphan_shadow + orphan_predictions + orphan_simulations + orphan_labels
     checks = {
+        "pipeline_has_matured_chain": bool(events and shadows and simulations and labels),
         "source_candle_lineage": source_mismatches == 0,
         "canonical_event_identity": noncanonical_event_keys == 0,
         "every_opportunity_has_shadow": missing_shadow == 0,
