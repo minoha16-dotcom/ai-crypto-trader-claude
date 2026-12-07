@@ -1,0 +1,46 @@
+import base64
+
+from fastapi.testclient import TestClient
+
+from backend.config import settings
+from backend.main import app
+
+
+def auth_headers(request_id="diagnostic-test-123"):
+    token = base64.b64encode(b"test-trader:test-only-password").decode()
+    return {
+        "Authorization": f"Basic {token}",
+        "X-Request-ID": request_id,
+    }
+
+
+def test_vike_scan_internal_error_returns_correlated_safe_diagnostic(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "database_url", f"sqlite:///{tmp_path / 'diagnostics.db'}")
+
+    async def fail_scan(*args, **kwargs):
+        raise RuntimeError("synthetic internal failure with private detail")
+
+    monkeypatch.setattr("backend.main.scan_vike_candidates", fail_scan)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/vike/scan?symbols=BTCUSDT",
+            headers=auth_headers(),
+        )
+
+    assert response.status_code == 502
+    body = response.json()["detail"]
+    assert body["code"] == "VIKE_SCAN_INTERNAL_ERROR"
+    assert body["request_id"] == "diagnostic-test-123"
+    assert "private detail" not in response.text
+
+
+def test_dashboard_api_helper_handles_empty_and_invalid_json_without_unhandled_parse_error():
+    from pathlib import Path
+
+    dashboard = Path("backend/dashboard.html").read_text(encoding="utf-8")
+    assert "const raw=await response.text()" in dashboard
+    assert "if(!raw.trim())" in dashboard
+    assert "JSON.parse(raw)" in dashboard
+    assert "X-Request-ID" in dashboard
+    assert "response.status" in dashboard
