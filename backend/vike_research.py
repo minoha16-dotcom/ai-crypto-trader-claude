@@ -104,6 +104,7 @@ def _require_opportunity_parent(db, *, event_key, symbol, side, signal_time_ms,
         "htf_4h_close_time_ms": int(htf_4h_close_time_ms),
         "entry_price": float(entry_price), "source_candle_key": source_candle_key,
     }
+    parent = dict(parent) if parent is not None else None
     if parent is None or any(parent.get(name) != value for name, value in expected.items()):
         raise RuntimeError("Vike Shadow persistence blocked: Opportunity parent missing or mismatched.")
     return parent
