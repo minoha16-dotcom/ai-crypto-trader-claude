@@ -528,9 +528,16 @@ class ExchangeRegistry:
         )
         return candles
 
-    async def ohlcv_with_metadata(self, exchange_id, symbol, timeframe="1h", limit=150, market_type="spot"):
+    async def ohlcv_with_metadata(
+        self, exchange_id, symbol, timeframe="1h", limit=150,
+        market_type="spot", until_ms=None,
+    ):
         if not isinstance(limit, int) or limit < 1 or limit > 5000:
             raise ValueError("OHLCV limit must be between 1 and 5000")
+        if until_ms is not None and (
+            isinstance(until_ms, bool) or not isinstance(until_ms, int) or until_ms <= 0
+        ):
+            raise ValueError("until_ms must be a positive Unix timestamp in milliseconds")
         client = await self._load_markets(exchange_id, market_type)
         resolved_symbol = await self.resolve_symbol(exchange_id, symbol, market_type)
         interval_ms = int(client.parse_timeframe(timeframe) * 1000)
@@ -540,8 +547,8 @@ class ExchangeRegistry:
         # Providers may silently enforce a lower cap than requested. Allow
         # multiple short pages while keeping a hard request ceiling.
         max_requests = OHLCV_MAX_REQUESTS
-        now_ms = int(time.time() * 1000)
-        start_ms = now_ms - limit * interval_ms
+        end_ms = int(until_ms) if until_ms is not None else int(time.time() * 1000)
+        start_ms = end_ms - limit * interval_ms
         cursor = start_ms
         by_timestamp = {}
         requests = 0
@@ -561,10 +568,13 @@ class ExchangeRegistry:
                     stamp = int(candle[0])
                 except (TypeError, ValueError, OverflowError):
                     continue
-                if stamp >= start_ms:
+                if start_ms <= stamp < end_ms:
                     by_timestamp[stamp] = list(candle[:6])
                     valid.append(stamp)
             if not valid:
+                break
+            newest_page_stamp = max(int(row[0]) for row in page if isinstance(row, (list, tuple)) and row)
+            if newest_page_stamp >= end_ms:
                 break
             newest = max(valid)
             if newest < cursor:
