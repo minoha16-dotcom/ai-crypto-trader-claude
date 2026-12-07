@@ -74,8 +74,9 @@ def test_candle_persistence_is_idempotent_on_repeated_source_rows(monkeypatch):
         def execute(self, sql, params=()):
             if sql.lstrip().lower().startswith("select close_time_ms"):
                 return Cursor({
-                    "close_time_ms": row[0] + monitor.TIMEFRAME_MS["15m"] - 1,
-                    "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5, "volume": 10.0,
+                    "close_time_ms": candle[0] + monitor.TIMEFRAME_MS["15m"] - 1,
+                    "open": float(candle[1]), "high": float(candle[2]), "low": float(candle[3]),
+                    "close": float(candle[4]), "volume": float(candle[5]),
                 })
             assert "ON CONFLICT(exchange,symbol,timeframe,open_time_ms) DO NOTHING" in sql
             return Cursor()
