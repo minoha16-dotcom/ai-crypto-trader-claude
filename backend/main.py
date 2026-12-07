@@ -754,7 +754,7 @@ async def vike_ai_scan(
     symbols: str | None = None,
     request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ):
-    request_id = (request_id or "").strip()
+    request_id = request_id.strip() if isinstance(request_id, str) else ""
     if not request_id or len(request_id) > 80:
         request_id = uuid.uuid4().hex
     """Scan and technically rank live Vike events; optional model telemetry is isolated."""
