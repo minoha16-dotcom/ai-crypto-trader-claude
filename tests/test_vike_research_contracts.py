@@ -3,6 +3,7 @@ from contextlib import contextmanager
 
 import pytest
 
+from backend import database
 from backend import vike_research as research
 from backend.ml_shadow import RAW_FEATURE_NAMES, FEATURE_NAMES
 from backend.vike_live import vike_event_key
@@ -124,6 +125,74 @@ def test_research_capture_persists_opportunity_and_shadow_with_identical_key(mon
     assert result["model_predictions_inserted"] == 0
     source_lookup = next(params for sql, params in statements if sql.startswith("select close_time_ms"))
     assert source_lookup[1] == source_open
+
+
+
+
+def test_acceptance_gate_requires_complete_linked_chain_and_rejects_missing_shadow(monkeypatch, tmp_path):
+    db_path = tmp_path / "vike-acceptance.sqlite3"
+    monkeypatch.setattr(database.settings, "database_url", f"sqlite:///{db_path}")
+    database.init_db()
+    research.ensure_research_schema()
+
+    signal_time = research.LIVE_RESEARCH_START_MS + research.BAR_MS - 1
+    source_open = signal_time - research.BAR_MS + 1
+    event_key = f"BTCUSDT:LONG:15m:{signal_time}"
+    symbol = "BTC/USDT:USDT"
+    assumptions = {
+        "simulation_contract_version": research.SIMULATION_CONTRACT_VERSION,
+        "horizon_bars": research.HORIZON_BARS,
+        "horizon_minutes": research.HORIZON_BARS * 15,
+    }
+    now = int(__import__("time").time() * 1000)
+    exit_time = signal_time + research.HORIZON_BARS * research.BAR_MS
+
+    with database.connect() as db:
+        db.execute(
+            "INSERT INTO vike_market_candles(exchange,symbol,timeframe,open_time_ms,close_time_ms,"
+            "open,high,low,close,volume,collected_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            ("binance_usdm", symbol, "15m", source_open, signal_time, 100.0, 101.0, 99.0, 100.5, 10.0, now),
+        )
+        db.execute(
+            "INSERT INTO vike_opportunity_events(event_key,symbol,side,timeframe,signal_time_ms,"
+            "entry_price,atr,stop_price,target_price,feature_json,source_candle_key,status,created_at_ms) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (event_key, "BTCUSDT", "LONG", "15m", signal_time, 100.0, 1.0, 98.5, 103.0,
+             "{}", f"BTCUSDT|15m|{source_open}", "SIMULATED", now),
+        )
+        db.execute(
+            "INSERT INTO vike_shadow_observations(event_key,symbol,side,timeframe,signal_time_ms,"
+            "technical_score,features_sha256,model_probability,model_version,artifact_sha256,"
+            "observation_status,outcome_status,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (event_key, "BTCUSDT", "LONG", "15m", signal_time, 75.0, "a" * 64,
+             None, None, None, "OBSERVED", "PENDING", "{}"),
+        )
+        db.execute(
+            "INSERT INTO vike_paper_simulations(event_key,symbol,side,entry_time_ms,exit_time_ms,"
+            "entry_price,exit_price,stop_price,target_price,exit_reason,gross_r,fees_r,funding_r,"
+            "net_r,bars_held,status,assumptions_json,created_at_ms) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (event_key, "BTCUSDT", "LONG", signal_time, exit_time, 100.0, 101.0, 98.5, 103.0,
+             "TIME", 0.5, 0.1, 0.0, 0.4, 48, "CLOSED",
+             __import__("json").dumps(assumptions), now),
+        )
+        db.execute(
+            "INSERT INTO vike_matured_labels(event_key,symbol,side,signal_time_ms,feature_json,"
+            "gross_r,fees_r,funding_r,net_r,label,exit_reason,matured_at_ms,training_eligible) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (event_key, "BTCUSDT", "LONG", signal_time, "{}", 0.5, 0.1, 0.0, 0.4,
+             1, "TIME", now, 0),
+        )
+
+    accepted = research.acceptance_report()
+    assert accepted["verdict"] == "ACCEPTED"
+    assert all(accepted["checks"].values())
+
+    with database.connect() as db:
+        db.execute("DELETE FROM vike_shadow_observations WHERE event_key=?", (event_key,))
+    rejected = research.acceptance_report()
+    assert rejected["verdict"] == "REJECTED"
+    assert "every_opportunity_has_shadow" in rejected["blockers"]
 
 
 
