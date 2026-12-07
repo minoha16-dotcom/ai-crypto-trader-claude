@@ -208,7 +208,18 @@ async def scan_vike_candidates(
     if collect:
         ensure_market_monitor_schema()
         try:
-            await collect_once(symbols=tuple(_ccxt_symbol(symbol) for symbol in selected))
+            collection = await collect_once(
+                symbols=tuple(_ccxt_symbol(symbol) for symbol in selected)
+            )
+            if collection.get("status") != "OK" or int(collection.get("errors", 0)) != 0:
+                detail = (
+                    f"shared candle collection incomplete: "
+                    f"status={collection.get('status')} errors={collection.get('errors')}"
+                )
+                return [
+                    {"symbol": symbol, "status": "DATA_UNAVAILABLE", "error": detail}
+                    for symbol in selected
+                ]
         except Exception as exc:
             return [
                 {"symbol": symbol, "status": "DATA_UNAVAILABLE",
