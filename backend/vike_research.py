@@ -7,13 +7,16 @@ closed-candle Donchian-20 producer and linked to the stored market candle.
 from __future__ import annotations
 
 import json
+import hashlib
 import math
+import os
 import time
 from datetime import datetime, timezone
 
 from .config import settings
 from .database import connect, _is_postgres
-from .vike_live import scan_vike_candidates
+from .ml_shadow import ShadowModelError, load_artifact, run_shadow_prediction
+from .vike_live import scan_vike_candidates, technical_rank_score, vike_event_key
 from .vike_market_monitor import ensure_market_monitor_schema
 
 LOCKED_START_MS = 1777593600000  # 2026-05-01T00:00:00Z
@@ -69,17 +72,30 @@ def _ccxt_symbol(symbol):
 
 
 def _event_key(candidate):
-    return "|".join((
-        "BINANCE_USDM", candidate["symbol"], candidate["side"],
-        candidate["timeframe"], str(int(candidate["signal_time_ms"])),
-        candidate["event_source"],
-    ))
+    return vike_event_key(candidate)
 
 
 def persist_candidates(candidates):
+    """Persist opportunities and their diagnostic Shadow observations under one event key."""
     ensure_research_schema()
     inserted = 0
+    shadow_inserted = 0
+    predictions_inserted = 0
     errors = []
+    model_state = "DISABLED"
+    artifact_configured = bool(
+        settings.ml_shadow_model_path or os.getenv("ML_SHADOW_MODEL_JSON_BASE64", "").strip()
+    )
+    if settings.ml_shadow_mode_enabled:
+        if not artifact_configured:
+            model_state = "ARTIFACT_NOT_CONFIGURED"
+        else:
+            try:
+                load_artifact(settings.ml_shadow_model_path or None)
+                model_state = "READY"
+            except ShadowModelError:
+                model_state = "ARTIFACT_INVALID"
+
     for c in candidates:
         if c.get("event_source") != "DONCHIAN_20_CLOSED_15M":
             continue
@@ -98,17 +114,54 @@ def persist_candidates(candidates):
         stop = entry - 1.5 * atr if side == "LONG" else entry + 1.5 * atr
         target = entry + 3.0 * atr if side == "LONG" else entry - 3.0 * atr
         key = _event_key(c)
-        candle_key = f'{c["symbol"]}|15m|{ts - 899999}'
+        source_open_time = ts - 899999
+        candle_key = f'{c["symbol"]}|15m|{source_open_time}'
+
+        # The technical score controls ranking only. Shadow probability is
+        # diagnostic telemetry and is never used to reorder or authorize trades.
+        ranking = technical_rank_score(c)
+        prediction = None
+        shadow_status = model_state
+        if model_state == "READY":
+            try:
+                prediction = run_shadow_prediction(c, settings.ml_shadow_model_path or None)
+                shadow_status = "MODEL_PREDICTION_AVAILABLE"
+            except ShadowModelError:
+                shadow_status = "MODEL_INPUT_REJECTED"
+
+        feature_source = prediction["features"] if prediction else c["raw_features"]
+        feature_json = json.dumps(feature_source, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        feature_sha = hashlib.sha256(feature_json.encode("utf-8")).hexdigest()
+        probability = float(prediction["probability"]) if prediction else None
+        model_version = prediction["model_version"] if prediction else None
+        artifact_sha = prediction["artifact_sha256"] if prediction else None
+        observation = dict(c)
+        observation.update({
+            "event_key": key,
+            "technical_score": ranking["score"],
+            "technical_score_components": ranking["components"],
+            "ranking_policy": ranking["policy"],
+            "model_probability": probability,
+            "model_version": model_version,
+            "shadow_status": shadow_status,
+            "observation_status": "OBSERVED",
+            "outcome_status": "PENDING",
+            "diagnostic_only": True,
+            "trade_decision_changed": False,
+        })
+        audit_json = json.dumps(observation, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
         with connect() as db:
-            # Only persist an event when the source closed candle exists in the
-            # market collector table, establishing explicit data lineage.
+            # The opportunity must reference the exact closed source candle.
             source = db.execute(
-                "SELECT 1 FROM vike_market_candles WHERE symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
-                (_ccxt_symbol(c["symbol"]), ts - 899999),
+                "SELECT close_time_ms FROM vike_market_candles "
+                "WHERE symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
+                (_ccxt_symbol(c["symbol"]), source_open_time),
             ).fetchone()
-            if not source:
-                errors.append({"symbol": c["symbol"], "reason": "SOURCE_CANDLE_NOT_STORED"})
+            if not source or int(source["close_time_ms"]) != ts:
+                errors.append({"symbol": c["symbol"], "reason": "SOURCE_CANDLE_MISSING_OR_TIMESTAMP_MISMATCH"})
                 continue
+
             cur = db.execute(
                 """INSERT INTO vike_opportunity_events
                 (event_key,symbol,side,timeframe,signal_time_ms,entry_price,atr,stop_price,target_price,
@@ -119,7 +172,37 @@ def persist_candidates(candidates):
                  candle_key, "PENDING", int(time.time()*1000)),
             )
             inserted += max(0, cur.rowcount)
-    return {"inserted": inserted, "errors": errors}
+
+            if prediction:
+                pred = db.execute(
+                    "INSERT INTO ml_shadow_predictions(model_version,artifact_sha256,symbol,side,timeframe,"
+                    "signal_time_ms,probability,features_sha256,payload,event_key) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id",
+                    (model_version, artifact_sha, c["symbol"], side, "15m", ts,
+                     probability, feature_sha, json.dumps(prediction, sort_keys=True,
+                     separators=(",", ":"), allow_nan=False), key),
+                )
+                if pred.fetchone() is not None:
+                    predictions_inserted += 1
+
+            shadow = db.execute(
+                "INSERT INTO vike_shadow_observations(event_key,symbol,side,timeframe,signal_time_ms,"
+                "technical_score,features_sha256,model_probability,model_version,artifact_sha256,"
+                "observation_status,outcome_status,payload) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING RETURNING id",
+                (key, c["symbol"], side, "15m", ts, ranking["score"], feature_sha,
+                 probability, model_version, artifact_sha, "OBSERVED", "PENDING", audit_json),
+            )
+            if shadow.fetchone() is not None:
+                shadow_inserted += 1
+
+    return {
+        "inserted": inserted,
+        "shadow_observations_inserted": shadow_inserted,
+        "model_predictions_inserted": predictions_inserted,
+        "shadow_mode": model_state,
+        "errors": errors,
+    }
 
 
 def scan_and_store(symbols=None):
