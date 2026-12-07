@@ -1,6 +1,8 @@
 from contextlib import contextmanager
+import asyncio
 
 import pytest
+from fastapi import HTTPException
 
 from backend import vike_api
 
@@ -86,13 +88,12 @@ def test_sqlite_cycle_guard_rejects_overlap_and_recovers(monkeypatch):
         assert recovered is True
 
 
-@pytest.mark.asyncio
-async def test_cycle_endpoint_returns_409_when_cycle_lock_is_busy(monkeypatch):
+def test_cycle_endpoint_returns_409_when_cycle_lock_is_busy(monkeypatch):
     monkeypatch.setattr(vike_api, "_is_postgres", lambda: False)
 
     with vike_api._cycle_guard() as held:
         assert held is True
-        with pytest.raises(Exception) as exc:
-            await vike_api.cycle()
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(vike_api.cycle())
 
-    assert getattr(exc.value, "status_code", None) == 409
+    assert exc.value.status_code == 409
