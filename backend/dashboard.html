@@ -290,39 +290,60 @@ function setSystemCard(name,state,value,detail){
  $('system-'+name+'-value').textContent=value;
  $('system-'+name+'-detail').textContent=detail;
 }
+async function statusApi(path,timeoutMs=8000){
+ const controller=new AbortController();
+ const timeout=setTimeout(()=>controller.abort(),timeoutMs);
+ try{return await api(path,{signal:controller.signal});}
+ finally{clearTimeout(timeout);}
+}
+function statusTimestamp(value){
+ if(value===null||value===undefined||value==='')return 0;
+ const numeric=Number(value);
+ if(Number.isFinite(numeric)&&numeric>0)return numeric<1e12?numeric*1000:numeric;
+ const parsed=Date.parse(String(value));
+ return Number.isFinite(parsed)?parsed:0;
+}
 async function refreshSystemStatus(){
  const stamp=$('system-status-updated');
- const results=await Promise.allSettled([
-  api('/api/ready'),
-  api('/api/vike/research/status'),
-  api('/api/ml-shadow/status')
- ]);
- const ready=results[0].status==='fulfilled'&&results[0].value.status==='ready';
- setSystemCard('scanner',ready?'good':'bad','8',ready?'Frozen Binance USD-M universe · service ready':'Scanner unavailable · service not ready');
- if(results[1].status==='fulfilled'){
-  const research=results[1].value||{},latest=research.latest_market_monitor_run||{},counts=research.counts||{};
-  const runTime=Number(latest.finished_at_ms||latest.started_at_ms||0);
-  const ageMinutes=runTime>0?(Date.now()-runTime)/60000:Infinity;
-  const fresh=latest.status==='OK'&&ageMinutes<=10;
-  const marketState=fresh?'good':(latest.status==='PARTIAL'||latest.status==='FAILED'?'bad':'warn');
-  const marketValue=fresh?'LIVE':(latest.status==='OK'?'STALE':(latest.status||'NO DATA'));
-  const marketDetail=runTime>0?'Last cycle '+Math.max(0,Math.round(ageMinutes))+' min ago · '+Number(latest.errors||0)+' errors':'No completed collection cycle yet';
-  setSystemCard('market',marketState,marketValue,marketDetail);
-  setSystemCard('research','good','AVAILABLE',
-   Number(counts.vike_opportunity_events||0)+' events · '+Number(counts.vike_matured_labels||0)+' matured labels · on-demand research');
- }else{
-  setSystemCard('market','bad','UNAVAILABLE','Research status endpoint unavailable');
-  setSystemCard('research','bad','ERROR','Research API unavailable');
- }
- if(results[2].status==='fulfilled'){
-  const model=results[2].value||{};
-  const state=model.enabled?(model.artifact_valid?'good':'warn'):'warn';
-  const value=model.enabled?'SHADOW':'DISABLED';
-  const detail=model.enabled?(model.artifact_valid?'Diagnostic model valid · '+(model.model_version||'version unknown'):'Enabled, but model artifact is not valid/configured'):'Diagnostic inference disabled · trade decisions unchanged';
-  setSystemCard('model',state,value,detail);
- }else{
-  setSystemCard('model','bad','UNKNOWN','Model status endpoint unavailable');
- }
+ stamp.textContent='Refreshing live components…';
+ const tasks=[
+  statusApi('/api/ready').then(data=>{
+   const ready=data&&data.status==='ready';
+   setSystemCard('scanner',ready?'good':'bad',ready?'READY':'NOT READY',
+    ready?'8-symbol Vike universe · database '+(data.database||'status unknown'):'Service readiness check failed');
+  }).catch(error=>{
+   setSystemCard('scanner','bad','UNAVAILABLE',
+    error.name==='AbortError'?'Readiness API timed out':'Readiness API error · '+(error.message||'request failed'));
+  }),
+  statusApi('/api/vike/research/status').then(data=>{
+   const research=data||{},latest=research.latest_market_monitor_run||{},counts=research.counts||{};
+   const runTime=statusTimestamp(latest.finished_at_ms||latest.started_at_ms||latest.finished_at||latest.started_at||latest.created_at);
+   const ageMinutes=runTime>0?(Date.now()-runTime)/60000:Infinity;
+   const runStatus=String(latest.status||'NO DATA').toUpperCase();
+   const fresh=runStatus==='OK'&&ageMinutes>=0&&ageMinutes<=10;
+   const marketState=fresh?'good':(['PARTIAL','FAILED','ERROR'].includes(runStatus)?'bad':'warn');
+   const marketValue=fresh?'LIVE':(runStatus==='OK'?'STALE':runStatus);
+   const marketDetail=runTime>0?'Last cycle '+Math.max(0,Math.round(ageMinutes))+' min ago · '+Number(latest.errors||0)+' errors':'No completed collection cycle reported';
+   setSystemCard('market',marketState,marketValue,marketDetail);
+   setSystemCard('research','good','AVAILABLE',
+    Number(counts.vike_opportunity_events||0)+' events · '+Number(counts.vike_matured_labels||0)+' matured labels · on-demand');
+  }).catch(error=>{
+   const detail=error.name==='AbortError'?'Research status timed out':'Research status error · '+(error.message||'request failed');
+   setSystemCard('market','bad','UNAVAILABLE',detail);
+   setSystemCard('research','bad','UNAVAILABLE',detail);
+  }),
+  statusApi('/api/ml-shadow/status').then(model=>{
+   model=model||{};
+   const state=model.enabled?(model.artifact_valid?'good':'warn'):'warn';
+   const value=model.enabled?'SHADOW':'DISABLED';
+   const detail=model.enabled?(model.artifact_valid?'Diagnostic model valid · '+(model.model_version||'version unknown'):'Enabled, but model artifact is not valid/configured'):'Diagnostic inference disabled · trade decisions unchanged';
+   setSystemCard('model',state,value,detail);
+  }).catch(error=>{
+   setSystemCard('model','bad','UNAVAILABLE',
+    error.name==='AbortError'?'Model status timed out':'Model status error · '+(error.message||'request failed'));
+  })
+ ];
+ await Promise.all(tasks);
  stamp.textContent='Updated '+new Date().toLocaleTimeString();
 }
 let watchRefreshBusy=false;
