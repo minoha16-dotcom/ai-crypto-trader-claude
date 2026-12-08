@@ -32,6 +32,7 @@ def test_cycle_guard_releases_sqlite_lock_after_success_and_failure(monkeypatch)
 
 
 def test_cycle_success_emits_ordered_stages_and_releases_lock(monkeypatch, caplog):
+    caplog.set_level("INFO")
     _use_sqlite_cycle_lock(monkeypatch)
     monkeypatch.setattr(vike_api, "ensure_market_monitor_schema", lambda: None)
     monkeypatch.setattr(vike_api, "ensure_research_schema", lambda: None)
@@ -121,6 +122,7 @@ def test_binance_close_timeout_does_not_leak_collector_lock(monkeypatch, caplog)
 
 
 def test_cycle_collection_deadline_returns_504_and_releases_lock(monkeypatch, caplog):
+    caplog.set_level("INFO")
     _use_sqlite_cycle_lock(monkeypatch)
     monkeypatch.setattr(vike_api, "ensure_market_monitor_schema", lambda: None)
     monkeypatch.setattr(vike_api, "ensure_research_schema", lambda: None)
@@ -142,6 +144,7 @@ def test_cycle_collection_deadline_returns_504_and_releases_lock(monkeypatch, ca
 
 
 def test_cycle_scan_deadline_returns_504_and_releases_lock(monkeypatch, caplog):
+    caplog.set_level("INFO")
     _use_sqlite_cycle_lock(monkeypatch)
     monkeypatch.setattr(vike_api, "ensure_market_monitor_schema", lambda: None)
     monkeypatch.setattr(vike_api, "ensure_research_schema", lambda: None)
@@ -182,3 +185,40 @@ def test_cycle_error_log_excludes_raw_exception_text(monkeypatch, caplog):
     assert "error_type=RuntimeError" in caplog.text
     assert "secret" not in caplog.text
     _assert_cycle_lock_is_released()
+
+
+def test_cycle_guard_releases_postgres_session_lock_on_failure(monkeypatch):
+    calls = []
+
+    class FakeDB:
+        def execute(self, sql, params=()):
+            calls.append(sql)
+            if "pg_try_advisory_lock" in sql:
+                return self._row({"acquired": True})
+            if "pg_advisory_unlock" in sql:
+                return self._row({"released": True})
+            raise AssertionError("unexpected SQL")
+
+        @staticmethod
+        def _row(value):
+            class Row:
+                def fetchone(self):
+                    return value
+            return Row()
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fake_connect_lock():
+        yield FakeDB()
+
+    monkeypatch.setattr(vike_api, "_is_postgres", lambda: True)
+    monkeypatch.setattr(vike_api, "connect_lock", fake_connect_lock)
+
+    with pytest.raises(RuntimeError):
+        with vike_api._cycle_guard() as acquired:
+            assert acquired is True
+            raise RuntimeError("synthetic stage failure")
+
+    assert any("pg_try_advisory_lock" in sql for sql in calls)
+    assert any("pg_advisory_unlock" in sql for sql in calls)
