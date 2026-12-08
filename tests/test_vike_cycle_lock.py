@@ -54,7 +54,7 @@ def test_postgres_cycle_lock_uses_dedicated_session_lock_and_releases(monkeypatc
 def test_postgres_cycle_lock_releases_after_cycle_exception(monkeypatch):
     db = FakeDB(acquired=True)
     monkeypatch.setattr(vike_api, "_is_postgres", lambda: True)
-    monkeypatch.setattr(vike_api, "connect", _fake_connect(db))
+    monkeypatch.setattr(vike_api, "connect_lock", _fake_connect(db))
 
     with pytest.raises(RuntimeError, match="cycle failed"):
         with vike_api._cycle_guard() as acquired:
@@ -67,7 +67,7 @@ def test_postgres_cycle_lock_releases_after_cycle_exception(monkeypatch):
 def test_postgres_cycle_lock_fails_closed_when_another_session_holds_it(monkeypatch):
     db = FakeDB(acquired=False)
     monkeypatch.setattr(vike_api, "_is_postgres", lambda: True)
-    monkeypatch.setattr(vike_api, "connect", _fake_connect(db))
+    monkeypatch.setattr(vike_api, "connect_lock", _fake_connect(db))
 
     with vike_api._cycle_guard() as acquired:
         assert acquired is False
