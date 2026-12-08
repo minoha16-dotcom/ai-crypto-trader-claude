@@ -116,8 +116,7 @@ def test_binance_close_timeout_does_not_leak_collector_lock(monkeypatch, caplog)
 
     assert "vike_market_client_close_timeout" in caplog.text
     assert "private request URL" not in caplog.text
-    assert vike_market_monitor._COLLECTION_LOCK.acquire(blocking=False)
-    vike_market_monitor._COLLECTION_LOCK.release()
+    assert not vike_market_monitor._COLLECTION_LOCK.locked()
 
 
 def test_cycle_collection_deadline_returns_504_and_releases_lock(monkeypatch, caplog):
