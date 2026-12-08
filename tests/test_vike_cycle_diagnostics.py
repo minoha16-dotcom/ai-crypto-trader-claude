@@ -92,8 +92,7 @@ def test_market_collection_timeout_cancels_and_closes_binance_client(monkeypatch
 
     asyncio.run(run())
     assert client.closed is True
-    assert vike_market_monitor._COLLECTION_LOCK.acquire(blocking=False)
-    vike_market_monitor._COLLECTION_LOCK.release()
+    assert not vike_market_monitor._COLLECTION_LOCK.locked()
 
 
 def test_binance_close_timeout_does_not_leak_collector_lock(monkeypatch, caplog):
