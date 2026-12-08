@@ -28,6 +28,7 @@ TIMEFRAME_MS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000}
 # Backfill enough history for Donchian/indicator warmup and the 48-bar
 # (12-hour) paper horizon. Binance USD-M supports this bounded page size.
 OHLCV_LIMIT = 200
+CLIENT_CLOSE_TIMEOUT_SECONDS = 10
 
 # Serialize collector cycles in this process and pause after exchange rate limits.
 _COLLECTION_LOCK = asyncio.Lock()
@@ -317,11 +318,36 @@ async def collect_once(exchange=None, symbols=SYMBOLS, timeframes=TIMEFRAMES):
                     "symbol": symbol, "operation": "funding",
                     "error": type(exc).__name__,
                 })
+    except asyncio.CancelledError:
+        logger.warning("vike_market_collection_cancelled")
+        raise
+    except Exception as exc:
+        # Never log exception text: exchange exceptions may contain request URLs.
+        logger.error(
+            "vike_market_collection_failed error_type=%s",
+            type(exc).__name__,
+        )
+        raise
     finally:
         try:
             if own_exchange and client is not None:
-                await client.close()
+                try:
+                    await asyncio.wait_for(
+                        client.close(), timeout=CLIENT_CLOSE_TIMEOUT_SECONDS
+                    )
+                except asyncio.TimeoutError:
+                    logger.error(
+                        "vike_market_client_close_timeout timeout_seconds=%s",
+                        CLIENT_CLOSE_TIMEOUT_SECONDS,
+                    )
+                except Exception as close_exc:
+                    # Do not mask the collection error or leak connection details.
+                    logger.error(
+                        "vike_market_client_close_failed error_type=%s",
+                        type(close_exc).__name__,
+                    )
         finally:
+            # Release the in-process collector mutex even if close() fails/hangs.
             _COLLECTION_LOCK.release()
 
     finished = _now_ms()
