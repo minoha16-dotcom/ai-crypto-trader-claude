@@ -99,3 +99,63 @@ def test_cycle_endpoint_returns_409_when_cycle_lock_is_busy(monkeypatch):
             asyncio.run(vike_api.cycle())
 
     assert exc.value.status_code == 409
+
+
+class RawPostgresConnection:
+    def __init__(self):
+        self.closed = False
+        self.committed = False
+        self.rolled_back = False
+        self.autocommit = None
+
+    def commit(self):
+        self.committed = True
+
+    def rollback(self):
+        self.rolled_back = True
+
+    def close(self):
+        self.closed = True
+
+
+def _install_fake_psycopg(monkeypatch, raw_connection):
+    import sys
+    from types import ModuleType
+
+    psycopg_module = ModuleType("psycopg")
+    psycopg_module.__path__ = []
+    psycopg_module.connect = lambda *args, **kwargs: raw_connection
+
+    rows_module = ModuleType("psycopg.rows")
+    rows_module.dict_row = object()
+    monkeypatch.setitem(sys.modules, "psycopg", psycopg_module)
+    monkeypatch.setitem(sys.modules, "psycopg.rows", rows_module)
+
+
+def test_database_connect_closes_postgres_session_after_success(monkeypatch):
+    from backend import database
+
+    raw = RawPostgresConnection()
+    _install_fake_psycopg(monkeypatch, raw)
+    monkeypatch.setattr(database.settings, "database_url", "postgresql://test/db")
+
+    with database.connect(autocommit=True) as db:
+        assert db._connection is raw
+
+    assert raw.committed is True
+    assert raw.closed is True
+
+
+def test_database_connect_rolls_back_and_closes_postgres_session_on_error(monkeypatch):
+    from backend import database
+
+    raw = RawPostgresConnection()
+    _install_fake_psycopg(monkeypatch, raw)
+    monkeypatch.setattr(database.settings, "database_url", "postgresql://test/db")
+
+    with pytest.raises(RuntimeError, match="simulated cycle failure"):
+        with database.connect(autocommit=True):
+            raise RuntimeError("simulated cycle failure")
+
+    assert raw.rolled_back is True
+    assert raw.closed is True

@@ -180,3 +180,51 @@ def test_postgres_vike_event_key_schema_and_shadow_prediction_idempotency(postgr
     assert duplicate is None
     assert count == 1
     assert event_table == "vike_opportunity_events"
+
+
+def test_postgres_vike_cycle_lock_serializes_sessions_and_endpoint_returns_409(postgres_db):
+    """A real PostgreSQL session lock must reject overlap and release on exit."""
+    import asyncio
+    from contextlib import closing
+
+    import psycopg
+    from fastapi import HTTPException
+
+    from backend import vike_api
+
+    url = os.environ["POSTGRES_TEST_URL"]
+    lock_key = vike_api._VIKE_CYCLE_ADVISORY_LOCK_KEY
+
+    # _cycle_guard owns one dedicated connection for the full guarded scope.
+    with vike_api._cycle_guard() as acquired:
+        assert acquired is True
+
+        # An independent PostgreSQL backend cannot acquire the same session lock.
+        with closing(psycopg.connect(url, autocommit=True)) as contender:
+            contender_pid = contender.execute(
+                "SELECT pg_backend_pid()"
+            ).fetchone()[0]
+            owner_pid = contender.execute(
+                "SELECT pid FROM pg_locks "
+                "WHERE locktype='advisory' AND granted "
+                "AND classid=0 AND objid=%s",
+                (lock_key,),
+            ).fetchone()[0]
+            assert contender_pid != owner_pid
+            assert contender.execute(
+                "SELECT pg_try_advisory_lock(%s)", (lock_key,)
+            ).fetchone()[0] is False
+
+        # The endpoint must fail closed before any collection/simulation work.
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(vike_api.cycle())
+        assert exc.value.status_code == 409
+
+    # Leaving _cycle_guard must unlock and close its owner connection.
+    with closing(psycopg.connect(url, autocommit=True)) as verifier:
+        assert verifier.execute(
+            "SELECT pg_try_advisory_lock(%s)", (lock_key,)
+        ).fetchone()[0] is True
+        assert verifier.execute(
+            "SELECT pg_advisory_unlock(%s)", (lock_key,)
+        ).fetchone()[0] is True
