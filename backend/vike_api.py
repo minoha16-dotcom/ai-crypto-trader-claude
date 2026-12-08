@@ -4,7 +4,7 @@ import threading
 
 from fastapi import APIRouter, HTTPException
 
-from .database import connect, _is_postgres
+from .database import connect_lock, _is_postgres
 from .vike_market_monitor import collect_once, ensure_market_monitor_schema
 from .vike_research import (
     acceptance_report, ensure_research_schema, mature_labels, persist_candidates,
@@ -21,14 +21,14 @@ _SQLITE_CYCLE_LOCK = threading.Lock()
 
 @contextmanager
 def _cycle_guard():
-    """Hold a cross-process PostgreSQL session lock for one complete cycle.
+    """Hold a PostgreSQL session advisory lock for the complete research cycle.
 
-    PostgreSQL releases the session lock automatically if the process or
-    connection dies. SQLite uses a non-blocking process-local guard for tests
-    and local development; production is PostgreSQL-backed.
+    The lock uses a dedicated direct/session-pooled connection. Transaction
+    poolers (Supavisor port 6543) are rejected by connect_lock because they can
+    return a backend with a session lock to the pool after the client closes.
     """
     if _is_postgres():
-        with connect(autocommit=True) as db:
+        with connect_lock() as db:
             row = db.execute(
                 "SELECT pg_try_advisory_lock(?) AS acquired",
                 (_VIKE_CYCLE_ADVISORY_LOCK_KEY,),
@@ -38,10 +38,13 @@ def _cycle_guard():
                 yield acquired
             finally:
                 if acquired:
-                    db.execute(
-                        "SELECT pg_advisory_unlock(?)",
+                    released = db.execute(
+                        "SELECT pg_advisory_unlock(?) AS released",
                         (_VIKE_CYCLE_ADVISORY_LOCK_KEY,),
-                    )
+                    ).fetchone()
+                    if not bool(released["released"]):
+                        raise RuntimeError("Vike research advisory lock was not released")
+
         return
 
     acquired = _SQLITE_CYCLE_LOCK.acquire(blocking=False)
