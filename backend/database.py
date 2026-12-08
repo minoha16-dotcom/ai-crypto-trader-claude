@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import os
 import sqlite3
+from urllib.parse import urlsplit, parse_qs
 
 from .config import settings
 
@@ -74,7 +75,56 @@ def connect(autocommit=False):
         db.rollback()
         raise
     finally:
+
         db.close()
+
+
+def _resolve_lock_database_url():
+    """Return a connection URL suitable for session-scoped advisory locks.
+
+    VIKE_LOCK_DATABASE_URL may point to Supabase direct PostgreSQL or the
+    Supavisor session pooler (normally port 5432). Falling back to DATABASE_URL
+    is safe only when it is not the transaction pooler (port 6543).
+    """
+    url = os.getenv("VIKE_LOCK_DATABASE_URL") or settings.database_url
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("postgres", "postgresql") or not parsed.hostname:
+        raise RuntimeError("VIKE cycle lock requires a PostgreSQL connection URL")
+    query = {key.lower(): values for key, values in parse_qs(parsed.query).items()}
+    pool_mode = (query.get("pool_mode") or [""])[0].lower()
+    if parsed.port == 6543 or pool_mode == "transaction":
+        raise RuntimeError(
+            "VIKE cycle lock cannot use Supabase transaction pooling; "
+            "set VIKE_LOCK_DATABASE_URL to a direct or session-pooled PostgreSQL URL"
+        )
+    return url
+
+
+@contextmanager
+def connect_lock():
+    """Open one dedicated PostgreSQL session for an advisory-lock lifetime.
+
+    This intentionally does not use the general transaction-pool connection
+    path. The caller must release its session lock before leaving the context;
+    closing the dedicated session is the final server-side safety net.
+    """
+    url = _resolve_lock_database_url()
+    import psycopg
+    from psycopg.rows import dict_row
+
+    connection = psycopg.connect(
+        url,
+        row_factory=dict_row,
+        connect_timeout=10,
+        sslmode=os.getenv("DATABASE_SSLMODE", "require"),
+        autocommit=True,
+        application_name="vike-cycle-advisory-lock",
+    )
+    db = _PostgresConnection(connection)
+    try:
+        yield db
+    finally:
+        connection.close()
 
 
 def init_db():

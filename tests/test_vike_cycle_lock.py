@@ -25,14 +25,13 @@ class FakeDB:
         if "pg_try_advisory_lock" in sql:
             return Cursor({"acquired": self.acquired})
         if "pg_advisory_unlock" in sql:
-            return Cursor({"pg_advisory_unlock": True})
+            return Cursor({"released": True})
         raise AssertionError(f"unexpected SQL: {sql}")
 
 
 def _fake_connect(db):
     @contextmanager
-    def manager(autocommit=False):
-        db.autocommit = autocommit
+    def manager():
         yield db
     return manager
 
@@ -40,12 +39,11 @@ def _fake_connect(db):
 def test_postgres_cycle_lock_uses_dedicated_session_lock_and_releases(monkeypatch):
     db = FakeDB(acquired=True)
     monkeypatch.setattr(vike_api, "_is_postgres", lambda: True)
-    monkeypatch.setattr(vike_api, "connect", _fake_connect(db))
+    monkeypatch.setattr(vike_api, "connect_lock", _fake_connect(db))
 
     with vike_api._cycle_guard() as acquired:
         assert acquired is True
 
-    assert db.autocommit is True
     assert len(db.statements) == 2
     assert "pg_try_advisory_lock" in db.statements[0][0]
     assert "pg_advisory_unlock" in db.statements[1][0]
@@ -56,7 +54,7 @@ def test_postgres_cycle_lock_uses_dedicated_session_lock_and_releases(monkeypatc
 def test_postgres_cycle_lock_releases_after_cycle_exception(monkeypatch):
     db = FakeDB(acquired=True)
     monkeypatch.setattr(vike_api, "_is_postgres", lambda: True)
-    monkeypatch.setattr(vike_api, "connect", _fake_connect(db))
+    monkeypatch.setattr(vike_api, "connect_lock", _fake_connect(db))
 
     with pytest.raises(RuntimeError, match="cycle failed"):
         with vike_api._cycle_guard() as acquired:
@@ -69,7 +67,7 @@ def test_postgres_cycle_lock_releases_after_cycle_exception(monkeypatch):
 def test_postgres_cycle_lock_fails_closed_when_another_session_holds_it(monkeypatch):
     db = FakeDB(acquired=False)
     monkeypatch.setattr(vike_api, "_is_postgres", lambda: True)
-    monkeypatch.setattr(vike_api, "connect", _fake_connect(db))
+    monkeypatch.setattr(vike_api, "connect_lock", _fake_connect(db))
 
     with vike_api._cycle_guard() as acquired:
         assert acquired is False
