@@ -92,7 +92,7 @@ def provider_identity(provider=None):
     """Return the immutable database source ID and market scope for a provider."""
     selected = str(provider or DEFAULT_PROVIDER).strip().lower()
     if selected not in PROVIDERS:
-        raise ValueError("provider must be bybit, kucoin, or binance")
+        raise ValueError("provider must be bybit or kucoin")
     item = PROVIDERS[selected]
     return item["exchange_id"], item["market_scope"]
 
@@ -368,14 +368,14 @@ async def collect_once(
                         "symbol": symbol, "operation": "funding",
                         "error": "FUNDING_HISTORY_UNSUPPORTED",
                     })
-                    continue
-                funding_rows = await client.fetch_funding_rate_history(
-                    symbol, limit=100
-                )
-                for funding in funding_rows or []:
-                    funding_inserted += _persist_funding(
-                        symbol, funding, collected, exchange_id=exchange_id
+                else:
+                    funding_rows = await client.fetch_funding_rate_history(
+                        symbol, limit=100
                     )
+                    for funding in funding_rows or []:
+                        funding_inserted += _persist_funding(
+                            symbol, funding, collected, exchange_id=exchange_id
+                        )
             except Exception as exc:
                 cooldown = _activate_rate_limit_cooldown(client, exc, exchange_id)
                 if cooldown is not None:
