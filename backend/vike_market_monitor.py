@@ -1,4 +1,4 @@
-"""Read-only Binance USD-M market-data collector for Vike research.
+"""Read-only multi-venue perpetual market-data collector for Vike research.
 
 This module never submits exchange orders. It stores only fully closed OHLCV
 candles and timestamped funding-rate observations. Continuous polling is an
@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import re
 import time
 
@@ -26,26 +27,79 @@ SYMBOLS = (
 TIMEFRAMES = ("15m", "1h", "4h")
 TIMEFRAME_MS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000}
 # Backfill enough history for Donchian/indicator warmup and the 48-bar
-# (12-hour) paper horizon. Binance USD-M supports this bounded page size.
+# (12-hour) paper horizon. Keep the request bounded across all venues.
 OHLCV_LIMIT = 200
 CLIENT_CLOSE_TIMEOUT_SECONDS = 10
 
 # Serialize collector cycles in this process and pause after exchange rate limits.
 _COLLECTION_LOCK = asyncio.Lock()
-_RATE_LIMIT_UNTIL_MONOTONIC = 0.0
-_RATE_LIMIT_REASON = None
+# Cooldowns are isolated by provider so one venue's 418/429 never blocks another.
+_RATE_LIMIT_COOLDOWNS = {}
 
 
-class BinanceMarketDataCooldown(RuntimeError):
-    """Fail-closed local cooldown after a Binance 418/429/DDoS response."""
+PROVIDERS = {
+    "bybit": {
+        "exchange_id": "bybit_linear",
+        "market_scope": "BYBIT_LINEAR_PERPETUAL",
+        "factory": ccxt.bybit,
+        "config": {
+            "enableRateLimit": True, "timeout": 20000,
+            "options": {"defaultType": "swap", "defaultSubType": "linear"},
+        },
+    },
+    "kucoin": {
+        "exchange_id": "kucoin_futures",
+        "market_scope": "KUCOIN_FUTURES_PERPETUAL",
+        "factory": ccxt.kucoinfutures,
+        "config": {
+            "enableRateLimit": True, "timeout": 20000,
+            "options": {"defaultType": "future"},
+        },
+    },
+    "binance": {
+        "exchange_id": "binance_usdm",
+        "market_scope": "BINANCE_USDM_PERPETUAL",
+        "factory": ccxt.binanceusdm,
+        "config": {
+            "enableRateLimit": True, "timeout": 20000,
+            "options": {"defaultType": "future"},
+        },
+    },
+}
+DEFAULT_PROVIDER = os.getenv("VIKE_MARKET_DATA_EXCHANGE", "bybit").strip().lower()
+if DEFAULT_PROVIDER not in ("bybit", "kucoin"):
+    raise ValueError("VIKE_MARKET_DATA_EXCHANGE must be bybit or kucoin")
 
-    def __init__(self, retry_after_seconds, reason):
+
+class MarketDataCooldown(RuntimeError):
+    """Fail-closed provider-specific cooldown after an exchange rate limit."""
+
+    def __init__(self, exchange_id, retry_after_seconds, reason):
+        self.exchange_id = str(exchange_id)
         self.retry_after_seconds = max(1, int(retry_after_seconds))
         self.reason = reason
         super().__init__(
-            f"Binance market-data cooldown active for {self.retry_after_seconds}s "
-            f"({reason}); no request was sent"
+            f"{self.exchange_id} market-data cooldown active for "
+            f"{self.retry_after_seconds}s ({reason}); no request was sent"
         )
+
+
+# Backward-compatible exception name for older callers/tests.
+BinanceMarketDataCooldown = MarketDataCooldown
+
+
+def provider_identity(provider=None):
+    """Return the immutable database source ID and market scope for a provider."""
+    selected = str(provider or DEFAULT_PROVIDER).strip().lower()
+    if selected not in PROVIDERS:
+        raise ValueError("provider must be bybit, kucoin, or binance")
+    item = PROVIDERS[selected]
+    return item["exchange_id"], item["market_scope"]
+
+
+def _new_exchange(provider):
+    item = PROVIDERS[provider]
+    return item["factory"](dict(item["config"]))
 
 
 def _rate_limit_status(exc):
@@ -68,8 +122,7 @@ def _rate_limit_status(exc):
     return None
 
 
-def _activate_rate_limit_cooldown(client, exc):
-    global _RATE_LIMIT_UNTIL_MONOTONIC, _RATE_LIMIT_REASON
+def _activate_rate_limit_cooldown(client, exc, exchange_id="binance_usdm")
     status = _rate_limit_status(exc)
     if status is None:
         return None
@@ -94,23 +147,22 @@ def _activate_rate_limit_cooldown(client, exc):
         if ban_until > 10_000_000_000:
             ban_until //= 1000
         delay = max(delay, int(ban_until - time.time()))
-    _RATE_LIMIT_UNTIL_MONOTONIC = max(
-        _RATE_LIMIT_UNTIL_MONOTONIC, time.monotonic() + max(1, delay)
+    reason = f"{type(exc).__name__} HTTP {status}"
+    until = max(
+        _RATE_LIMIT_COOLDOWNS.get(exchange_id, (0.0, ""))[0],
+        time.monotonic() + max(1, delay),
     )
-    _RATE_LIMIT_REASON = f"{type(exc).__name__} HTTP {status}"
-    remaining = max(1, int(_RATE_LIMIT_UNTIL_MONOTONIC - time.monotonic() + 0.999))
-    return BinanceMarketDataCooldown(remaining, _RATE_LIMIT_REASON)
+    _RATE_LIMIT_COOLDOWNS[exchange_id] = (until, reason)
+    remaining = max(1, int(until - time.monotonic() + 0.999))
+    return MarketDataCooldown(exchange_id, remaining, reason)
 
 
-def _ensure_rate_limit_cooldown():
-    global _RATE_LIMIT_UNTIL_MONOTONIC, _RATE_LIMIT_REASON
-    remaining = _RATE_LIMIT_UNTIL_MONOTONIC - time.monotonic()
+def _ensure_rate_limit_cooldown(exchange_id):
+    until, reason = _RATE_LIMIT_COOLDOWNS.get(exchange_id, (0.0, ""))
+    remaining = until - time.monotonic()
     if remaining > 0:
-        raise BinanceMarketDataCooldown(
-            int(remaining + 0.999), _RATE_LIMIT_REASON or "rate limit"
-        )
-    _RATE_LIMIT_UNTIL_MONOTONIC = 0.0
-    _RATE_LIMIT_REASON = None
+        raise MarketDataCooldown(exchange_id, int(remaining + 0.999), reason or "rate limit")
+    _RATE_LIMIT_COOLDOWNS.pop(exchange_id, None)
 
 
 def ensure_market_monitor_schema():
@@ -190,7 +242,7 @@ def _normalize_ohlcv_batch(rows, timeframe):
     return ordered
 
 
-def _persist_candle(symbol, timeframe, candle, collected_at_ms):
+def _persist_candle(symbol, timeframe, candle, collected_at_ms, exchange_id="binance_usdm"):
     """Idempotently persist a candle using its exchange/timeframe/open-time identity."""
     if timeframe not in TIMEFRAME_MS:
         raise ValueError(f"Unsupported timeframe: {timeframe}")
@@ -212,7 +264,7 @@ def _persist_candle(symbol, timeframe, candle, collected_at_ms):
             """INSERT INTO vike_market_candles
             (exchange,symbol,timeframe,open_time_ms,close_time_ms,open,high,low,close,volume,collected_at_ms)
             VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(exchange,symbol,timeframe,open_time_ms) DO NOTHING""",
-            ("binance_usdm", symbol, timeframe, int(open_time), close_time,
+            (exchange_id, symbol, timeframe, int(open_time), close_time,
              *values, int(collected_at_ms)),
         )
         if cursor.rowcount > 0:
@@ -220,7 +272,7 @@ def _persist_candle(symbol, timeframe, candle, collected_at_ms):
         existing = db.execute(
             "SELECT close_time_ms,open,high,low,close,volume FROM vike_market_candles "
             "WHERE exchange=? AND symbol=? AND timeframe=? AND open_time_ms=?",
-            ("binance_usdm", symbol, timeframe, int(open_time)),
+            (exchange_id, symbol, timeframe, int(open_time)),
         ).fetchone()
         expected = (close_time, *values)
         actual = tuple(existing[name] for name in (
@@ -231,7 +283,7 @@ def _persist_candle(symbol, timeframe, candle, collected_at_ms):
         return 0
 
 
-def _persist_funding(symbol, funding, collected_at_ms):
+def _persist_funding(symbol, funding, collected_at_ms, exchange_id="binance_usdm"):
     funding_time = funding.get("fundingTimestamp") or funding.get("timestamp")
     rate = funding.get("fundingRate")
     if funding_time is None or rate is None:
@@ -245,15 +297,21 @@ def _persist_funding(symbol, funding, collected_at_ms):
             """INSERT INTO vike_funding_observations
             (exchange,symbol,funding_time_ms,funding_rate,mark_price,collected_at_ms)
             VALUES(?,?,?,?,?,?) ON CONFLICT(exchange,symbol,funding_time_ms) DO NOTHING""",
-            ("binance_usdm", symbol, int(funding_time), float(rate),
+            (exchange_id, symbol, int(funding_time), float(rate),
              float(mark) if mark is not None else None, int(collected_at_ms)),
         )
         return max(0, cursor.rowcount)
 
 
-async def collect_once(exchange=None, symbols=SYMBOLS, timeframes=TIMEFRAMES):
-    """Collect one bounded public-data pass. Only fully closed candles are stored."""
-    # Prevent concurrent dashboard requests from creating parallel Binance bursts.
+async def collect_once(
+    exchange=None, symbols=SYMBOLS, timeframes=TIMEFRAMES, *, provider=None
+):
+    """Collect one provider-isolated public-data pass; no orders or private APIs."""
+    selected_provider = str(provider or DEFAULT_PROVIDER).strip().lower()
+    if selected_provider not in ("bybit", "kucoin", "binance"):
+        raise ValueError("provider must be bybit, kucoin, or binance")
+    exchange_id, _ = provider_identity(selected_provider)
+    # Prevent concurrent dashboard requests from creating parallel venue bursts.
     await _COLLECTION_LOCK.acquire()
     own_exchange = exchange is None
     client = None
@@ -262,16 +320,12 @@ async def collect_once(exchange=None, symbols=SYMBOLS, timeframes=TIMEFRAMES):
     candles_inserted = funding_inserted = errors = 0
     details = []
     try:
-        _ensure_rate_limit_cooldown()
-        client = exchange or ccxt.binanceusdm({
-            "enableRateLimit": True,
-            "timeout": 20000,
-            "options": {"defaultType": "future"},
-        })
+        _ensure_rate_limit_cooldown(exchange_id)
+        client = exchange or _new_exchange(selected_provider)
         try:
             await client.load_markets()
         except Exception as exc:
-            cooldown = _activate_rate_limit_cooldown(client, exc)
+            cooldown = _activate_rate_limit_cooldown(client, exc, exchange_id)
             if cooldown is not None:
                 raise cooldown from exc
             raise
@@ -294,12 +348,12 @@ async def collect_once(exchange=None, symbols=SYMBOLS, timeframes=TIMEFRAMES):
                         if candle[0] + TIMEFRAME_MS[timeframe] > now:
                             continue
                         candles_inserted += _persist_candle(
-                            symbol, timeframe, candle, collected
+                            symbol, timeframe, candle, collected, exchange_id=exchange_id
                         )
                 except Exception as exc:
                     cooldown = _activate_rate_limit_cooldown(client, exc)
                     if cooldown is not None:
-                        # Never continue issuing requests after Binance signals a ban/limit.
+                        # Never continue issuing requests after this venue signals a ban/limit.
                         raise cooldown from exc
                     errors += 1
                     details.append({
@@ -307,8 +361,16 @@ async def collect_once(exchange=None, symbols=SYMBOLS, timeframes=TIMEFRAMES):
                         "error": type(exc).__name__,
                     })
             try:
-                funding = await client.fetch_funding_rate(symbol)
-                funding_inserted += _persist_funding(symbol, funding, collected)
+                if client.has.get("fetchFundingRateHistory"):
+                    funding_rows = await client.fetch_funding_rate_history(
+                        symbol, limit=100
+                    )
+                else:
+                    funding_rows = [await client.fetch_funding_rate(symbol)]
+                for funding in funding_rows or []:
+                    funding_inserted += _persist_funding(
+                        symbol, funding, collected, exchange_id=exchange_id
+                    )
             except Exception as exc:
                 cooldown = _activate_rate_limit_cooldown(client, exc)
                 if cooldown is not None:
@@ -362,6 +424,7 @@ async def collect_once(exchange=None, symbols=SYMBOLS, timeframes=TIMEFRAMES):
         )
     return {
         "status": status,
+        "source_exchange": exchange_id,
         "candles_inserted": candles_inserted,
         "funding_inserted": funding_inserted,
         "errors": errors,
@@ -402,17 +465,18 @@ async def run_loop(interval_seconds=60, max_backoff_seconds=900, stop_after_cycl
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Read-only Vike Binance USD-M market monitor")
+    parser = argparse.ArgumentParser(description="Read-only Vike perpetual market-data monitor")
     parser.add_argument("--once", action="store_true", help="run one collection cycle and exit")
     parser.add_argument("--loop", action="store_true", help="explicitly opt in to continuous polling")
     parser.add_argument("--interval-seconds", type=int, default=60)
+    parser.add_argument("--provider", choices=("bybit", "kucoin"), default=DEFAULT_PROVIDER)
     args = parser.parse_args()
     if not args.once and not args.loop:
         parser.error("choose --once or explicitly opt in with --loop")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     ensure_market_monitor_schema()
     if args.once:
-        report = asyncio.run(collect_once())
+        report = asyncio.run(collect_once(provider=args.provider))
         print(report)
     else:
         asyncio.run(run_loop(interval_seconds=args.interval_seconds))
