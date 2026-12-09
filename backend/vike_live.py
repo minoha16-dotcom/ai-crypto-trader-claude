@@ -1,4 +1,4 @@
-"""Live, read-only Vike opportunity producer for Binance USD-M perpetuals.
+"""Live, read-only Vike opportunity producer for the configured perpetual venue.
 
 Feature definitions mirror scripts/vike_v31_research_pipeline.py:
 Donchian-20 breakout events on closed 15m bars; closed 1h/4h context only.
@@ -14,7 +14,9 @@ import time
 
 from .database import connect
 from .ml_shadow import SYMBOLS, direction_aligned_features, validate_causal_timestamps
-from .vike_market_monitor import collect_once, ensure_market_monitor_schema
+from .vike_market_monitor import (
+    DEFAULT_PROVIDER, collect_once, ensure_market_monitor_schema, provider_identity,
+)
 
 BAR_MS = 900_000
 HOUR_MS = 3_600_000
@@ -40,6 +42,7 @@ def vike_event_key(candidate: dict) -> str:
         raise VikeMarketDataError("candidate identity is outside the frozen Vike scope")
     allowed_scopes = {
         "binance_usdm": "BINANCE_USDM_PERPETUAL",
+        "bybit_linear": "BYBIT_LINEAR_PERPETUAL",
         "kucoin_futures": "KUCOIN_FUTURES_PERPETUAL",
     }
     if source_exchange not in allowed_scopes or market_scope != allowed_scopes[source_exchange]:
@@ -51,14 +54,17 @@ def _ccxt_symbol(symbol: str) -> str:
     return f"{symbol.removesuffix('USDT')}/USDT:USDT"
 
 
-def _load_stored_klines(symbol: str, timeframe: str, limit: int) -> list[list]:
-    """Read only canonical candles written by the shared market collector."""
+def _load_stored_klines(
+    symbol: str, timeframe: str, limit: int, source_exchange: str | None = None
+) -> list[list]:
+    """Read canonical candles from exactly one provider namespace."""
+    source_exchange = source_exchange or provider_identity()[0]
     with connect() as db:
         rows = db.execute(
             "SELECT open_time_ms,open,high,low,close,volume,close_time_ms "
-            "FROM vike_market_candles WHERE exchange='binance_usdm' "
+            "FROM vike_market_candles WHERE exchange=? "
             "AND symbol=? AND timeframe=? ORDER BY open_time_ms DESC LIMIT ?",
-            (_ccxt_symbol(symbol), timeframe, int(limit)),
+            (source_exchange, _ccxt_symbol(symbol), timeframe, int(limit)),
         ).fetchall()
     return [
         [int(row["open_time_ms"]), float(row["open"]), float(row["high"]),
@@ -133,7 +139,18 @@ def _context_returns(rows: list[list], signal_close_ms: int, timeframe_ms: int) 
     return current[4] / eligible[-2][4] - 1.0, current[4] / eligible[-5][4] - 1.0, current[6]
 
 
-def _latest_breakout(symbol: str, bars: list[list], h1: list[list], h4: list[list], now_ms: int) -> dict | None:
+def _latest_breakout(
+    symbol: str, bars: list[list], h1: list[list], h4: list[list],
+    now_ms: int, source_exchange: str | None = None,
+) -> dict | None:
+    source_exchange = source_exchange or provider_identity()[0]
+    source_scopes = {
+        "binance_usdm": "BINANCE_USDM_PERPETUAL",
+        "bybit_linear": "BYBIT_LINEAR_PERPETUAL",
+        "kucoin_futures": "KUCOIN_FUTURES_PERPETUAL",
+    }
+    if source_exchange not in source_scopes:
+        raise VikeMarketDataError("unsupported Vike source namespace")
     # Donchian-20 event generator, same arm/reset behavior as the frozen research.
     armed = {"LONG": True, "SHORT": True}
     last_event = None
@@ -179,8 +196,8 @@ def _latest_breakout(symbol: str, bars: list[list], h1: list[list], h4: list[lis
         direction_aligned_features(raw, side)  # fail closed before returning candidate
         last_event = {
             "symbol": symbol, "side": side, "timeframe": "15m",
-            "market_scope": "BINANCE_USDM_PERPETUAL",
-            "source_exchange": "binance_usdm",
+            "market_scope": source_scopes[source_exchange],
+            "source_exchange": source_exchange,
             "signal_time_ms": signal_time, "feature_available_time_ms": signal_time,
             "htf_1h_close_time_ms": h1close, "htf_4h_close_time_ms": h4close,
             "raw_features": raw, "price": bar[4], "atr": atr,
@@ -191,11 +208,12 @@ def _latest_breakout(symbol: str, bars: list[list], h1: list[list], h4: list[lis
     return last_event
 
 
-def _scan_one(symbol: str) -> dict:
+def _scan_one(symbol: str, source_exchange: str | None = None) -> dict:
     now_ms = int(time.time() * 1000)
-    base = _closed(_load_stored_klines(symbol, "15m", 160), now_ms)
-    h1 = _closed(_load_stored_klines(symbol, "1h", 80), now_ms)
-    h4 = _closed(_load_stored_klines(symbol, "4h", 80), now_ms)
+    source_exchange = source_exchange or provider_identity()[0]
+    base = _closed(_load_stored_klines(symbol, "15m", 160, source_exchange), now_ms)
+    h1 = _closed(_load_stored_klines(symbol, "1h", 80, source_exchange), now_ms)
+    h4 = _closed(_load_stored_klines(symbol, "4h", 80, source_exchange), now_ms)
     _assert_contiguous(base, BAR_MS, f"{symbol} 15m")
     _assert_contiguous(h1, HOUR_MS, f"{symbol} 1h")
     _assert_contiguous(h4, FOUR_HOUR_MS, f"{symbol} 4h")
@@ -203,23 +221,27 @@ def _scan_one(symbol: str) -> dict:
         raise VikeMarketDataError(f"{symbol}: insufficient closed 15m/1h/4h context")
     if now_ms - base[-1][6] > 2 * BAR_MS:
         raise VikeMarketDataError(f"{symbol}: stored 15m candle feed is stale")
-    candidate = _latest_breakout(symbol, base, h1, h4, now_ms)
+    candidate = _latest_breakout(symbol, base, h1, h4, now_ms, source_exchange)
     return candidate or {"symbol": symbol, "status": "NO_FRESH_DONCHIAN_EVENT"}
 
 
 async def scan_vike_candidates(
-    symbols: list[str] | None = None, *, collect: bool = True
+    symbols: list[str] | None = None, *, collect: bool = True,
+    provider: str | None = None,
 ) -> list[dict]:
     """Generate opportunities only from candles persisted by the shared collector."""
     selected = [str(s).upper().replace("/", "") for s in (symbols or list(SYMBOLS))]
     if not selected or len(selected) > 8 or any(s not in SYMBOLS for s in selected):
         raise VikeMarketDataError("symbols must be selected from the frozen 8-symbol Vike universe")
+    selected_provider = provider or DEFAULT_PROVIDER
+    source_exchange, _ = provider_identity(selected_provider)
     if collect:
         ensure_market_monitor_schema()
         try:
-            collection = await collect_once(
-                symbols=tuple(_ccxt_symbol(symbol) for symbol in selected)
-            )
+            collect_args = {"symbols": tuple(_ccxt_symbol(symbol) for symbol in selected)}
+            if provider is not None:
+                collect_args["provider"] = provider
+            collection = await collect_once(**collect_args)
             if collection.get("status") != "OK" or int(collection.get("errors", 0)) != 0:
                 detail = (
                     f"shared candle collection incomplete: "
@@ -235,7 +257,7 @@ async def scan_vike_candidates(
                  "error": f"shared candle collection failed: {type(exc).__name__}"}
                 for symbol in selected
             ]
-    results = await asyncio.gather(*(asyncio.to_thread(_scan_one, symbol) for symbol in selected),
+    results = await asyncio.gather(*(asyncio.to_thread(_scan_one, symbol, source_exchange) for symbol in selected),
                                   return_exceptions=True)
     output = []
     for symbol, result in zip(selected, results):

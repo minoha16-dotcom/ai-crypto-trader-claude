@@ -81,7 +81,7 @@ def test_market_collection_timeout_cancels_and_closes_binance_client(monkeypatch
             self.closed = True
 
     client = HangingClient()
-    monkeypatch.setattr(vike_market_monitor.ccxt, "binanceusdm", lambda config: client)
+    monkeypatch.setattr(vike_market_monitor.ccxt, "bybit", lambda config: client)
 
     async def run():
         with pytest.raises(asyncio.TimeoutError):

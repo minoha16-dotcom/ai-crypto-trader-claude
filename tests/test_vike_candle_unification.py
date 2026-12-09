@@ -107,7 +107,7 @@ def test_opportunity_loader_reads_canonical_persisted_candles_in_ascending_order
     class DB:
         def execute(self, sql, params=()):
             assert "FROM vike_market_candles" in sql
-            assert params == ("BTC/USDT:USDT", "15m", 3)
+            assert params == ("bybit_linear", "BTC/USDT:USDT", "15m", 3)
             return type("Cursor", (), {"fetchall": lambda self: rows})()
 
     class Connection:
@@ -130,7 +130,7 @@ def test_opportunity_scan_uses_one_shared_collection_pass(monkeypatch):
 
     monkeypatch.setattr(vike_live, "ensure_market_monitor_schema", lambda: None)
     monkeypatch.setattr(vike_live, "collect_once", fake_collect_once)
-    monkeypatch.setattr(vike_live, "_scan_one", lambda symbol: {"symbol": symbol, "status": "NO_FRESH_DONCHIAN_EVENT"})
+    monkeypatch.setattr(vike_live, "_scan_one", lambda symbol, source_exchange=None: {"symbol": symbol, "status": "NO_FRESH_DONCHIAN_EVENT"})
 
     first = asyncio.run(vike_live.scan_vike_candidates(["BTCUSDT"]))
     second = asyncio.run(vike_live.scan_vike_candidates(["BTCUSDT"], collect=False))

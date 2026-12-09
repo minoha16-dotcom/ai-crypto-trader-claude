@@ -1,6 +1,6 @@
 import math
 import pytest
-from backend.vike_live import _context_returns, _closed, _latest_breakout, BAR_MS
+from backend.vike_live import _context_returns, _closed, _latest_breakout, BAR_MS, vike_event_key
 from backend.ml_shadow import direction_aligned_features, ShadowModelError, validate_causal_timestamps
 
 def candle(open_ms, o, h, l, c, v, close_ms):
@@ -40,6 +40,19 @@ def test_event_generator_rejects_stale_signal():
     h1=[candle(i*HOUR,100,102,99,101,100,(i+1)*HOUR-1) for i in range(30)]
     h4=[candle(i*4*HOUR,100,102,99,101,100,(i+1)*4*HOUR-1) for i in range(30)]
     assert _latest_breakout("BTCUSDT",bars,h1,h4,80*BAR_MS) is None
+
+def test_event_key_supports_bybit_and_kucoin_as_distinct_source_namespaces():
+    base = {
+        "symbol": "BTCUSDT", "side": "LONG", "timeframe": "15m",
+        "signal_time_ms": 1_800_000_000_000,
+    }
+    bybit = {**base, "source_exchange": "bybit_linear", "market_scope": "BYBIT_LINEAR_PERPETUAL"}
+    kucoin = {**base, "source_exchange": "kucoin_futures", "market_scope": "KUCOIN_FUTURES_PERPETUAL"}
+    assert vike_event_key(bybit) != vike_event_key(kucoin)
+    assert "bybit_linear|BYBIT_LINEAR_PERPETUAL" in vike_event_key(bybit)
+    with pytest.raises(ValueError, match="source exchange and market scope"):
+        vike_event_key({**bybit, "market_scope": "KUCOIN_FUTURES_PERPETUAL"})
+
 
 def test_causal_timestamps_require_closed_1h_and_4h_boundaries():
     signal = 1_800_000_000_000

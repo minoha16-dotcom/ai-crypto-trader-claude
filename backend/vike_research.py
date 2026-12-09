@@ -175,9 +175,12 @@ def persist_candidates(candidates):
         target = entry + 3.0 * atr if side == "LONG" else entry - 3.0 * atr
         source_exchange = str(c.get("source_exchange", "binance_usdm")).lower()
         market_scope = str(c.get("market_scope", "BINANCE_USDM_PERPETUAL")).upper()
-        # The live collector currently supports Binance USD-M only. Other
-        # source identities are valid namespaces but cannot be ingested yet.
-        if source_exchange != "binance_usdm" or market_scope != "BINANCE_USDM_PERPETUAL":
+        allowed_market_scopes = {
+            "binance_usdm": "BINANCE_USDM_PERPETUAL",
+            "bybit_linear": "BYBIT_LINEAR_PERPETUAL",
+            "kucoin_futures": "KUCOIN_FUTURES_PERPETUAL",
+        }
+        if allowed_market_scopes.get(source_exchange) != market_scope:
             errors.append({"symbol": c["symbol"], "reason": "SOURCE_NOT_ENABLED_FOR_COLLECTION"})
             continue
         key = _event_key(c)
@@ -224,18 +227,18 @@ def persist_candidates(candidates):
             # The opportunity must reference the exact closed source candle.
             source = db.execute(
                 "SELECT close_time_ms,close FROM vike_market_candles "
-                "WHERE exchange='binance_usdm' AND symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
-                (_ccxt_symbol(c["symbol"]), source_open_time),
+                "WHERE exchange=? AND symbol=? AND timeframe='15m' AND open_time_ms=? LIMIT 1",
+                (source_exchange, _ccxt_symbol(c["symbol"]), source_open_time),
             ).fetchone()
             h1_source = db.execute(
                 "SELECT close_time_ms FROM vike_market_candles "
-                "WHERE exchange='binance_usdm' AND symbol=? AND timeframe='1h' AND close_time_ms=? LIMIT 1",
-                (_ccxt_symbol(c["symbol"]), int(c["htf_1h_close_time_ms"])),
+                "WHERE exchange=? AND symbol=? AND timeframe='1h' AND close_time_ms=? LIMIT 1",
+                (source_exchange, _ccxt_symbol(c["symbol"]), int(c["htf_1h_close_time_ms"])),
             ).fetchone()
             h4_source = db.execute(
                 "SELECT close_time_ms FROM vike_market_candles "
-                "WHERE exchange='binance_usdm' AND symbol=? AND timeframe='4h' AND close_time_ms=? LIMIT 1",
-                (_ccxt_symbol(c["symbol"]), int(c["htf_4h_close_time_ms"])),
+                "WHERE exchange=? AND symbol=? AND timeframe='4h' AND close_time_ms=? LIMIT 1",
+                (source_exchange, _ccxt_symbol(c["symbol"]), int(c["htf_4h_close_time_ms"])),
             ).fetchone()
             if (
                 not source or int(source["close_time_ms"]) != ts
@@ -530,8 +533,14 @@ def acceptance_report():
                 causal_ok = True
             except (TypeError, ValueError, ShadowModelError):
                 causal_ok = False
+            allowed_market_scopes = {
+                "binance_usdm": "BINANCE_USDM_PERPETUAL",
+                "bybit_linear": "BYBIT_LINEAR_PERPETUAL",
+                "kucoin_futures": "KUCOIN_FUTURES_PERPETUAL",
+            }
             if (
-                not source or int(source["close_time_ms"]) != signal_time
+                allowed_market_scopes.get(source_exchange) != market_scope
+                or not source or int(source["close_time_ms"]) != signal_time
                 or float(source["close"]) != float(event["entry_price"])
                 or event["source_candle_key"] not in (expected_candle_key, legacy_candle_key)
                 or not h1_source or not h4_source or not causal_ok
