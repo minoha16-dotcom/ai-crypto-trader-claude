@@ -161,7 +161,6 @@ def test_database_connect_rolls_back_and_closes_postgres_session_on_error(monkey
 
 
 def test_advisory_lock_namespaces_are_unique():
-    from backend.database import _PostgresConnection
     from backend.position_monitor import MONITOR_LOCK_ID
 
     assert len({
