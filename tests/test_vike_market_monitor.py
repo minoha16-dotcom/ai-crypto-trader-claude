@@ -43,7 +43,7 @@ def test_only_fully_closed_candles_are_persisted(monkeypatch):
         monitor, "_persist_candle",
         lambda symbol, timeframe, candle, collected, exchange_id="binance_usdm": persisted.append((timeframe, candle[0])) or 1,
     )
-    monkeypatch.setattr(monitor, "_persist_funding", lambda *args: 1)
+    monkeypatch.setattr(monitor, "_persist_funding", lambda *args, **kwargs: 1)
     monkeypatch.setattr(monitor, "connect", lambda: _FakeConnection())
     fake = FakeExchange(now)
 
