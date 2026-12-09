@@ -136,12 +136,54 @@ def test_postgres_futures_contract_metadata_persists(postgres_db):
 
 
 def test_postgres_monitor_advisory_lock_has_one_leader(postgres_db):
-    from backend.position_monitor import _monitor_leader_lock
+    import psycopg
+    from backend.position_monitor import MONITOR_LOCK_ID, _monitor_leader_lock
 
+    url = os.environ["POSTGRES_TEST_URL"]
     with _monitor_leader_lock() as first:
         assert first is True
         with _monitor_leader_lock() as second:
             assert second is False
+
+    # Exiting the monitor context must make the namespace available again.
+    with psycopg.connect(url, autocommit=True) as verifier:
+        assert verifier.execute(
+            "SELECT pg_try_advisory_lock(%s)", (MONITOR_LOCK_ID,)
+        ).fetchone()[0] is True
+        assert verifier.execute(
+            "SELECT pg_advisory_unlock(%s)", (MONITOR_LOCK_ID,)
+        ).fetchone()[0] is True
+
+
+def test_postgres_session_advisory_lock_releases_on_connection_termination(postgres_db):
+    """PostgreSQL must release a session lock even if explicit unlock is skipped."""
+    from contextlib import closing
+    import psycopg
+    from backend.position_monitor import MONITOR_LOCK_ID
+
+    url = os.environ["POSTGRES_TEST_URL"]
+    owner = psycopg.connect(url, autocommit=True)
+    assert owner.execute(
+        "SELECT pg_try_advisory_lock(%s)", (MONITOR_LOCK_ID,)
+    ).fetchone()[0] is True
+    owner_pid = owner.execute("SELECT pg_backend_pid()").fetchone()[0]
+
+    # Simulate process/socket termination: deliberately do not call unlock.
+    owner.close()
+
+    with closing(psycopg.connect(url, autocommit=True)) as verifier:
+        assert verifier.execute(
+            "SELECT pg_try_advisory_lock(%s)", (MONITOR_LOCK_ID,)
+        ).fetchone()[0] is True
+        assert verifier.execute(
+            "SELECT pg_advisory_unlock(%s)", (MONITOR_LOCK_ID,)
+        ).fetchone()[0] is True
+        remaining = verifier.execute(
+            "SELECT COUNT(*) FROM pg_locks "
+            "WHERE locktype='advisory' AND granted AND pid=%s",
+            (owner_pid,),
+        ).fetchone()[0]
+        assert remaining == 0
 
 
 
