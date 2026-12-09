@@ -415,11 +415,32 @@ async def collect_once(
     finally:
         try:
             if own_exchange and client is not None:
+                close_task = asyncio.create_task(client.close())
                 try:
                     await asyncio.wait_for(
-                        client.close(), timeout=CLIENT_CLOSE_TIMEOUT_SECONDS
+                        asyncio.shield(close_task),
+                        timeout=CLIENT_CLOSE_TIMEOUT_SECONDS,
                     )
+                except asyncio.CancelledError:
+                    # Finish closing the owned client before propagating cancellation.
+                    try:
+                        await asyncio.wait_for(
+                            close_task, timeout=CLIENT_CLOSE_TIMEOUT_SECONDS
+                        )
+                    except asyncio.TimeoutError:
+                        logger.error(
+                            "vike_market_client_close_timeout timeout_seconds=%s",
+                            CLIENT_CLOSE_TIMEOUT_SECONDS,
+                        )
+                    except Exception as close_exc:
+                        logger.error(
+                            "vike_market_client_close_failed error_type=%s",
+                            type(close_exc).__name__,
+                        )
+                    raise
                 except asyncio.TimeoutError:
+                    close_task.cancel()
+                    await asyncio.gather(close_task, return_exceptions=True)
                     logger.error(
                         "vike_market_client_close_timeout timeout_seconds=%s",
                         CLIENT_CLOSE_TIMEOUT_SECONDS,
