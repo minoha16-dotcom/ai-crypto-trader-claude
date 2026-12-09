@@ -222,7 +222,7 @@ def test_cycle_guard_releases_postgres_session_lock_on_failure(monkeypatch):
     assert any("pg_advisory_unlock" in sql for sql in calls)
 
 
-def test_cycle_task_cancellation_releases_postgres_session_lock(monkeypatch):
+def test_cycle_task_cancellation_releases_postgres_session_lock(monkeypatch, caplog):
     calls = []
     started = asyncio.Event()
 
@@ -265,6 +265,9 @@ def test_cycle_task_cancellation_releases_postgres_session_lock(monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await task
 
+    caplog.set_level("INFO")
     asyncio.run(run())
     assert any("pg_try_advisory_lock" in sql for sql in calls)
     assert any("pg_advisory_unlock" in sql for sql in calls)
+    assert "vike_cycle_cancelled" in caplog.text
+    assert "status=cancelled" in caplog.text
