@@ -29,7 +29,9 @@ def _patch_fast_stages(monkeypatch):
         return {"status": "OK", "source_exchange": "bybit_linear", "errors": 0,
                 "candles_inserted": 0, "funding_inserted": 8}
 
-    async def scan(collect=False):
+    async def scan(collect=False, provider=None):
+        assert collect is False
+        assert provider == "bybit"
         return []
 
     monkeypatch.setattr(vike_api, "collect_once", collect)
@@ -103,7 +105,9 @@ def test_retry_resumes_first_incomplete_stage_without_recollecting(monkeypatch, 
         collection_calls["count"] += 1
         return {"status": "OK", "source_exchange": "bybit_linear", "errors": 0}
 
-    async def scan(collect=False):
+    async def scan(collect=False, provider=None):
+        assert collect is False
+        assert provider == "bybit"
         scan_calls["count"] += 1
         if scan_calls["count"] == 1:
             raise RuntimeError("transient opportunity scan failure")
