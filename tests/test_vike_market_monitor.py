@@ -38,10 +38,11 @@ class FakeExchange:
 def test_only_fully_closed_candles_are_persisted(monkeypatch):
     now = 1_800_000_000_000
     persisted = []
+    sources = []
     monkeypatch.setattr(monitor, "_now_ms", lambda: now)
     monkeypatch.setattr(
         monitor, "_persist_candle",
-        lambda symbol, timeframe, candle, collected, exchange_id="binance_usdm": persisted.append((timeframe, candle[0])) or 1,
+        lambda symbol, timeframe, candle, collected, exchange_id="binance_usdm": (sources.append(exchange_id), persisted.append((timeframe, candle[0])))[1] or 1,
     )
     monkeypatch.setattr(monitor, "_persist_funding", lambda *args, **kwargs: 1)
     monkeypatch.setattr(monitor, "connect", lambda: _FakeConnection())
@@ -53,6 +54,7 @@ def test_only_fully_closed_candles_are_persisted(monkeypatch):
 
     assert report["candles_inserted"] == 3
     assert len(persisted) == 3
+    assert sources == ["bybit_linear"] * 3
     for timeframe, open_time in persisted:
         assert open_time + monitor.TIMEFRAME_MS[timeframe] <= now
     assert fake.closed is False  # Injected clients remain caller-owned.
