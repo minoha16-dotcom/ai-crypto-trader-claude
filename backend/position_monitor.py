@@ -18,7 +18,11 @@ from .paper import close_trade, apply_due_funding
 from .futures import liquidation_price, liquidation_triggered
 
 logger = logging.getLogger(__name__)
-MONITOR_LOCK_ID = 721904222
+# Lock namespaces are intentionally disjoint:
+# 721904221: paper-trade transaction risk serialization (database.py)
+# 721904222: bounded Vike research cycle (vike_api.py)
+# 721904223: long-lived paper-position monitor leader
+MONITOR_LOCK_ID = 721904223
 POLL_INTERVAL_SECONDS = max(2, int(os.getenv("POSITION_MONITOR_INTERVAL_SECONDS", "10")))
 
 
