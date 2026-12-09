@@ -37,6 +37,7 @@ class FakeExchange:
 
 def test_only_fully_closed_candles_are_persisted(monkeypatch):
     now = 1_800_000_000_000
+    monitor._RATE_LIMIT_COOLDOWNS.clear()
     persisted = []
     sources = []
     monkeypatch.setattr(monitor, "_now_ms", lambda: now)
