@@ -533,8 +533,14 @@ def acceptance_report():
                 causal_ok = True
             except (TypeError, ValueError, ShadowModelError):
                 causal_ok = False
+            allowed_market_scopes = {
+                "binance_usdm": "BINANCE_USDM_PERPETUAL",
+                "bybit_linear": "BYBIT_LINEAR_PERPETUAL",
+                "kucoin_futures": "KUCOIN_FUTURES_PERPETUAL",
+            }
             if (
-                not source or int(source["close_time_ms"]) != signal_time
+                allowed_market_scopes.get(source_exchange) != market_scope
+                or not source or int(source["close_time_ms"]) != signal_time
                 or float(source["close"]) != float(event["entry_price"])
                 or event["source_candle_key"] not in (expected_candle_key, legacy_candle_key)
                 or not h1_source or not h4_source or not causal_ok
