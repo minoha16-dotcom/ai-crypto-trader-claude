@@ -92,7 +92,7 @@ def provider_identity(provider=None):
     """Return the immutable database source ID and market scope for a provider."""
     selected = str(provider or DEFAULT_PROVIDER).strip().lower()
     if selected not in PROVIDERS:
-        raise ValueError("provider must be bybit or kucoin")
+        raise ValueError("provider must be bybit, kucoin, or binance")
     item = PROVIDERS[selected]
     return item["exchange_id"], item["market_scope"]
 
@@ -328,7 +328,7 @@ async def collect_once(
     """Collect one provider-isolated public-data pass; no orders or private APIs."""
     selected_provider = str(provider or DEFAULT_PROVIDER).strip().lower()
     if selected_provider not in ("bybit", "kucoin"):
-        raise ValueError("provider must be bybit, kucoin, or binance")
+        raise ValueError("provider must be bybit or kucoin")
     exchange_id, _ = provider_identity(selected_provider)
     # Prevent concurrent dashboard requests from creating parallel venue bursts.
     await _COLLECTION_LOCK.acquire()
