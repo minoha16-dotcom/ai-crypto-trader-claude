@@ -222,3 +222,7 @@ def test_provider_identity_keeps_operational_and_historical_namespaces_distinct(
     assert monitor.PROVIDERS["bybit"]["config"]["options"]["defaultType"] == "swap"
     assert monitor.PROVIDERS["bybit"]["config"]["options"]["defaultSubType"] == "linear"
     assert monitor.PROVIDERS["kucoin"]["config"]["options"]["defaultType"] == "swap"
+
+def test_binance_remains_historical_and_cannot_be_selected_for_collection():
+    with pytest.raises(ValueError, match="provider must be bybit or kucoin"):
+        asyncio.run(monitor.collect_once(provider="binance", symbols=(), timeframes=()))
