@@ -157,3 +157,14 @@ def test_database_connect_rolls_back_and_closes_postgres_session_on_error(monkey
 
     assert raw.rolled_back is True
     assert raw.closed is True
+
+
+
+def test_advisory_lock_namespaces_are_unique():
+    from backend.position_monitor import MONITOR_LOCK_ID
+
+    assert len({
+        721904221,  # paper-trade transaction lock
+        vike_api._VIKE_CYCLE_ADVISORY_LOCK_KEY,
+        MONITOR_LOCK_ID,
+    }) == 3
