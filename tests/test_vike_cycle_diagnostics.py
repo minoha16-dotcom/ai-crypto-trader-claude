@@ -5,6 +5,7 @@ import threading
 import pytest
 
 from backend import database, vike_api, vike_market_monitor
+from backend.ml_shadow import SYMBOLS as LIVE_SYMBOLS
 
 
 def _use_sqlite_db(monkeypatch, tmp_path):
@@ -32,7 +33,7 @@ def _patch_fast_stages(monkeypatch):
     async def scan(collect=False, provider=None):
         assert collect is False
         assert provider == "bybit"
-        return []
+        return [{"symbol": symbol, "status": "NO_FRESH_DONCHIAN_EVENT"} for symbol in LIVE_SYMBOLS]
 
     monkeypatch.setattr(vike_api, "collect_once", collect)
     monkeypatch.setattr(vike_api, "scan_vike_candidates", scan)
