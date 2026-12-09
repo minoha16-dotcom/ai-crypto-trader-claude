@@ -24,7 +24,8 @@ def _patch_fast_stages(monkeypatch):
     monkeypatch.setattr(vike_api, "ensure_market_monitor_schema", lambda: None)
     monkeypatch.setattr(vike_api, "ensure_research_schema", lambda: None)
 
-    async def collect():
+    async def collect(provider=None):
+        assert provider == "bybit"
         return {"status": "OK", "source_exchange": "bybit_linear", "errors": 0,
                 "candles_inserted": 0, "funding_inserted": 8}
 
@@ -96,7 +97,8 @@ def test_retry_resumes_first_incomplete_stage_without_recollecting(monkeypatch, 
     collection_calls = {"count": 0}
     scan_calls = {"count": 0}
 
-    async def collect():
+    async def collect(provider=None):
+        assert provider == "bybit"
         collection_calls["count"] += 1
         return {"status": "OK", "source_exchange": "bybit_linear", "errors": 0}
 
@@ -129,7 +131,8 @@ def test_failed_market_gate_forces_fresh_collection_on_resume(monkeypatch, tmp_p
     cycle_id = _create_cycle()
     calls = {"collection": 0, "validation": 0}
 
-    async def collect():
+    async def collect(provider=None):
+        assert provider == "bybit"
         calls["collection"] += 1
         return {"status": "OK", "source_exchange": "bybit_linear", "errors": 0}
 
