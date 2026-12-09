@@ -343,7 +343,7 @@ async def _execute_cycle_stages(cycle_id):
 
     async def capture():
         candidates = await asyncio.wait_for(
-            scan_vike_candidates(collect=False), timeout=OPPORTUNITY_SCAN_TIMEOUT_SECONDS,
+            scan_vike_candidates(collect=False, provider=provider), timeout=OPPORTUNITY_SCAN_TIMEOUT_SECONDS,
         )
         valid = [x for x in candidates if x.get("event_source") == "DONCHIAN_20_CLOSED_15M"]
         events = await asyncio.to_thread(persist_candidates, valid)
