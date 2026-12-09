@@ -99,7 +99,6 @@ async def cycle():
     cycle_started = time.monotonic()
     stage = "lock_acquire"
     final_status = "failed"
-    lock_acquired = False
     try:
         with _cycle_guard() as acquired:
             if not acquired:
@@ -107,7 +106,6 @@ async def cycle():
                 raise HTTPException(
                     409, "A Vike research cycle is already in progress; retry on the next scheduled interval."
                 )
-            lock_acquired = True
             _log_cycle_stage(cycle_id, "lock_acquired", cycle_started)
 
             stage = "schema"
@@ -157,6 +155,13 @@ async def cycle():
                 "vike_cycle_failed cycle_id=%s stage=%s error_type=HTTPException status_code=%s",
                 cycle_id, stage, exc.status_code,
             )
+        raise
+    except asyncio.CancelledError:
+        final_status = "cancelled"
+        logger.warning(
+            "vike_cycle_cancelled cycle_id=%s stage=%s",
+            cycle_id, stage,
+        )
         raise
     except asyncio.TimeoutError:
         final_status = "timeout"
