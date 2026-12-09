@@ -41,7 +41,7 @@ PROVIDERS = {
     "bybit": {
         "exchange_id": "bybit_linear",
         "market_scope": "BYBIT_LINEAR_PERPETUAL",
-        "factory": ccxt.bybit,
+        "factory_name": "bybit",
         "config": {
             "enableRateLimit": True, "timeout": 20000,
             "options": {"defaultType": "swap", "defaultSubType": "linear"},
@@ -50,7 +50,7 @@ PROVIDERS = {
     "kucoin": {
         "exchange_id": "kucoin_futures",
         "market_scope": "KUCOIN_FUTURES_PERPETUAL",
-        "factory": ccxt.kucoinfutures,
+        "factory_name": "kucoinfutures",
         "config": {
             "enableRateLimit": True, "timeout": 20000,
             "options": {"defaultType": "swap"},
@@ -59,7 +59,7 @@ PROVIDERS = {
     "binance": {
         "exchange_id": "binance_usdm",
         "market_scope": "BINANCE_USDM_PERPETUAL",
-        "factory": ccxt.binanceusdm,
+        "factory_name": "binanceusdm",
         "config": {
             "enableRateLimit": True, "timeout": 20000,
             "options": {"defaultType": "future"},
@@ -99,7 +99,9 @@ def provider_identity(provider=None):
 
 def _new_exchange(provider):
     item = PROVIDERS[provider]
-    return item["factory"](dict(item["config"]))
+    # Resolve at call time so tests and controlled adapters can inject a client factory.
+    factory = getattr(ccxt, item["factory_name"])
+    return factory(dict(item["config"]))
 
 
 def _rate_limit_status(exc):
