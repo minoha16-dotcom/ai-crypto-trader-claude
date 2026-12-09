@@ -40,7 +40,7 @@ def test_only_fully_closed_candles_are_persisted(monkeypatch):
     monkeypatch.setattr(monitor, "_now_ms", lambda: now)
     monkeypatch.setattr(
         monitor, "_persist_candle",
-        lambda symbol, timeframe, candle, collected: persisted.append((timeframe, candle[0])) or 1,
+        lambda symbol, timeframe, candle, collected, exchange_id="binance_usdm": persisted.append((timeframe, candle[0])) or 1,
     )
     monkeypatch.setattr(monitor, "_persist_funding", lambda *args: 1)
     monkeypatch.setattr(monitor, "connect", lambda: _FakeConnection())
@@ -142,19 +142,18 @@ def test_ddos_protection_stops_collection_immediately_and_sets_process_cooldown(
 
     async def run():
         now = 1_800_000_000_000
-        monkeypatch.setattr(monitor, "_RATE_LIMIT_UNTIL_MONOTONIC", 0.0)
-        monkeypatch.setattr(monitor, "_RATE_LIMIT_REASON", None)
+        monkeypatch.setattr(monitor, "_RATE_LIMIT_COOLDOWNS", {})
         fake = LimitedExchange(now)
         with pytest.raises(monitor.BinanceMarketDataCooldown):
             await monitor.collect_once(
-                exchange=fake, symbols=monitor.SYMBOLS[:2],
+                exchange=fake, provider="bybit", symbols=monitor.SYMBOLS[:2],
                 timeframes=("15m", "1h", "4h"),
             )
         assert fake.ohlcv_calls == 1
         assert fake.funding_calls == 0
         with pytest.raises(monitor.BinanceMarketDataCooldown):
             await monitor.collect_once(
-                exchange=FakeExchange(now), symbols=monitor.SYMBOLS[:1],
+                exchange=FakeExchange(now), provider="bybit", symbols=monitor.SYMBOLS[:1],
                 timeframes=("15m",),
             )
 
@@ -168,15 +167,14 @@ def test_http_429_retry_after_is_respected(monkeypatch):
     class Client:
         last_response_headers = {"Retry-After": "125"}
 
-    monkeypatch.setattr(monitor, "_RATE_LIMIT_UNTIL_MONOTONIC", 0.0)
-    monkeypatch.setattr(monitor, "_RATE_LIMIT_REASON", None)
+    monkeypatch.setattr(monitor, "_RATE_LIMIT_COOLDOWNS", {})
     cooldown = monitor._activate_rate_limit_cooldown(Client(), TooManyRequests("429"))
     assert cooldown.retry_after_seconds >= 124
     with pytest.raises(monitor.BinanceMarketDataCooldown):
-        monitor._ensure_rate_limit_cooldown()
+        monitor._ensure_rate_limit_cooldown("binance_usdm")
 
 
-def test_non_rate_limit_errors_do_not_activate_binance_cooldown():
+def test_non_rate_limit_errors_do_not_activate_provider_cooldown():
     class NetworkError(Exception):
         pass
 
@@ -194,5 +192,27 @@ def test_binance_ip_ban_timestamp_extends_local_cooldown(monkeypatch):
     monkeypatch.setattr(monitor, "_RATE_LIMIT_UNTIL_MONOTONIC", 0.0)
     monkeypatch.setattr(monitor, "_RATE_LIMIT_REASON", None)
     monkeypatch.setattr(monitor.time, "time", lambda: 1000.0)
-    cooldown = monitor._activate_rate_limit_cooldown(Client(), DDoSProtection("banned"))
+    cooldown = monitor._activate_rate_limit_cooldown(Client(), DDoSProtection("banned"), "binance_usdm")
     assert cooldown.retry_after_seconds >= 999
+
+
+def test_provider_cooldowns_are_isolated():
+    class TooManyRequests(Exception):
+        status_code = 429
+
+    class Client:
+        last_response_headers = {}
+
+    monitor._RATE_LIMIT_COOLDOWNS.clear()
+    cooldown = monitor._activate_rate_limit_cooldown(Client(), TooManyRequests("429"), "bybit_linear")
+    assert cooldown.exchange_id == "bybit_linear"
+    monitor._ensure_rate_limit_cooldown("kucoin_futures")
+    with pytest.raises(monitor.MarketDataCooldown):
+        monitor._ensure_rate_limit_cooldown("bybit_linear")
+    monitor._RATE_LIMIT_COOLDOWNS.clear()
+
+
+def test_provider_identity_keeps_operational_and_historical_namespaces_distinct():
+    assert monitor.provider_identity("bybit") == ("bybit_linear", "BYBIT_LINEAR_PERPETUAL")
+    assert monitor.provider_identity("kucoin") == ("kucoin_futures", "KUCOIN_FUTURES_PERPETUAL")
+    assert monitor.provider_identity("binance") == ("binance_usdm", "BINANCE_USDM_PERPETUAL")
