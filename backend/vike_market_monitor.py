@@ -53,7 +53,7 @@ PROVIDERS = {
         "factory": ccxt.kucoinfutures,
         "config": {
             "enableRateLimit": True, "timeout": 20000,
-            "options": {"defaultType": "future"},
+            "options": {"defaultType": "swap"},
         },
     },
     "binance": {
