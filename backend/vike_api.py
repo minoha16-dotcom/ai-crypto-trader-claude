@@ -236,7 +236,7 @@ def _validate_market_data_coverage(source_exchange, symbols, collection_started_
         coverage[symbol] = item
     return {
         "passed": not blockers, "source_exchange": source_exchange,
-        "market_scope": provider_identity(DEFAULT_PROVIDER)[1],
+        "market_scope": {"bybit_linear": "BYBIT_LINEAR_PERPETUAL", "kucoin_futures": "KUCOIN_FUTURES_PERPETUAL"}.get(source_exchange, "UNKNOWN"),
         "symbols_required": list(symbols), "timeframes_required": list(TIMEFRAMES),
         "minimum_contiguous_closed_candles": MIN_CLOSED_CANDLES_PER_TIMEFRAME,
         "coverage": coverage, "blockers": blockers,
@@ -311,8 +311,12 @@ async def _execute_cycle_stages(cycle_id):
         stages["market_collection"] = {"status": "PENDING"}
         _update_cycle(cycle_id, stages=stages)
 
+    provider = {"bybit_linear": "bybit", "kucoin_futures": "kucoin"}.get(source_exchange)
+    if provider is None:
+        raise RuntimeError("UNSUPPORTED_OPERATIONAL_SOURCE")
     market = await _run_stage(
-        cycle_id, "market_collection", collect_once, MARKET_COLLECTION_TIMEOUT_SECONDS,
+        cycle_id, "market_collection", lambda: collect_once(provider=provider),
+        MARKET_COLLECTION_TIMEOUT_SECONDS,
     )
     if (
         market.get("source_exchange") != source_exchange
@@ -349,12 +353,10 @@ async def _execute_cycle_stages(cycle_id):
     await _run_stage(
         cycle_id, "simulation",
         lambda: asyncio.to_thread(simulate_pending_events, limit=1000),
-        SIMULATION_TIMEOUT_SECONDS,
     )
     await _run_stage(
         cycle_id, "labels",
         lambda: asyncio.to_thread(mature_labels, limit=2000),
-        LABEL_TIMEOUT_SECONDS,
     )
     await _run_stage(
         cycle_id, "acceptance",
@@ -495,7 +497,7 @@ async def cycle_status(cycle_id: str):
     state = _get_cycle(cycle_id)
     if state is None:
         raise HTTPException(404, "Vike cycle not found")
-    if state["status"] == "RUNNING":
+    if state["status"] in {"QUEUED", "RUNNING"}:
         task = _ACTIVE_CYCLE_TASKS.get(cycle_id)
         if task is None or task.done():
             _schedule_cycle_task(cycle_id)
