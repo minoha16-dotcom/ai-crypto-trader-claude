@@ -176,8 +176,9 @@ def test_market_coverage_requires_all_symbols_timeframes_and_current_funding(mon
             for timeframe in vike_market_monitor.TIMEFRAMES:
                 duration = vike_market_monitor.TIMEFRAME_MS[timeframe]
                 latest_open = (now // duration - 1) * duration
-                for offset in range(vike_api.MIN_CLOSED_CANDLES_PER_TIMEFRAME):
-                    opened = latest_open - (vike_api.MIN_CLOSED_CANDLES_PER_TIMEFRAME - 1 - offset) * duration
+                candle_count = vike_api.VALIDATION_CANDLE_LIMIT_BY_TIMEFRAME[timeframe]
+                for offset in range(candle_count):
+                    opened = latest_open - (candle_count - 1 - offset) * duration
                     db.execute(
                         "INSERT INTO vike_market_candles VALUES(?,?,?,?,?)",
                         ("bybit_linear", symbol, timeframe, opened, opened + duration - 1),
