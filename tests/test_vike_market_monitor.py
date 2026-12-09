@@ -219,3 +219,6 @@ def test_provider_identity_keeps_operational_and_historical_namespaces_distinct(
     assert monitor.provider_identity("bybit") == ("bybit_linear", "BYBIT_LINEAR_PERPETUAL")
     assert monitor.provider_identity("kucoin") == ("kucoin_futures", "KUCOIN_FUTURES_PERPETUAL")
     assert monitor.provider_identity("binance") == ("binance_usdm", "BINANCE_USDM_PERPETUAL")
+    assert monitor.PROVIDERS["bybit"]["config"]["options"]["defaultType"] == "swap"
+    assert monitor.PROVIDERS["bybit"]["config"]["options"]["defaultSubType"] == "linear"
+    assert monitor.PROVIDERS["kucoin"]["config"]["options"]["defaultType"] == "swap"
