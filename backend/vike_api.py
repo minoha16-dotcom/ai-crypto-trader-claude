@@ -477,7 +477,7 @@ async def cycle(x_vike_request_key: str = Header(default=None, alias="X-Vike-Req
     ensure_market_monitor_schema()
     ensure_research_schema()
     ensure_cycle_schema()
-    request_key = (x_vike_request_key or uuid.uuid4().hex).strip()
+    request_key = x_vike_request_key.strip() if isinstance(x_vike_request_key, str) else uuid.uuid4().hex
     if not request_key or len(request_key) > 128:
         raise HTTPException(400, "X-Vike-Request-Key must contain 1..128 characters")
     try:
