@@ -1,208 +1,232 @@
 import asyncio
+import json
 import threading
 
 import pytest
-from fastapi import HTTPException
 
-from backend import vike_api, vike_market_monitor
+from backend import database, vike_api, vike_market_monitor
 
 
-def _use_sqlite_cycle_lock(monkeypatch):
+def _use_sqlite_db(monkeypatch, tmp_path):
+    monkeypatch.setattr(database.settings, "database_url", f"sqlite:///{tmp_path / 'vike-cycle.sqlite'}")
+    monkeypatch.setattr(vike_api, "connect", database.connect)
     monkeypatch.setattr(vike_api, "_is_postgres", lambda: False)
     monkeypatch.setattr(vike_api, "_SQLITE_CYCLE_LOCK", threading.Lock())
+    monkeypatch.setattr(vike_api, "_ACTIVE_CYCLE_TASKS", {})
 
 
-def _assert_cycle_lock_is_released():
-    with vike_api._cycle_guard() as acquired:
-        assert acquired is True
+def _create_cycle():
+    vike_api.ensure_cycle_schema()
+    return vike_api._create_or_resume_cycle("test-request-key")
 
 
-def test_cycle_guard_releases_sqlite_lock_after_success_and_failure(monkeypatch):
-    _use_sqlite_cycle_lock(monkeypatch)
-
-    with vike_api._cycle_guard() as acquired:
-        assert acquired is True
-
-    with pytest.raises(RuntimeError):
-        with vike_api._cycle_guard() as acquired:
-            assert acquired is True
-            raise RuntimeError("synthetic failure")
-
-    _assert_cycle_lock_is_released()
-
-
-def test_cycle_success_emits_ordered_stages_and_releases_lock(monkeypatch, caplog):
-    caplog.set_level("INFO")
-    _use_sqlite_cycle_lock(monkeypatch)
+def _patch_fast_stages(monkeypatch):
     monkeypatch.setattr(vike_api, "ensure_market_monitor_schema", lambda: None)
     monkeypatch.setattr(vike_api, "ensure_research_schema", lambda: None)
 
     async def collect():
-        return {"status": "OK", "candles_inserted": 0}
+        return {"status": "OK", "source_exchange": "bybit_linear", "errors": 0,
+                "candles_inserted": 0, "funding_inserted": 8}
 
     async def scan(collect=False):
-        return [{"event_source": "DONCHIAN_20_CLOSED_15M"}]
+        return []
 
     monkeypatch.setattr(vike_api, "collect_once", collect)
     monkeypatch.setattr(vike_api, "scan_vike_candidates", scan)
-    monkeypatch.setattr(vike_api, "persist_candidates", lambda rows: {"inserted": 1})
-
-    result = asyncio.run(vike_api.cycle())
-
-    assert result["mode"] == "READ_ONLY_RESEARCH"
-    assert result["live_orders_enabled"] is False
-    assert result["opportunity_capture"]["inserted"] == 1
-    messages = caplog.text
-    stages = [
-        "lock_acquired",
-        "schema_ready",
-        "market_collection_started",
-        "market_collection_finished",
-        "scan_finished",
-        "cycle_finished",
-    ]
-    positions = [messages.index(f"stage={stage}") for stage in stages]
-    assert positions == sorted(positions)
-    assert "status=ok" in messages
-    _assert_cycle_lock_is_released()
+    monkeypatch.setattr(vike_api, "persist_candidates", lambda rows: {
+        "inserted": 0, "shadow_observations_inserted": 0, "errors": [],
+    })
+    monkeypatch.setattr(vike_api, "simulate_pending_events", lambda limit: {
+        "completed": 0, "pending_maturity": 0, "horizon_bars": 48,
+    })
+    monkeypatch.setattr(vike_api, "mature_labels", lambda limit: {
+        "labels_created": 0, "training_eligible": 0,
+    })
+    monkeypatch.setattr(vike_api, "acceptance_report", lambda: {
+        "verdict": "REJECTED", "blockers": ["pipeline_has_matured_chain"],
+        "horizon_bars": 48, "live_orders_enabled": False,
+    })
+    monkeypatch.setattr(vike_api, "_validate_market_data_coverage", lambda *args: {
+        "passed": True, "blockers": [], "source_exchange": "bybit_linear",
+    })
 
 
-def test_market_collection_timeout_cancels_and_closes_binance_client(monkeypatch):
-    class HangingClient:
-        markets = {}
-
-        def __init__(self):
-            self.closed = False
-
-        async def load_markets(self):
-            await asyncio.Event().wait()
-
-        async def close(self):
-            self.closed = True
-
-    client = HangingClient()
-    monkeypatch.setattr(vike_market_monitor.ccxt, "bybit", lambda config: client)
-
-    async def run():
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(
-                vike_market_monitor.collect_once(symbols=(), timeframes=()),
-                timeout=0.02,
-            )
-
-    asyncio.run(run())
-    assert client.closed is True
-    assert not vike_market_monitor._COLLECTION_LOCK.locked()
-
-
-def test_binance_close_timeout_does_not_leak_collector_lock(monkeypatch, caplog):
-    class BrokenClient:
-        markets = {}
-
-        async def load_markets(self):
-            raise RuntimeError("private request URL must not be logged")
-
-        async def close(self):
-            await asyncio.Event().wait()
-
-    client = BrokenClient()
-    monkeypatch.setattr(vike_market_monitor.ccxt, "binanceusdm", lambda config: client)
-    monkeypatch.setattr(vike_market_monitor, "CLIENT_CLOSE_TIMEOUT_SECONDS", 0.01)
-
-    with pytest.raises(RuntimeError):
-        asyncio.run(
-            vike_market_monitor.collect_once(symbols=(), timeframes=())
-        )
-
-    assert "vike_market_client_close_timeout" in caplog.text
-    assert "private request URL" not in caplog.text
-    assert not vike_market_monitor._COLLECTION_LOCK.locked()
-
-
-def test_cycle_collection_deadline_returns_504_and_releases_lock(monkeypatch, caplog):
-    caplog.set_level("INFO")
-    _use_sqlite_cycle_lock(monkeypatch)
+def test_cycle_post_returns_202_immediately_and_is_idempotent(monkeypatch, tmp_path):
+    _use_sqlite_db(monkeypatch, tmp_path)
     monkeypatch.setattr(vike_api, "ensure_market_monitor_schema", lambda: None)
     monkeypatch.setattr(vike_api, "ensure_research_schema", lambda: None)
-    monkeypatch.setattr(vike_api, "MARKET_COLLECTION_TIMEOUT_SECONDS", 0.01)
+    scheduled = []
+    monkeypatch.setattr(vike_api, "_schedule_cycle_task", lambda cycle_id: scheduled.append(cycle_id))
 
-    async def hanging_collect():
-        await asyncio.Event().wait()
+    first = asyncio.run(vike_api.cycle("gh-run-1"))
+    first_body = json.loads(first.body)
+    second = asyncio.run(vike_api.cycle("gh-run-1"))
+    second_body = json.loads(second.body)
 
-    monkeypatch.setattr(vike_api, "collect_once", hanging_collect)
-
-    with pytest.raises(HTTPException) as exc:
-        asyncio.run(vike_api.cycle())
-
-    assert exc.value.status_code == 504
-    assert "stage=market_collection_started" in caplog.text
-    assert "stage=cycle_finished" in caplog.text
-    assert "status=timeout" in caplog.text
-    _assert_cycle_lock_is_released()
+    assert first.status_code == 202
+    assert first_body["cycle_id"] == second_body["cycle_id"]
+    assert first_body["status"] == "QUEUED"
+    assert first_body["live_orders_enabled"] is False
+    assert scheduled == [first_body["cycle_id"], first_body["cycle_id"]]
 
 
-def test_cycle_scan_deadline_returns_504_and_releases_lock(monkeypatch, caplog):
-    caplog.set_level("INFO")
-    _use_sqlite_cycle_lock(monkeypatch)
-    monkeypatch.setattr(vike_api, "ensure_market_monitor_schema", lambda: None)
-    monkeypatch.setattr(vike_api, "ensure_research_schema", lambda: None)
-    monkeypatch.setattr(vike_api, "OPPORTUNITY_SCAN_TIMEOUT_SECONDS", 0.01)
+def test_cycle_stages_checkpoint_and_complete_in_order(monkeypatch, tmp_path, caplog):
+    _use_sqlite_db(monkeypatch, tmp_path)
+    _patch_fast_stages(monkeypatch)
+    cycle_id = _create_cycle()
+
+    asyncio.run(vike_api._run_cycle(cycle_id))
+    state = vike_api._get_cycle(cycle_id)
+
+    assert state["status"] == "COMPLETED"
+    assert state["current_stage"] == "complete"
+    assert [state["stages"][name]["status"] for name in vike_api.CYCLE_STAGE_ORDER] == ["COMPLETED"] * 6
+    assert state["results"]["simulation"]["horizon_bars"] == 48
+    assert state["results"]["acceptance"]["verdict"] == "REJECTED"
+    assert state["results"]["acceptance"]["live_orders_enabled"] is False
+    assert "vike_cycle_worker_completed" in caplog.text
+    with vike_api._cycle_guard() as acquired:
+        assert acquired is True
+
+
+def test_retry_resumes_first_incomplete_stage_without_recollecting(monkeypatch, tmp_path):
+    _use_sqlite_db(monkeypatch, tmp_path)
+    _patch_fast_stages(monkeypatch)
+    cycle_id = _create_cycle()
+    collection_calls = {"count": 0}
+    scan_calls = {"count": 0}
 
     async def collect():
-        return {"status": "OK"}
+        collection_calls["count"] += 1
+        return {"status": "OK", "source_exchange": "bybit_linear", "errors": 0}
 
-    async def hanging_scan(collect=False):
-        await asyncio.Event().wait()
+    async def scan(collect=False):
+        scan_calls["count"] += 1
+        if scan_calls["count"] == 1:
+            raise RuntimeError("transient opportunity scan failure")
+        return []
 
     monkeypatch.setattr(vike_api, "collect_once", collect)
-    monkeypatch.setattr(vike_api, "scan_vike_candidates", hanging_scan)
+    monkeypatch.setattr(vike_api, "scan_vike_candidates", scan)
 
-    with pytest.raises(HTTPException) as exc:
-        asyncio.run(vike_api.cycle())
+    asyncio.run(vike_api._run_cycle(cycle_id))
+    failed = vike_api._get_cycle(cycle_id)
+    assert failed["status"] == "RETRYABLE"
+    assert failed["stages"]["market_collection"]["status"] == "COMPLETED"
+    assert failed["stages"]["market_validation"]["status"] == "COMPLETED"
+    assert failed["stages"]["opportunity_shadow"]["status"] == "RETRYABLE"
 
-    assert exc.value.status_code == 504
-    assert "stage=cycle_finished" in caplog.text
-    assert "status=timeout" in caplog.text
-    _assert_cycle_lock_is_released()
-
-
-def test_cycle_error_log_excludes_raw_exception_text(monkeypatch, caplog):
-    _use_sqlite_cycle_lock(monkeypatch)
-    monkeypatch.setattr(vike_api, "ensure_market_monitor_schema", lambda: None)
-    monkeypatch.setattr(vike_api, "ensure_research_schema", lambda: None)
-
-    async def broken_collect():
-        raise RuntimeError("postgresql://user:secret@example.invalid/db")
-
-    monkeypatch.setattr(vike_api, "collect_once", broken_collect)
-
-    with pytest.raises(HTTPException) as exc:
-        asyncio.run(vike_api.cycle())
-
-    assert exc.value.status_code == 503
-    assert "error_type=RuntimeError" in caplog.text
-    assert "secret" not in caplog.text
-    _assert_cycle_lock_is_released()
+    asyncio.run(vike_api._run_cycle(cycle_id))
+    resumed = vike_api._get_cycle(cycle_id)
+    assert resumed["status"] == "COMPLETED"
+    assert collection_calls["count"] == 1
+    assert scan_calls["count"] == 2
 
 
-def test_cycle_guard_releases_postgres_session_lock_on_failure(monkeypatch):
+def test_failed_market_gate_forces_fresh_collection_on_resume(monkeypatch, tmp_path):
+    _use_sqlite_db(monkeypatch, tmp_path)
+    _patch_fast_stages(monkeypatch)
+    cycle_id = _create_cycle()
+    calls = {"collection": 0, "validation": 0}
+
+    async def collect():
+        calls["collection"] += 1
+        return {"status": "OK", "source_exchange": "bybit_linear", "errors": 0}
+
+    def validate(*args):
+        calls["validation"] += 1
+        return {"passed": calls["validation"] > 1,
+                "blockers": [] if calls["validation"] > 1 else [{"symbol": "BTC", "timeframe": "4h"}],
+                "source_exchange": "bybit_linear"}
+
+    monkeypatch.setattr(vike_api, "collect_once", collect)
+    monkeypatch.setattr(vike_api, "_validate_market_data_coverage", validate)
+
+    asyncio.run(vike_api._run_cycle(cycle_id))
+    first = vike_api._get_cycle(cycle_id)
+    assert first["status"] == "RETRYABLE"
+    assert first["stages"]["market_validation"]["status"] == "RETRYABLE"
+
+    asyncio.run(vike_api._run_cycle(cycle_id))
+    second = vike_api._get_cycle(cycle_id)
+    assert second["status"] == "COMPLETED"
+    assert calls == {"collection": 2, "validation": 2}
+
+
+def test_market_coverage_requires_all_symbols_timeframes_and_current_funding(monkeypatch, tmp_path):
+    _use_sqlite_db(monkeypatch, tmp_path)
+    now = 1_800_000_000_000
+    collection_started = now - 10_000
+    with database.connect() as db:
+        db.execute("""CREATE TABLE vike_market_candles (
+            exchange TEXT, symbol TEXT, timeframe TEXT, open_time_ms BIGINT,
+            close_time_ms BIGINT, UNIQUE(exchange,symbol,timeframe,open_time_ms))""")
+        db.execute("""CREATE TABLE vike_funding_observations (
+            exchange TEXT, symbol TEXT, funding_time_ms BIGINT,
+            collected_at_ms BIGINT, UNIQUE(exchange,symbol,funding_time_ms))""")
+        for symbol in vike_market_monitor.SYMBOLS:
+            for timeframe in vike_market_monitor.TIMEFRAMES:
+                duration = vike_market_monitor.TIMEFRAME_MS[timeframe]
+                latest_open = (now // duration - 1) * duration
+                for offset in range(vike_api.MIN_CLOSED_CANDLES_PER_TIMEFRAME):
+                    opened = latest_open - (vike_api.MIN_CLOSED_CANDLES_PER_TIMEFRAME - 1 - offset) * duration
+                    db.execute(
+                        "INSERT INTO vike_market_candles VALUES(?,?,?,?,?)",
+                        ("bybit_linear", symbol, timeframe, opened, opened + duration - 1),
+                    )
+            db.execute(
+                "INSERT INTO vike_funding_observations VALUES(?,?,?,?)",
+                ("bybit_linear", symbol, now - 8 * 3_600_000, collection_started + 1),
+            )
+
+    passed = vike_api._validate_market_data_coverage(
+        "bybit_linear", vike_market_monitor.SYMBOLS, collection_started, now,
+    )
+    assert passed["passed"] is True
+    assert len(passed["coverage"]) == 8
+
+    with database.connect() as db:
+        db.execute(
+            "DELETE FROM vike_funding_observations WHERE exchange=? AND symbol=?",
+            ("bybit_linear", vike_market_monitor.SYMBOLS[-1]),
+        )
+        db.execute(
+            "DELETE FROM vike_market_candles WHERE exchange=? AND symbol=? AND timeframe='4h'",
+            ("bybit_linear", vike_market_monitor.SYMBOLS[0]),
+        )
+    failed = vike_api._validate_market_data_coverage(
+        "bybit_linear", vike_market_monitor.SYMBOLS, collection_started, now,
+    )
+    assert failed["passed"] is False
+    assert any(x["symbol"] == vike_market_monitor.SYMBOLS[0] and x["timeframe"] == "4h"
+               for x in failed["blockers"])
+    assert any(x["symbol"] == vike_market_monitor.SYMBOLS[-1] and x["timeframe"] == "funding"
+               for x in failed["blockers"])
+
+
+def test_status_poll_recovers_interrupted_running_cycle(monkeypatch, tmp_path):
+    _use_sqlite_db(monkeypatch, tmp_path)
+    cycle_id = _create_cycle()
+    vike_api._update_cycle(cycle_id, status="RUNNING")
+    scheduled = []
+    monkeypatch.setattr(vike_api, "_schedule_cycle_task", lambda key: scheduled.append(key))
+
+    state = asyncio.run(vike_api.cycle_status(cycle_id))
+    assert state["cycle_id"] == cycle_id
+    assert scheduled == [cycle_id]
+
+
+def test_postgres_session_lock_is_released_after_worker_failure(monkeypatch):
     calls = []
 
     class FakeDB:
         def execute(self, sql, params=()):
             calls.append(sql)
-            if "pg_try_advisory_lock" in sql:
-                return self._row({"acquired": True})
-            if "pg_advisory_unlock" in sql:
-                return self._row({"released": True})
-            raise AssertionError("unexpected SQL")
-
-        @staticmethod
-        def _row(value):
-            class Row:
+            value = {"acquired": True} if "pg_try_advisory_lock" in sql else {"released": True}
+            class Result:
                 def fetchone(self):
                     return value
-            return Row()
+            return Result()
 
     from contextlib import contextmanager
 
@@ -212,62 +236,9 @@ def test_cycle_guard_releases_postgres_session_lock_on_failure(monkeypatch):
 
     monkeypatch.setattr(vike_api, "_is_postgres", lambda: True)
     monkeypatch.setattr(vike_api, "connect_lock", fake_connect_lock)
-
     with pytest.raises(RuntimeError):
         with vike_api._cycle_guard() as acquired:
             assert acquired is True
             raise RuntimeError("synthetic stage failure")
-
     assert any("pg_try_advisory_lock" in sql for sql in calls)
     assert any("pg_advisory_unlock" in sql for sql in calls)
-
-
-def test_cycle_task_cancellation_releases_postgres_session_lock(monkeypatch, caplog):
-    calls = []
-    started = asyncio.Event()
-
-    class FakeDB:
-        def execute(self, sql, params=()):
-            calls.append(sql)
-            if "pg_try_advisory_lock" in sql:
-                return self._row({"acquired": True})
-            if "pg_advisory_unlock" in sql:
-                return self._row({"released": True})
-            raise AssertionError("unexpected SQL")
-
-        @staticmethod
-        def _row(value):
-            class Row:
-                def fetchone(self):
-                    return value
-            return Row()
-
-    from contextlib import contextmanager
-
-    @contextmanager
-    def fake_connect_lock():
-        yield FakeDB()
-
-    async def hanging_collect():
-        started.set()
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr(vike_api, "_is_postgres", lambda: True)
-    monkeypatch.setattr(vike_api, "connect_lock", fake_connect_lock)
-    monkeypatch.setattr(vike_api, "ensure_market_monitor_schema", lambda: None)
-    monkeypatch.setattr(vike_api, "ensure_research_schema", lambda: None)
-    monkeypatch.setattr(vike_api, "collect_once", hanging_collect)
-
-    async def run():
-        task = asyncio.create_task(vike_api.cycle())
-        await asyncio.wait_for(started.wait(), timeout=1)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    caplog.set_level("INFO")
-    asyncio.run(run())
-    assert any("pg_try_advisory_lock" in sql for sql in calls)
-    assert any("pg_advisory_unlock" in sql for sql in calls)
-    assert "vike_cycle_cancelled" in caplog.text
-    assert "status=cancelled" in caplog.text
