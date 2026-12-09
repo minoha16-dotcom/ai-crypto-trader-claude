@@ -1,6 +1,10 @@
 """Authenticated Vike research API: monitor, event capture, paper sim, labels."""
+import asyncio
 from contextlib import contextmanager
+import logging
 import threading
+import time
+import uuid
 
 from fastapi import APIRouter, HTTPException
 
@@ -17,6 +21,22 @@ router = APIRouter(prefix="/api/vike/research", tags=["vike-research"])
 # Dedicated namespace: never reuse the paper-trading transaction lock.
 _VIKE_CYCLE_ADVISORY_LOCK_KEY = 721904222
 _SQLITE_CYCLE_LOCK = threading.Lock()
+logger = logging.getLogger("ai_crypto_trader.vike_research")
+MARKET_COLLECTION_TIMEOUT_SECONDS = 180
+OPPORTUNITY_SCAN_TIMEOUT_SECONDS = 90
+
+
+def _log_cycle_stage(cycle_id, stage, started_at, **safe_fields):
+    """Emit structured, credential-free cycle telemetry."""
+    elapsed_ms = int((time.monotonic() - started_at) * 1000)
+    fields = " ".join(
+        f"{key}={value}" for key, value in sorted(safe_fields.items())
+        if key in {"status", "error_type", "timeout_seconds"}
+    )
+    logger.info(
+        "vike_cycle_stage stage=%s cycle_id=%s elapsed_ms=%s%s",
+        stage, cycle_id, elapsed_ms, f" {fields}" if fields else "",
+    )
 
 
 @contextmanager
@@ -75,21 +95,46 @@ def status():
 @router.post("/cycle")
 async def cycle():
     """Run one bounded public-data cycle and capture fresh Donchian events."""
+    cycle_id = uuid.uuid4().hex[:12]
+    cycle_started = time.monotonic()
+    stage = "lock_acquire"
+    final_status = "failed"
     try:
         with _cycle_guard() as acquired:
             if not acquired:
+                final_status = "conflict"
                 raise HTTPException(
                     409, "A Vike research cycle is already in progress; retry on the next scheduled interval."
                 )
+            _log_cycle_stage(cycle_id, "lock_acquired", cycle_started)
+
+            stage = "schema"
             ensure_market_monitor_schema()
             ensure_research_schema()
-            market = await collect_once()
-            candidates = await scan_vike_candidates(collect=False)
+            _log_cycle_stage(cycle_id, "schema_ready", cycle_started)
+
+            stage = "market_collection"
+            _log_cycle_stage(
+                cycle_id, "market_collection_started", cycle_started,
+                timeout_seconds=MARKET_COLLECTION_TIMEOUT_SECONDS,
+            )
+            market = await asyncio.wait_for(
+                collect_once(), timeout=MARKET_COLLECTION_TIMEOUT_SECONDS
+            )
+            _log_cycle_stage(cycle_id, "market_collection_finished", cycle_started)
+
+            stage = "opportunity_scan"
+            candidates = await asyncio.wait_for(
+                scan_vike_candidates(collect=False),
+                timeout=OPPORTUNITY_SCAN_TIMEOUT_SECONDS,
+            )
+            _log_cycle_stage(cycle_id, "scan_finished", cycle_started)
+
             events = persist_candidates([
                 item for item in candidates
                 if item.get("event_source") == "DONCHIAN_20_CLOSED_15M"
             ])
-            return {
+            result = {
                 "market_monitor": market,
                 "opportunity_capture": {
                     "candidate_count": sum(1 for x in candidates if x.get("event_source")),
@@ -98,10 +143,47 @@ async def cycle():
                 "mode": "READ_ONLY_RESEARCH",
                 "live_orders_enabled": False,
             }
-    except HTTPException:
+        # The context manager has exited here, so the session lock is released
+        # before cycle_finished is emitted or the HTTP response is returned.
+        final_status = "ok"
+        return result
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            final_status = "conflict"
+        else:
+            logger.error(
+                "vike_cycle_failed cycle_id=%s stage=%s error_type=HTTPException status_code=%s",
+                cycle_id, stage, exc.status_code,
+            )
         raise
-    except Exception:
-        raise HTTPException(503, "Vike research cycle failed; inspect sanitized server logs")
+    except asyncio.CancelledError:
+        final_status = "cancelled"
+        logger.warning(
+            "vike_cycle_cancelled cycle_id=%s stage=%s",
+            cycle_id, stage,
+        )
+        raise
+    except asyncio.TimeoutError:
+        final_status = "timeout"
+        logger.error(
+            "vike_cycle_failed cycle_id=%s stage=%s error_type=TimeoutError",
+            cycle_id, stage,
+        )
+        raise HTTPException(
+            504, "Vike research cycle exceeded its configured stage deadline"
+        )
+    except Exception as exc:
+        logger.error(
+            "vike_cycle_failed cycle_id=%s stage=%s error_type=%s",
+            cycle_id, stage, type(exc).__name__,
+        )
+        raise HTTPException(
+            503, "Vike research cycle failed; inspect sanitized server logs"
+        )
+    finally:
+        _log_cycle_stage(
+            cycle_id, "cycle_finished", cycle_started, status=final_status
+        )
 
 
 @router.post("/simulate")
