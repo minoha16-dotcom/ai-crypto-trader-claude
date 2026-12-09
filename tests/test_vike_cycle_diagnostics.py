@@ -166,7 +166,7 @@ def test_market_coverage_requires_all_symbols_timeframes_and_current_funding(mon
             close_time_ms BIGINT, UNIQUE(exchange,symbol,timeframe,open_time_ms))""")
         db.execute("""CREATE TABLE vike_funding_observations (
             exchange TEXT, symbol TEXT, funding_time_ms BIGINT,
-            collected_at_ms BIGINT, UNIQUE(exchange,symbol,funding_time_ms))""")
+            collected_at_ms BIGINT, funding_rate DOUBLE PRECISION, UNIQUE(exchange,symbol,funding_time_ms))""")
         for symbol in vike_market_monitor.SYMBOLS:
             for timeframe in vike_market_monitor.TIMEFRAMES:
                 duration = vike_market_monitor.TIMEFRAME_MS[timeframe]
@@ -178,8 +178,8 @@ def test_market_coverage_requires_all_symbols_timeframes_and_current_funding(mon
                         ("bybit_linear", symbol, timeframe, opened, opened + duration - 1),
                     )
             db.execute(
-                "INSERT INTO vike_funding_observations VALUES(?,?,?,?)",
-                ("bybit_linear", symbol, now - 8 * 3_600_000, collection_started + 1),
+                "INSERT INTO vike_funding_observations VALUES(?,?,?,?,?)",
+                ("bybit_linear", symbol, now - 8 * 3_600_000, collection_started + 1, 0.0001),
             )
 
     passed = vike_api._validate_market_data_coverage(
