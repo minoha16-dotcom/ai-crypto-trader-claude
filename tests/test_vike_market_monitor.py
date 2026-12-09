@@ -226,3 +226,99 @@ def test_provider_identity_keeps_operational_and_historical_namespaces_distinct(
 def test_binance_remains_historical_and_cannot_be_selected_for_collection():
     with pytest.raises(ValueError, match="provider must be bybit or kucoin"):
         asyncio.run(monitor.collect_once(provider="binance", symbols=(), timeframes=()))
+
+
+
+def test_funding_timestamp_seconds_are_normalized_to_milliseconds(monkeypatch):
+    calls = []
+
+    class DB(_FakeDB):
+        def execute(self, sql, params=()):
+            calls.append((sql, params))
+            return _FakeCursor()
+
+    class Connection:
+        def __enter__(self):
+            return DB()
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(monitor, "connect", Connection)
+    assert monitor._persist_funding(
+        "BTC/USDT:USDT",
+        {"timestamp": 1_800_000_000, "fundingRate": "0.0001", "markPrice": "100"},
+        1_800_000_001_000,
+        exchange_id="bybit_linear",
+    ) == 1
+    assert calls[0][1] == (
+        "bybit_linear", "BTC/USDT:USDT", 1_800_000_000_000,
+        0.0001, 100.0, 1_800_000_001_000,
+    )
+
+
+def test_funding_timestamp_milliseconds_are_preserved_and_preferred(monkeypatch):
+    calls = []
+
+    class DB(_FakeDB):
+        def execute(self, sql, params=()):
+            calls.append(params)
+            return _FakeCursor()
+
+    class Connection:
+        def __enter__(self):
+            return DB()
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(monitor, "connect", Connection)
+    assert monitor._persist_funding(
+        "BTC/USDT:USDT",
+        {"fundingTimestamp": 1_800_000_000_000, "timestamp": 1_700_000_000_000,
+         "fundingRate": 0.0002},
+        1_800_000_001_000,
+        exchange_id="kucoin_futures",
+    ) == 1
+    assert calls[0][2] == 1_800_000_000_000
+    assert calls[0][0] == "kucoin_futures"
+
+
+@pytest.mark.parametrize("funding", [
+    {"timestamp": None, "fundingRate": 0.0001},
+    {"timestamp": "not-a-time", "fundingRate": 0.0001},
+    {"timestamp": 1_800_000_000_000, "fundingRate": float("nan")},
+    {"timestamp": 1_800_000_000_000, "fundingRate": "bad"},
+])
+def test_invalid_funding_observations_are_not_persisted(monkeypatch, funding):
+    def forbidden_connect():
+        raise AssertionError("invalid funding row must not reach persistence")
+
+    monkeypatch.setattr(monitor, "connect", forbidden_connect)
+    assert monitor._persist_funding(
+        "BTC/USDT:USDT", funding, 1_800_000_001_000, "bybit_linear"
+    ) == 0
+
+
+def test_bybit_failure_does_not_silently_switch_to_kucoin(monkeypatch):
+    selected = []
+
+    class FailingExchange:
+        markets = {}
+        has = {}
+
+        async def load_markets(self):
+            raise RuntimeError("simulated Bybit outage")
+
+        async def close(self):
+            return None
+
+    def factory(provider):
+        selected.append(provider)
+        return FailingExchange()
+
+    monkeypatch.setattr(monitor, "_RATE_LIMIT_COOLDOWNS", {})
+    monkeypatch.setattr(monitor, "_new_exchange", factory)
+    with pytest.raises(RuntimeError, match="simulated Bybit outage"):
+        asyncio.run(monitor.collect_once(
+            symbols=monitor.SYMBOLS[:1], timeframes=("15m",), provider="bybit"
+        ))
+    assert selected == ["bybit"]

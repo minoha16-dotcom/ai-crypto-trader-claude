@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import math
 import os
 import re
 import time
@@ -302,22 +303,47 @@ def _persist_candle(symbol, timeframe, candle, collected_at_ms, exchange_id="bin
         return 0
 
 
+def _funding_timestamp_ms(funding):
+    """Normalize CCXT funding timestamps to epoch milliseconds."""
+    raw = funding.get("fundingTimestamp")
+    if raw is None:
+        raw = funding.get("timestamp")
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if value <= 0:
+        return None
+    # CCXT normally exposes milliseconds; accept second-based adapters too.
+    return value * 1000 if value < 100_000_000_000 else value
+
+
 def _persist_funding(symbol, funding, collected_at_ms, exchange_id="binance_usdm"):
-    funding_time = funding.get("fundingTimestamp") or funding.get("timestamp")
+    funding_time = _funding_timestamp_ms(funding)
     rate = funding.get("fundingRate")
     if funding_time is None or rate is None:
         return 0
-    info = funding.get("info") or {}
-    mark = funding.get("markPrice")
-    if mark is None:
-        mark = info.get("markPrice")
+    try:
+        rate = float(rate)
+        if not math.isfinite(rate):
+            return 0
+        info = funding.get("info") or {}
+        mark = funding.get("markPrice")
+        if mark is None:
+            mark = info.get("markPrice")
+        mark = float(mark) if mark is not None else None
+        if mark is not None and (not math.isfinite(mark) or mark <= 0):
+            mark = None
+    except (TypeError, ValueError, OverflowError):
+        return 0
     with connect() as db:
         cursor = db.execute(
             """INSERT INTO vike_funding_observations
             (exchange,symbol,funding_time_ms,funding_rate,mark_price,collected_at_ms)
             VALUES(?,?,?,?,?,?) ON CONFLICT(exchange,symbol,funding_time_ms) DO NOTHING""",
-            (exchange_id, symbol, int(funding_time), float(rate),
-             float(mark) if mark is not None else None, int(collected_at_ms)),
+            (exchange_id, symbol, funding_time, rate, mark, int(collected_at_ms)),
         )
         return max(0, cursor.rowcount)
 
