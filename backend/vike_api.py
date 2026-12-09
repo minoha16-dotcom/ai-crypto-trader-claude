@@ -1,15 +1,21 @@
-"""Authenticated Vike research API: monitor, event capture, paper sim, labels."""
+"""Authenticated durable Vike research-cycle orchestration."""
 import asyncio
 from contextlib import contextmanager
+import json
 import logging
+import math
 import threading
 import time
 import uuid
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
+from fastapi.responses import JSONResponse
 
-from .database import connect_lock, _is_postgres
-from .vike_market_monitor import collect_once, ensure_market_monitor_schema
+from .database import connect, connect_lock, _is_postgres
+from .vike_market_monitor import (
+    DEFAULT_PROVIDER, SYMBOLS, TIMEFRAMES, TIMEFRAME_MS,
+    collect_once, ensure_market_monitor_schema, provider_identity,
+)
 from .vike_research import (
     acceptance_report, ensure_research_schema, mature_labels, persist_candidates,
     research_status, simulate_pending_events,
@@ -17,17 +23,28 @@ from .vike_research import (
 from .vike_live import scan_vike_candidates
 
 router = APIRouter(prefix="/api/vike/research", tags=["vike-research"])
-
-# Dedicated namespace: never reuse the paper-trading transaction lock.
 _VIKE_CYCLE_ADVISORY_LOCK_KEY = 721904222
 _SQLITE_CYCLE_LOCK = threading.Lock()
+_ACTIVE_CYCLE_TASKS = {}
 logger = logging.getLogger("ai_crypto_trader.vike_research")
 MARKET_COLLECTION_TIMEOUT_SECONDS = 180
 OPPORTUNITY_SCAN_TIMEOUT_SECONDS = 90
+FUNDING_MAX_AGE_MS = 24 * 60 * 60 * 1000
+MIN_CLOSED_CANDLES_BY_TIMEFRAME = {"15m": 55, "1h": 5, "4h": 5}
+VALIDATION_CANDLE_LIMIT_BY_TIMEFRAME = {"15m": 160, "1h": 80, "4h": 80}
+CYCLE_STAGE_ORDER = (
+    "market_collection", "market_validation", "opportunity_shadow",
+    "simulation", "labels", "acceptance",
+)
+
+
+class MarketDataCoverageError(RuntimeError):
+    def __init__(self, report):
+        self.report = report
+        super().__init__("Vike market-data coverage gate rejected the source snapshot")
 
 
 def _log_cycle_stage(cycle_id, stage, started_at, **safe_fields):
-    """Emit structured, credential-free cycle telemetry."""
     elapsed_ms = int((time.monotonic() - started_at) * 1000)
     fields = " ".join(
         f"{key}={value}" for key, value in sorted(safe_fields.items())
@@ -39,14 +56,23 @@ def _log_cycle_stage(cycle_id, stage, started_at, **safe_fields):
     )
 
 
+def ensure_cycle_schema():
+    """Add a durable checkpoint record for each bounded research cycle."""
+    with connect() as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS vike_research_cycles (
+            cycle_id TEXT PRIMARY KEY, request_key TEXT NOT NULL UNIQUE,
+            status TEXT NOT NULL, current_stage TEXT NOT NULL,
+            source_exchange TEXT NOT NULL, market_scope TEXT NOT NULL,
+            stage_state_json TEXT NOT NULL, result_json TEXT NOT NULL,
+            error_type TEXT, created_at_ms BIGINT NOT NULL,
+            updated_at_ms BIGINT NOT NULL, started_at_ms BIGINT,
+            finished_at_ms BIGINT
+        )""")
+
+
 @contextmanager
 def _cycle_guard():
-    """Hold a PostgreSQL session advisory lock for the complete research cycle.
-
-    The lock uses a dedicated direct/session-pooled connection. Transaction
-    poolers (Supavisor port 6543) are rejected by connect_lock because they can
-    return a backend with a session lock to the pool after the client closes.
-    """
+    """Hold a session advisory lock across all async stage work."""
     if _is_postgres():
         with connect_lock() as db:
             row = db.execute(
@@ -64,9 +90,7 @@ def _cycle_guard():
                     ).fetchone()
                     if not bool(released["released"]):
                         raise RuntimeError("Vike research advisory lock was not released")
-
         return
-
     acquired = _SQLITE_CYCLE_LOCK.acquire(blocking=False)
     try:
         yield acquired
@@ -75,9 +99,368 @@ def _cycle_guard():
             _SQLITE_CYCLE_LOCK.release()
 
 
+def _json(value, default):
+    try:
+        return json.loads(value) if value else default
+    except (TypeError, json.JSONDecodeError):
+        return default
+
+
+def _get_cycle(cycle_id):
+    with connect() as db:
+        row = db.execute(
+            "SELECT * FROM vike_research_cycles WHERE cycle_id=? LIMIT 1",
+            (cycle_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    state = dict(row)
+    state["stages"] = _json(state.pop("stage_state_json"), {})
+    state["results"] = _json(state.pop("result_json"), {})
+    return state
+
+
+def _create_or_resume_cycle(request_key):
+    source, scope = provider_identity(DEFAULT_PROVIDER)
+    now = int(time.time() * 1000)
+    with connect() as db:
+        same_request = db.execute(
+            "SELECT cycle_id FROM vike_research_cycles WHERE request_key=? LIMIT 1",
+            (request_key,),
+        ).fetchone()
+        if same_request:
+            return str(same_request["cycle_id"])
+        active = db.execute(
+            """SELECT cycle_id FROM vike_research_cycles
+            WHERE status IN ('QUEUED','RUNNING','RETRYABLE')
+            ORDER BY created_at_ms DESC LIMIT 1"""
+        ).fetchone()
+        if active:
+            return str(active["cycle_id"])
+        cycle_id = uuid.uuid4().hex
+        stages = {name: {"status": "PENDING"} for name in CYCLE_STAGE_ORDER}
+        db.execute(
+            """INSERT INTO vike_research_cycles
+            (cycle_id,request_key,status,current_stage,source_exchange,market_scope,
+             stage_state_json,result_json,error_type,created_at_ms,updated_at_ms,
+             started_at_ms,finished_at_ms)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (cycle_id, request_key, "QUEUED", "market_collection", source, scope,
+             json.dumps(stages, sort_keys=True), "{}", None, now, now, None, None),
+        )
+        return cycle_id
+
+
+def _update_cycle(cycle_id, *, status=None, current_stage=None, stages=None,
+                  results=None, error_type=None, started_at_ms=None,
+                  finished_at_ms=None):
+    assignments = ["updated_at_ms=?"]
+    values = [int(time.time() * 1000)]
+    for column, value in (
+        ("status", status), ("current_stage", current_stage),
+        ("stage_state_json", json.dumps(stages, sort_keys=True, separators=(",", ":")) if stages is not None else None),
+        ("result_json", json.dumps(results, sort_keys=True, separators=(",", ":"), allow_nan=False) if results is not None else None),
+        ("error_type", error_type), ("started_at_ms", started_at_ms),
+        ("finished_at_ms", finished_at_ms),
+    ):
+        if value is not None:
+            assignments.append(f"{column}=?")
+            values.append(value)
+    values.append(cycle_id)
+    with connect() as db:
+        db.execute(
+            "UPDATE vike_research_cycles SET " + ",".join(assignments) + " WHERE cycle_id=?",
+            tuple(values),
+        )
+
+
+def _validate_market_data_coverage(source_exchange, symbols, collection_started_ms, now_ms=None):
+    """Require 20 fresh, contiguous closed candles per timeframe and fresh funding per symbol."""
+    now_ms = int(now_ms or time.time() * 1000)
+    blockers, coverage = [], {}
+    for symbol in symbols:
+        item = {}
+        for timeframe in TIMEFRAMES:
+            duration = TIMEFRAME_MS[timeframe]
+            with connect() as db:
+                rows = db.execute(
+                    """SELECT open_time_ms,close_time_ms FROM vike_market_candles
+                    WHERE exchange=? AND symbol=? AND timeframe=?
+                    ORDER BY open_time_ms DESC LIMIT ?""",
+                    (source_exchange, symbol, timeframe, VALIDATION_CANDLE_LIMIT_BY_TIMEFRAME[timeframe]),
+                ).fetchall()
+            rows = [dict(row) for row in rows]
+            rows.reverse()
+            reason = None
+            if len(rows) < MIN_CLOSED_CANDLES_BY_TIMEFRAME[timeframe]:
+                reason = "INSUFFICIENT_CLOSED_CANDLES"
+            elif any(int(row["close_time_ms"]) > now_ms for row in rows):
+                reason = "UNFINISHED_CANDLE_PRESENT"
+            elif any(
+                int(cur["open_time_ms"]) - int(prev["open_time_ms"]) != duration
+                for prev, cur in zip(rows, rows[1:])
+            ):
+                reason = "CANDLE_INTERVAL_GAP"
+            elif now_ms - int(rows[-1]["close_time_ms"]) > max(duration * 2, duration + 300_000):
+                reason = "STALE_LATEST_CANDLE"
+            item[timeframe] = {
+                "status": "OK" if reason is None else "MISSING",
+                "rows_checked": len(rows),
+                "latest_close_time_ms": int(rows[-1]["close_time_ms"]) if rows else None,
+                "reason": reason,
+            }
+            if reason:
+                blockers.append({"symbol": symbol, "timeframe": timeframe, "reason": reason})
+
+        with connect() as db:
+            row = db.execute(
+                """SELECT funding_time_ms,collected_at_ms,funding_rate FROM vike_funding_observations
+                WHERE exchange=? AND symbol=? ORDER BY collected_at_ms DESC LIMIT 1""",
+                (source_exchange, symbol),
+            ).fetchone()
+        funding = dict(row) if row else None
+        reason = None
+        if funding is None:
+            reason = "NO_TIMESTAMPED_FUNDING_OBSERVATION"
+        elif int(funding["funding_time_ms"]) <= 0 or int(funding["funding_time_ms"]) > now_ms:
+            reason = "INVALID_FUNDING_TIMESTAMP"
+        elif not math.isfinite(float(funding["funding_rate"])):
+            reason = "INVALID_FUNDING_RATE"
+        elif now_ms - int(funding["funding_time_ms"]) > FUNDING_MAX_AGE_MS:
+            reason = "STALE_FUNDING_OBSERVATION"
+        elif int(funding["collected_at_ms"]) < int(collection_started_ms):
+            reason = "FUNDING_NOT_REFRESHED_IN_THIS_COLLECTION_ATTEMPT"
+        item["funding"] = {
+            "status": "OK" if reason is None else "MISSING",
+            "funding_time_ms": int(funding["funding_time_ms"]) if funding else None,
+            "collected_at_ms": int(funding["collected_at_ms"]) if funding else None,
+            "reason": reason,
+        }
+        if reason:
+            blockers.append({"symbol": symbol, "timeframe": "funding", "reason": reason})
+        coverage[symbol] = item
+    return {
+        "passed": not blockers, "source_exchange": source_exchange,
+        "market_scope": {"bybit_linear": "BYBIT_LINEAR_PERPETUAL", "kucoin_futures": "KUCOIN_FUTURES_PERPETUAL"}.get(source_exchange, "UNKNOWN"),
+        "symbols_required": list(symbols), "timeframes_required": list(TIMEFRAMES),
+        "minimum_contiguous_closed_candles": MIN_CLOSED_CANDLES_BY_TIMEFRAME,
+        "maximum_contiguous_closed_candles_checked": VALIDATION_CANDLE_LIMIT_BY_TIMEFRAME,
+        "coverage": coverage, "blockers": blockers,
+    }
+
+
+def _schedule_cycle_task(cycle_id):
+    existing = _ACTIVE_CYCLE_TASKS.get(cycle_id)
+    if existing is not None and not existing.done():
+        return False
+    task = asyncio.create_task(_run_cycle(cycle_id), name=f"vike-cycle-{cycle_id}")
+    _ACTIVE_CYCLE_TASKS[cycle_id] = task
+
+    def cleanup(done):
+        if _ACTIVE_CYCLE_TASKS.get(cycle_id) is done:
+            _ACTIVE_CYCLE_TASKS.pop(cycle_id, None)
+        try:
+            done.exception()
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    task.add_done_callback(cleanup)
+    return True
+
+
+async def _run_stage(cycle_id, name, operation, timeout=None):
+    cycle = _get_cycle(cycle_id)
+    stages, results = cycle["stages"], cycle["results"]
+    prior = stages.get(name, {"status": "PENDING"})
+    if prior.get("status") == "COMPLETED":
+        return results.get(name)
+    started_ms = int(time.time() * 1000)
+    started = time.monotonic()
+    stages[name] = {"status": "RUNNING", "started_at_ms": started_ms}
+    _update_cycle(cycle_id, status="RUNNING", current_stage=name,
+                  stages=stages, results=results, error_type="")
+    _log_cycle_stage(cycle_id, f"{name}_started", started)
+    try:
+        value = operation()
+        if asyncio.iscoroutine(value):
+            value = await asyncio.wait_for(value, timeout=timeout) if timeout else await value
+        stages[name] = {
+            "status": "COMPLETED", "started_at_ms": started_ms,
+            "finished_at_ms": int(time.time() * 1000),
+        }
+        results[name] = value
+        _update_cycle(cycle_id, status="RUNNING", current_stage=name,
+                      stages=stages, results=results, error_type="")
+        _log_cycle_stage(cycle_id, f"{name}_completed", started, status="completed")
+        return value
+    except asyncio.CancelledError:
+        stages[name]["status"] = "RETRYABLE"
+        _update_cycle(cycle_id, status="RETRYABLE", current_stage=name,
+                      stages=stages, results=results, error_type="CancelledError")
+        raise
+    except Exception as exc:
+        stages[name]["status"] = "RETRYABLE"
+        stages[name]["error_type"] = type(exc).__name__
+        _update_cycle(cycle_id, status="RETRYABLE", current_stage=name,
+                      stages=stages, results=results, error_type=type(exc).__name__)
+        _log_cycle_stage(cycle_id, f"{name}_failed", started,
+                         status="retryable", error_type=type(exc).__name__)
+        raise
+
+
+async def _execute_cycle_stages(cycle_id):
+    cycle = _get_cycle(cycle_id)
+    source_exchange = cycle["source_exchange"]
+    stages = cycle["stages"]
+    # A failed/unfinished coverage gate always causes a fresh collection attempt.
+    if stages.get("market_validation", {}).get("status") != "COMPLETED":
+        stages["market_collection"] = {"status": "PENDING"}
+        _update_cycle(cycle_id, stages=stages)
+
+    provider = {"bybit_linear": "bybit", "kucoin_futures": "kucoin"}.get(source_exchange)
+    if provider is None:
+        raise RuntimeError("UNSUPPORTED_OPERATIONAL_SOURCE")
+    market = await _run_stage(
+        cycle_id, "market_collection", lambda: collect_once(provider=provider),
+        MARKET_COLLECTION_TIMEOUT_SECONDS,
+    )
+    if (
+        market.get("source_exchange") != source_exchange
+        or market.get("status") != "OK"
+        or int(market.get("errors", 0)) != 0
+    ):
+        raise RuntimeError("MARKET_COLLECTION_NOT_CLEAN")
+
+    async def validate():
+        latest = _get_cycle(cycle_id)
+        collection_started = int(latest["stages"]["market_collection"]["started_at_ms"])
+        report = await asyncio.to_thread(
+            _validate_market_data_coverage, source_exchange, SYMBOLS, collection_started,
+        )
+        if not report["passed"]:
+            raise MarketDataCoverageError(report)
+        return report
+
+    await _run_stage(cycle_id, "market_validation", validate)
+
+    async def capture():
+        candidates = await asyncio.wait_for(
+            scan_vike_candidates(collect=False, provider=provider), timeout=OPPORTUNITY_SCAN_TIMEOUT_SECONDS,
+        )
+        if len(candidates) != len(SYMBOLS) or any(x.get("status") == "DATA_UNAVAILABLE" for x in candidates):
+            raise RuntimeError("OPPORTUNITY_SCAN_DATA_UNAVAILABLE")
+        valid = [x for x in candidates if x.get("event_source") == "DONCHIAN_20_CLOSED_15M"]
+        events = await asyncio.to_thread(persist_candidates, valid)
+        return {
+            "candidate_count": len(valid), **events,
+            "opportunity_rows_inserted": events.get("inserted", 0),
+            "shadow_rows_inserted": events.get("shadow_observations_inserted", 0),
+        }
+
+    await _run_stage(cycle_id, "opportunity_shadow", capture)
+    await _run_stage(
+        cycle_id, "simulation",
+        lambda: asyncio.to_thread(simulate_pending_events, limit=1000),
+    )
+    await _run_stage(
+        cycle_id, "labels",
+        lambda: asyncio.to_thread(mature_labels, limit=2000),
+    )
+    await _run_stage(
+        cycle_id, "acceptance",
+        lambda: asyncio.to_thread(acceptance_report),
+    )
+
+
+async def _run_cycle(cycle_id):
+    started = time.monotonic()
+    try:
+        with _cycle_guard() as acquired:
+            if not acquired:
+                logger.info("vike_cycle_worker_deferred cycle_id=%s reason=lock_busy", cycle_id)
+                return
+            cycle = _get_cycle(cycle_id)
+            if cycle is None or cycle["status"] == "COMPLETED":
+                return
+            now = int(time.time() * 1000)
+            _update_cycle(cycle_id, status="RUNNING",
+                          started_at_ms=int(cycle["started_at_ms"] or now), error_type="")
+            _log_cycle_stage(cycle_id, "worker_started", started, status="running")
+            try:
+                await _execute_cycle_stages(cycle_id)
+            except MarketDataCoverageError as exc:
+                cycle = _get_cycle(cycle_id)
+                stages, results = cycle["stages"], cycle["results"]
+                stages["market_validation"] = {
+                    "status": "RETRYABLE", "error_type": "MarketDataCoverageError",
+                    "blocker_count": len(exc.report["blockers"]),
+                }
+                stages["market_collection"] = {"status": "PENDING"}
+                results["market_validation"] = exc.report
+                _update_cycle(cycle_id, status="RETRYABLE",
+                              current_stage="market_validation", stages=stages,
+                              results=results, error_type="MarketDataCoverageError")
+                logger.warning("vike_cycle_blocked cycle_id=%s stage=market_validation blocker_count=%s",
+                               cycle_id, len(exc.report["blockers"]))
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                cycle = _get_cycle(cycle_id)
+                stages = cycle["stages"]
+                stage = cycle["current_stage"]
+                if stages.get(stage, {}).get("status") == "RUNNING":
+                    stages[stage]["status"] = "RETRYABLE"
+                    stages[stage]["error_type"] = type(exc).__name__
+                _update_cycle(cycle_id, status="RETRYABLE", current_stage=stage,
+                              stages=stages, results=cycle["results"],
+                              error_type=type(exc).__name__)
+                logger.error("vike_cycle_worker_failed cycle_id=%s stage=%s error_type=%s",
+                             cycle_id, stage, type(exc).__name__)
+                return
+            cycle = _get_cycle(cycle_id)
+            verdict = cycle["results"].get("acceptance", {}).get("verdict", "UNKNOWN")
+            _update_cycle(cycle_id, status="COMPLETED", current_stage="complete",
+                          stages=cycle["stages"], results=cycle["results"], error_type="",
+                          finished_at_ms=int(time.time() * 1000))
+            logger.info("vike_cycle_worker_completed cycle_id=%s acceptance_verdict=%s",
+                        cycle_id, verdict)
+    except asyncio.CancelledError:
+        cycle = _get_cycle(cycle_id)
+        if cycle and cycle["status"] != "COMPLETED":
+            stages = cycle["stages"]
+            stage = cycle["current_stage"]
+            if stage in stages and stages[stage].get("status") == "RUNNING":
+                stages[stage]["status"] = "RETRYABLE"
+            _update_cycle(cycle_id, status="RETRYABLE", stages=stages,
+                          results=cycle["results"], error_type="CancelledError")
+        raise
+    except Exception as exc:
+        logger.error("vike_cycle_worker_crashed cycle_id=%s error_type=%s",
+                     cycle_id, type(exc).__name__)
+        try:
+            cycle = _get_cycle(cycle_id)
+            if cycle and cycle["status"] != "COMPLETED":
+                _update_cycle(cycle_id, status="RETRYABLE", error_type=type(exc).__name__)
+        except Exception:
+            logger.error("vike_cycle_checkpoint_write_failed cycle_id=%s", cycle_id)
+
+
+def _snapshot(cycle):
+    return {
+        "cycle_id": cycle["cycle_id"], "status": cycle["status"],
+        "current_stage": cycle["current_stage"],
+        "source_exchange": cycle["source_exchange"], "market_scope": cycle["market_scope"],
+        "stages": cycle["stages"], "results": cycle["results"],
+        "error_type": cycle["error_type"], "created_at_ms": cycle["created_at_ms"],
+        "updated_at_ms": cycle["updated_at_ms"], "started_at_ms": cycle["started_at_ms"],
+        "finished_at_ms": cycle["finished_at_ms"],
+        "mode": "READ_ONLY_RESEARCH", "live_orders_enabled": False,
+    }
+
+
 @router.get("/acceptance")
 def acceptance():
-    """Return a fail-closed audit of Opportunity -> Shadow -> Simulation -> Label."""
     try:
         return acceptance_report()
     except Exception:
@@ -93,97 +476,40 @@ def status():
 
 
 @router.post("/cycle")
-async def cycle():
-    """Run one bounded public-data cycle and capture fresh Donchian events."""
-    cycle_id = uuid.uuid4().hex[:12]
-    cycle_started = time.monotonic()
-    stage = "lock_acquire"
-    final_status = "failed"
+async def cycle(x_vike_request_key: str = Header(default=None, alias="X-Vike-Request-Key")):
+    """Queue or resume a durable cycle; return immediately rather than holding HTTP open."""
+    ensure_market_monitor_schema()
+    ensure_research_schema()
+    ensure_cycle_schema()
+    request_key = x_vike_request_key.strip() if isinstance(x_vike_request_key, str) else uuid.uuid4().hex
+    if not request_key or len(request_key) > 128:
+        raise HTTPException(400, "X-Vike-Request-Key must contain 1..128 characters")
     try:
-        with _cycle_guard() as acquired:
-            if not acquired:
-                final_status = "conflict"
-                raise HTTPException(
-                    409, "A Vike research cycle is already in progress; retry on the next scheduled interval."
-                )
-            _log_cycle_stage(cycle_id, "lock_acquired", cycle_started)
+        cycle_id = _create_or_resume_cycle(request_key)
+        state = _get_cycle(cycle_id)
+        if state["status"] != "COMPLETED":
+            _schedule_cycle_task(cycle_id)
+        return JSONResponse(
+            status_code=202, content=_snapshot(_get_cycle(cycle_id)),
+            headers={"Location": f"/api/vike/research/cycle/{cycle_id}"},
+        )
+    except Exception:
+        logger.error("vike_cycle_request_failed error_type=QueueError")
+        raise HTTPException(503, "Vike cycle could not be queued")
 
-            stage = "schema"
-            ensure_market_monitor_schema()
-            ensure_research_schema()
-            _log_cycle_stage(cycle_id, "schema_ready", cycle_started)
 
-            stage = "market_collection"
-            _log_cycle_stage(
-                cycle_id, "market_collection_started", cycle_started,
-                timeout_seconds=MARKET_COLLECTION_TIMEOUT_SECONDS,
-            )
-            market = await asyncio.wait_for(
-                collect_once(), timeout=MARKET_COLLECTION_TIMEOUT_SECONDS
-            )
-            _log_cycle_stage(cycle_id, "market_collection_finished", cycle_started)
-
-            stage = "opportunity_scan"
-            candidates = await asyncio.wait_for(
-                scan_vike_candidates(collect=False),
-                timeout=OPPORTUNITY_SCAN_TIMEOUT_SECONDS,
-            )
-            _log_cycle_stage(cycle_id, "scan_finished", cycle_started)
-
-            events = persist_candidates([
-                item for item in candidates
-                if item.get("event_source") == "DONCHIAN_20_CLOSED_15M"
-            ])
-            result = {
-                "market_monitor": market,
-                "opportunity_capture": {
-                    "candidate_count": sum(1 for x in candidates if x.get("event_source")),
-                    **events,
-                },
-                "mode": "READ_ONLY_RESEARCH",
-                "live_orders_enabled": False,
-            }
-        # The context manager has exited here, so the session lock is released
-        # before cycle_finished is emitted or the HTTP response is returned.
-        final_status = "ok"
-        return result
-    except HTTPException as exc:
-        if exc.status_code == 409:
-            final_status = "conflict"
-        else:
-            logger.error(
-                "vike_cycle_failed cycle_id=%s stage=%s error_type=HTTPException status_code=%s",
-                cycle_id, stage, exc.status_code,
-            )
-        raise
-    except asyncio.CancelledError:
-        final_status = "cancelled"
-        logger.warning(
-            "vike_cycle_cancelled cycle_id=%s stage=%s",
-            cycle_id, stage,
-        )
-        raise
-    except asyncio.TimeoutError:
-        final_status = "timeout"
-        logger.error(
-            "vike_cycle_failed cycle_id=%s stage=%s error_type=TimeoutError",
-            cycle_id, stage,
-        )
-        raise HTTPException(
-            504, "Vike research cycle exceeded its configured stage deadline"
-        )
-    except Exception as exc:
-        logger.error(
-            "vike_cycle_failed cycle_id=%s stage=%s error_type=%s",
-            cycle_id, stage, type(exc).__name__,
-        )
-        raise HTTPException(
-            503, "Vike research cycle failed; inspect sanitized server logs"
-        )
-    finally:
-        _log_cycle_stage(
-            cycle_id, "cycle_finished", cycle_started, status=final_status
-        )
+@router.get("/cycle/{cycle_id}")
+async def cycle_status(cycle_id: str):
+    """Poll durable progress and recover a worker interrupted by an app restart."""
+    ensure_cycle_schema()
+    state = _get_cycle(cycle_id)
+    if state is None:
+        raise HTTPException(404, "Vike cycle not found")
+    if state["status"] in {"QUEUED", "RUNNING"}:
+        task = _ACTIVE_CYCLE_TASKS.get(cycle_id)
+        if task is None or task.done():
+            _schedule_cycle_task(cycle_id)
+    return _snapshot(_get_cycle(cycle_id))
 
 
 @router.post("/simulate")
@@ -204,7 +530,6 @@ def labels_mature(limit: int = 500):
 
 @router.get("/alerts")
 def alerts():
-    """Expose operational warnings for dashboard polling; no external delivery."""
     snapshot = research_status()
     latest = snapshot.get("latest_market_monitor_run") or {}
     warnings = []

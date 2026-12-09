@@ -224,9 +224,10 @@ def test_postgres_vike_event_key_schema_and_shadow_prediction_idempotency(postgr
     assert event_table == "vike_opportunity_events"
 
 
-def test_postgres_vike_cycle_lock_serializes_sessions_and_endpoint_returns_409(postgres_db):
+def test_postgres_vike_cycle_lock_serializes_sessions_and_endpoint_returns_202(postgres_db, monkeypatch):
     """A real PostgreSQL session lock must reject overlap and release on exit."""
     import asyncio
+    import json
     from contextlib import closing
 
     import psycopg
@@ -257,10 +258,13 @@ def test_postgres_vike_cycle_lock_serializes_sessions_and_endpoint_returns_409(p
                 "SELECT pg_try_advisory_lock(%s)", (lock_key,)
             ).fetchone()[0] is False
 
-        # The endpoint must fail closed before any collection/simulation work.
-        with pytest.raises(HTTPException) as exc:
-            asyncio.run(vike_api.cycle())
-        assert exc.value.status_code == 409
+        # Queueing returns immediately; the background worker observes the busy lock.
+        monkeypatch.setattr(vike_api, "_schedule_cycle_task", lambda cycle_id: None)
+        response = asyncio.run(vike_api.cycle("postgres-lock-busy-test"))
+        assert response.status_code == 202
+        payload = json.loads(response.body)
+        assert payload["status"] == "QUEUED"
+        assert payload["live_orders_enabled"] is False
 
     # Leaving _cycle_guard must unlock and close its owner connection.
     with closing(psycopg.connect(url, autocommit=True)) as verifier:

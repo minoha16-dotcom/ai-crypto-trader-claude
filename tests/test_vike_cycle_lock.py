@@ -88,15 +88,27 @@ def test_sqlite_cycle_guard_rejects_overlap_and_recovers(monkeypatch):
         assert recovered is True
 
 
-def test_cycle_endpoint_returns_409_when_cycle_lock_is_busy(monkeypatch):
+def test_cycle_endpoint_returns_202_without_waiting_for_busy_worker_lock(monkeypatch):
     monkeypatch.setattr(vike_api, "_is_postgres", lambda: False)
+    monkeypatch.setattr(vike_api, "ensure_market_monitor_schema", lambda: None)
+    monkeypatch.setattr(vike_api, "ensure_research_schema", lambda: None)
+    monkeypatch.setattr(vike_api, "ensure_cycle_schema", lambda: None)
+    state = {
+        "cycle_id": "durable-cycle", "status": "QUEUED",
+        "current_stage": "market_collection", "source_exchange": "bybit_linear",
+        "market_scope": "BYBIT_LINEAR_PERPETUAL", "stages": {}, "results": {},
+        "error_type": None, "created_at_ms": 1, "updated_at_ms": 1,
+        "started_at_ms": None, "finished_at_ms": None,
+    }
+    monkeypatch.setattr(vike_api, "_create_or_resume_cycle", lambda key: "durable-cycle")
+    monkeypatch.setattr(vike_api, "_get_cycle", lambda key: state)
+    monkeypatch.setattr(vike_api, "_schedule_cycle_task", lambda key: None)
 
     with vike_api._cycle_guard() as held:
         assert held is True
-        with pytest.raises(HTTPException) as exc:
-            asyncio.run(vike_api.cycle())
+        response = asyncio.run(vike_api.cycle("request-key"))
 
-    assert exc.value.status_code == 409
+    assert response.status_code == 202
 
 
 class RawPostgresConnection:
