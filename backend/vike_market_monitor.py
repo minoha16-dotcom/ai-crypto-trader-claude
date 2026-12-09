@@ -122,7 +122,7 @@ def _rate_limit_status(exc):
     return None
 
 
-def _activate_rate_limit_cooldown(client, exc, exchange_id="binance_usdm")
+def _activate_rate_limit_cooldown(client, exc, exchange_id="binance_usdm"):
     status = _rate_limit_status(exc)
     if status is None:
         return None
@@ -372,7 +372,7 @@ async def collect_once(
                         symbol, funding, collected, exchange_id=exchange_id
                     )
             except Exception as exc:
-                cooldown = _activate_rate_limit_cooldown(client, exc)
+                cooldown = _activate_rate_limit_cooldown(client, exc, exchange_id)
                 if cooldown is not None:
                     raise cooldown from exc
                 errors += 1
