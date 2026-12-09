@@ -9,6 +9,7 @@ class FakeExchange:
     def __init__(self, now_ms):
         self.now_ms = now_ms
         self.markets = {symbol: {} for symbol in monitor.SYMBOLS[:1]}
+        self.has = {"fetchFundingRateHistory": True}
         self.closed = False
 
     async def load_markets(self):
@@ -23,12 +24,12 @@ class FakeExchange:
             [forming_open, 105, 115, 95, 110, 15],
         ]
 
-    async def fetch_funding_rate(self, symbol):
-        return {
-            "fundingTimestamp": self.now_ms + 3_600_000,
+    async def fetch_funding_rate_history(self, symbol, limit):
+        return [{
+            "timestamp": self.now_ms - 8 * 3_600_000,
             "fundingRate": 0.0001,
             "markPrice": 100.0,
-        }
+        }]
 
     async def close(self):
         self.closed = True
@@ -189,8 +190,7 @@ def test_binance_ip_ban_timestamp_extends_local_cooldown(monkeypatch):
         last_response_headers = {}
         last_http_response = '{"code":-1003,"msg":"IP banned until 2000000000000"}'
 
-    monkeypatch.setattr(monitor, "_RATE_LIMIT_UNTIL_MONOTONIC", 0.0)
-    monkeypatch.setattr(monitor, "_RATE_LIMIT_REASON", None)
+    monkeypatch.setattr(monitor, "_RATE_LIMIT_COOLDOWNS", {})
     monkeypatch.setattr(monitor.time, "time", lambda: 1000.0)
     cooldown = monitor._activate_rate_limit_cooldown(Client(), DDoSProtection("banned"), "binance_usdm")
     assert cooldown.retry_after_seconds >= 999
