@@ -2,7 +2,7 @@ name: Vike bounded market-data cycle
 
 on:
   schedule:
-    # One bounded collection pass per quarter-hour; no persistent worker or loop.
+    # One bounded orchestration request per quarter-hour; the API checkpoints work.
     - cron: "*/15 * * * *"
   workflow_dispatch:
 
@@ -33,7 +33,7 @@ jobs:
             *) echo "VIKE_BASE_URL must use HTTPS" >&2; exit 1 ;;
           esac
 
-      - name: Run exactly one authenticated Vike collection cycle
+      - name: Queue or resume one durable Vike cycle and monitor its checkpoints
         env:
           VIKE_BASE_URL: ${{ secrets.VIKE_BASE_URL }}
           VIKE_DASHBOARD_USERNAME: ${{ secrets.VIKE_DASHBOARD_USERNAME }}
@@ -42,15 +42,52 @@ jobs:
           set -euo pipefail
           mkdir -p artifacts
           curl --fail-with-body --silent --show-error \
-            --connect-timeout 15 --max-time 420 \
+            --retry 4 --retry-all-errors --retry-delay 3 \
+            --connect-timeout 15 --max-time 45 \
             --user "$VIKE_DASHBOARD_USERNAME:$VIKE_DASHBOARD_PASSWORD" \
             --header "Accept: application/json" \
+            --header "X-Vike-Request-Key: ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --request POST \
-            --output artifacts/vike-cycle-response.json \
-            --write-out "HTTP %{http_code}\\n" \
+            --output artifacts/vike-cycle-start.json \
+            --write-out "HTTP %{http_code}\n" \
             "${VIKE_BASE_URL%/}/api/vike/research/cycle"
 
-      - name: Preserve cycle response
+          cycle_id="$(jq -er '.cycle_id' artifacts/vike-cycle-start.json)"
+          printf '%s' "$cycle_id" > artifacts/vike-cycle-id.txt
+          terminal_status="UNKNOWN"
+
+          for attempt in $(seq 1 42); do
+            if curl --fail-with-body --silent --show-error \
+              --retry 2 --retry-all-errors --retry-delay 2 \
+              --connect-timeout 15 --max-time 35 \
+              --user "$VIKE_DASHBOARD_USERNAME:$VIKE_DASHBOARD_PASSWORD" \
+              --header "Accept: application/json" \
+              --output artifacts/vike-cycle-status.json \
+              "${VIKE_BASE_URL%/}/api/vike/research/cycle/${cycle_id}"; then
+              terminal_status="$(jq -r '.status // "UNKNOWN"' artifacts/vike-cycle-status.json)"
+              echo "Vike cycle ${cycle_id}: ${terminal_status}"
+              case "$terminal_status" in
+                COMPLETED) exit 0 ;;
+                RETRYABLE)
+                  echo "Vike cycle checkpoint is retryable; next scheduled run will resume it." >&2
+                  exit 1
+                  ;;
+                QUEUED|RUNNING) ;;
+                *)
+                  echo "Unexpected Vike cycle status: $terminal_status" >&2
+                  exit 1
+                  ;;
+              esac
+            else
+              echo "Vike status poll failed transiently; retrying." >&2
+            fi
+            sleep 10
+          done
+
+          echo "Vike cycle did not reach a terminal status before the monitor deadline." >&2
+          exit 1
+
+      - name: Preserve durable cycle checkpoints
         if: always()
         uses: actions/upload-artifact@v4
         with:
