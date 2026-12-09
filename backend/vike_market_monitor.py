@@ -351,7 +351,7 @@ async def collect_once(
                             symbol, timeframe, candle, collected, exchange_id=exchange_id
                         )
                 except Exception as exc:
-                    cooldown = _activate_rate_limit_cooldown(client, exc)
+                    cooldown = _activate_rate_limit_cooldown(client, exc, exchange_id)
                     if cooldown is not None:
                         # Never continue issuing requests after this venue signals a ban/limit.
                         raise cooldown from exc
