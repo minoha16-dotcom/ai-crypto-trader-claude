@@ -30,7 +30,8 @@ logger = logging.getLogger("ai_crypto_trader.vike_research")
 MARKET_COLLECTION_TIMEOUT_SECONDS = 180
 OPPORTUNITY_SCAN_TIMEOUT_SECONDS = 90
 FUNDING_MAX_AGE_MS = 24 * 60 * 60 * 1000
-MIN_CLOSED_CANDLES_PER_TIMEFRAME = 20
+MIN_CLOSED_CANDLES_BY_TIMEFRAME = {"15m": 55, "1h": 5, "4h": 5}
+VALIDATION_CANDLE_LIMIT_BY_TIMEFRAME = {"15m": 160, "1h": 80, "4h": 80}
 CYCLE_STAGE_ORDER = (
     "market_collection", "market_validation", "opportunity_shadow",
     "simulation", "labels", "acceptance",
@@ -186,12 +187,12 @@ def _validate_market_data_coverage(source_exchange, symbols, collection_started_
                     """SELECT open_time_ms,close_time_ms FROM vike_market_candles
                     WHERE exchange=? AND symbol=? AND timeframe=?
                     ORDER BY open_time_ms DESC LIMIT ?""",
-                    (source_exchange, symbol, timeframe, MIN_CLOSED_CANDLES_PER_TIMEFRAME),
+                    (source_exchange, symbol, timeframe, VALIDATION_CANDLE_LIMIT_BY_TIMEFRAME[timeframe]),
                 ).fetchall()
             rows = [dict(row) for row in rows]
             rows.reverse()
             reason = None
-            if len(rows) < MIN_CLOSED_CANDLES_PER_TIMEFRAME:
+            if len(rows) < MIN_CLOSED_CANDLES_BY_TIMEFRAME[timeframe]:
                 reason = "INSUFFICIENT_CLOSED_CANDLES"
             elif any(int(row["close_time_ms"]) > now_ms for row in rows):
                 reason = "UNFINISHED_CANDLE_PRESENT"
@@ -242,7 +243,8 @@ def _validate_market_data_coverage(source_exchange, symbols, collection_started_
         "passed": not blockers, "source_exchange": source_exchange,
         "market_scope": {"bybit_linear": "BYBIT_LINEAR_PERPETUAL", "kucoin_futures": "KUCOIN_FUTURES_PERPETUAL"}.get(source_exchange, "UNKNOWN"),
         "symbols_required": list(symbols), "timeframes_required": list(TIMEFRAMES),
-        "minimum_contiguous_closed_candles": MIN_CLOSED_CANDLES_PER_TIMEFRAME,
+        "minimum_contiguous_closed_candles": MIN_CLOSED_CANDLES_BY_TIMEFRAME,
+        "maximum_contiguous_closed_candles_checked": VALIDATION_CANDLE_LIMIT_BY_TIMEFRAME,
         "coverage": coverage, "blockers": blockers,
     }
 
@@ -345,6 +347,8 @@ async def _execute_cycle_stages(cycle_id):
         candidates = await asyncio.wait_for(
             scan_vike_candidates(collect=False, provider=provider), timeout=OPPORTUNITY_SCAN_TIMEOUT_SECONDS,
         )
+        if len(candidates) != len(SYMBOLS) or any(x.get("status") == "DATA_UNAVAILABLE" for x in candidates):
+            raise RuntimeError("OPPORTUNITY_SCAN_DATA_UNAVAILABLE")
         valid = [x for x in candidates if x.get("event_source") == "DONCHIAN_20_CLOSED_15M"]
         events = await asyncio.to_thread(persist_candidates, valid)
         return {
