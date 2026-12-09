@@ -72,6 +72,7 @@ def test_cycle_post_returns_202_immediately_and_is_idempotent(monkeypatch, tmp_p
 
 
 def test_cycle_stages_checkpoint_and_complete_in_order(monkeypatch, tmp_path, caplog):
+    caplog.set_level("INFO")
     _use_sqlite_db(monkeypatch, tmp_path)
     _patch_fast_stages(monkeypatch)
     cycle_id = _create_cycle()
