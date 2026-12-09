@@ -207,9 +207,26 @@ def ensure_market_monitor_schema():
                 funding_inserted INTEGER NOT NULL,
                 errors INTEGER NOT NULL,
                 status TEXT NOT NULL,
-                details TEXT NOT NULL
+                details TEXT NOT NULL,
+                source_exchange TEXT NOT NULL DEFAULT 'binance_usdm'
             )"""
         )
+        if _is_postgres():
+            db.execute(
+                "ALTER TABLE vike_market_monitor_runs ADD COLUMN IF NOT EXISTS "
+                "source_exchange TEXT NOT NULL DEFAULT 'binance_usdm'"
+            )
+        else:
+            run_columns = {
+                row["name"] for row in db.execute(
+                    "PRAGMA table_info(vike_market_monitor_runs)"
+                ).fetchall()
+            }
+            if "source_exchange" not in run_columns:
+                db.execute(
+                    "ALTER TABLE vike_market_monitor_runs ADD COLUMN "
+                    "source_exchange TEXT NOT NULL DEFAULT 'binance_usdm'"
+                )
 
 
 def _now_ms():
@@ -422,10 +439,10 @@ async def collect_once(
     with connect() as db:
         db.execute(
             """INSERT INTO vike_market_monitor_runs
-            (started_at_ms,finished_at_ms,candles_inserted,funding_inserted,errors,status,details)
-            VALUES(?,?,?,?,?,?,?)""",
+            (started_at_ms,finished_at_ms,candles_inserted,funding_inserted,errors,status,details,source_exchange)
+            VALUES(?,?,?,?,?,?,?,?)""",
             (started, finished, candles_inserted, funding_inserted, errors,
-             status, str(details)),
+             status, str(details), exchange_id),
         )
     return {
         "status": status,
