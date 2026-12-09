@@ -3,6 +3,7 @@ import asyncio
 from contextlib import contextmanager
 import json
 import logging
+import math
 import threading
 import time
 import uuid
@@ -28,8 +29,7 @@ _ACTIVE_CYCLE_TASKS = {}
 logger = logging.getLogger("ai_crypto_trader.vike_research")
 MARKET_COLLECTION_TIMEOUT_SECONDS = 180
 OPPORTUNITY_SCAN_TIMEOUT_SECONDS = 90
-SIMULATION_TIMEOUT_SECONDS = 90
-LABEL_TIMEOUT_SECONDS = 60
+FUNDING_MAX_AGE_MS = 24 * 60 * 60 * 1000
 MIN_CLOSED_CANDLES_PER_TIMEFRAME = 20
 CYCLE_STAGE_ORDER = (
     "market_collection", "market_validation", "opportunity_shadow",
@@ -213,7 +213,7 @@ def _validate_market_data_coverage(source_exchange, symbols, collection_started_
 
         with connect() as db:
             row = db.execute(
-                """SELECT funding_time_ms,collected_at_ms FROM vike_funding_observations
+                """SELECT funding_time_ms,collected_at_ms,funding_rate FROM vike_funding_observations
                 WHERE exchange=? AND symbol=? ORDER BY collected_at_ms DESC LIMIT 1""",
                 (source_exchange, symbol),
             ).fetchone()
@@ -221,8 +221,12 @@ def _validate_market_data_coverage(source_exchange, symbols, collection_started_
         reason = None
         if funding is None:
             reason = "NO_TIMESTAMPED_FUNDING_OBSERVATION"
-        elif int(funding["funding_time_ms"]) <= 0:
+        elif int(funding["funding_time_ms"]) <= 0 or int(funding["funding_time_ms"]) > now_ms:
             reason = "INVALID_FUNDING_TIMESTAMP"
+        elif not math.isfinite(float(funding["funding_rate"])):
+            reason = "INVALID_FUNDING_RATE"
+        elif now_ms - int(funding["funding_time_ms"]) > FUNDING_MAX_AGE_MS:
+            reason = "STALE_FUNDING_OBSERVATION"
         elif int(funding["collected_at_ms"]) < int(collection_started_ms):
             reason = "FUNDING_NOT_REFRESHED_IN_THIS_COLLECTION_ATTEMPT"
         item["funding"] = {
