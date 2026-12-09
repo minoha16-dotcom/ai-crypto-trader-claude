@@ -112,7 +112,7 @@ def test_retry_resumes_first_incomplete_stage_without_recollecting(monkeypatch, 
         scan_calls["count"] += 1
         if scan_calls["count"] == 1:
             raise RuntimeError("transient opportunity scan failure")
-        return []
+        return [{"symbol": symbol, "status": "NO_FRESH_DONCHIAN_EVENT"} for symbol in LIVE_SYMBOLS]
 
     monkeypatch.setattr(vike_api, "collect_once", collect)
     monkeypatch.setattr(vike_api, "scan_vike_candidates", scan)
