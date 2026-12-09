@@ -308,7 +308,7 @@ async def collect_once(
 ):
     """Collect one provider-isolated public-data pass; no orders or private APIs."""
     selected_provider = str(provider or DEFAULT_PROVIDER).strip().lower()
-    if selected_provider not in ("bybit", "kucoin", "binance"):
+    if selected_provider not in ("bybit", "kucoin"):
         raise ValueError("provider must be bybit, kucoin, or binance")
     exchange_id, _ = provider_identity(selected_provider)
     # Prevent concurrent dashboard requests from creating parallel venue bursts.
@@ -361,12 +361,17 @@ async def collect_once(
                         "error": type(exc).__name__,
                     })
             try:
-                if client.has.get("fetchFundingRateHistory"):
-                    funding_rows = await client.fetch_funding_rate_history(
-                        symbol, limit=100
-                    )
-                else:
-                    funding_rows = [await client.fetch_funding_rate(symbol)]
+                capabilities = getattr(client, "has", {}) or {}
+                if not capabilities.get("fetchFundingRateHistory"):
+                    errors += 1
+                    details.append({
+                        "symbol": symbol, "operation": "funding",
+                        "error": "FUNDING_HISTORY_UNSUPPORTED",
+                    })
+                    continue
+                funding_rows = await client.fetch_funding_rate_history(
+                    symbol, limit=100
+                )
                 for funding in funding_rows or []:
                     funding_inserted += _persist_funding(
                         symbol, funding, collected, exchange_id=exchange_id
