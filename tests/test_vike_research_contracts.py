@@ -144,9 +144,9 @@ def test_research_capture_persists_opportunity_and_shadow_with_identical_key(mon
             if normalized.startswith("select close_time_ms,close"):
                 return Cursor({"close_time_ms": signal_time, "close": 100.0})
             if "timeframe='1h'" in normalized:
-                return Cursor({"close_time_ms": params[1]})
+                return Cursor({"close_time_ms": params[2]})
             if "timeframe='4h'" in normalized:
-                return Cursor({"close_time_ms": params[1]})
+                return Cursor({"close_time_ms": params[2]})
             if normalized.startswith("select event_key,source_exchange,market_scope,symbol,side,timeframe,signal_time_ms"):
                 return Cursor({
                     "event_key": params[0], "source_exchange": "binance_usdm",
