@@ -155,6 +155,9 @@ def test_failed_market_gate_forces_fresh_collection_on_resume(monkeypatch, tmp_p
     first = vike_api._get_cycle(cycle_id)
     assert first["status"] == "RETRYABLE"
     assert first["stages"]["market_validation"]["status"] == "RETRYABLE"
+    assert first["stages"]["opportunity_shadow"]["status"] == "PENDING"
+    assert first["stages"]["simulation"]["status"] == "PENDING"
+    assert first["stages"]["labels"]["status"] == "PENDING"
 
     asyncio.run(vike_api._run_cycle(cycle_id))
     second = vike_api._get_cycle(cycle_id)
