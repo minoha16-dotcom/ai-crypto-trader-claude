@@ -220,3 +220,51 @@ def test_cycle_guard_releases_postgres_session_lock_on_failure(monkeypatch):
 
     assert any("pg_try_advisory_lock" in sql for sql in calls)
     assert any("pg_advisory_unlock" in sql for sql in calls)
+
+
+def test_cycle_task_cancellation_releases_postgres_session_lock(monkeypatch):
+    calls = []
+    started = asyncio.Event()
+
+    class FakeDB:
+        def execute(self, sql, params=()):
+            calls.append(sql)
+            if "pg_try_advisory_lock" in sql:
+                return self._row({"acquired": True})
+            if "pg_advisory_unlock" in sql:
+                return self._row({"released": True})
+            raise AssertionError("unexpected SQL")
+
+        @staticmethod
+        def _row(value):
+            class Row:
+                def fetchone(self):
+                    return value
+            return Row()
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fake_connect_lock():
+        yield FakeDB()
+
+    async def hanging_collect():
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(vike_api, "_is_postgres", lambda: True)
+    monkeypatch.setattr(vike_api, "connect_lock", fake_connect_lock)
+    monkeypatch.setattr(vike_api, "ensure_market_monitor_schema", lambda: None)
+    monkeypatch.setattr(vike_api, "ensure_research_schema", lambda: None)
+    monkeypatch.setattr(vike_api, "collect_once", hanging_collect)
+
+    async def run():
+        task = asyncio.create_task(vike_api.cycle())
+        await asyncio.wait_for(started.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert any("pg_try_advisory_lock" in sql for sql in calls)
+    assert any("pg_advisory_unlock" in sql for sql in calls)
