@@ -750,10 +750,7 @@ async def run_scan(exchange=settings.default_exchange, market_type="spot", symbo
         raise HTTPException(400, str(exc))
 
 
-@app.get("/api/vike/scan")
-@app.post("/api/vike/scan")
-async def vike_ai_scan(
-    request: Request | None = None,
+async def _vike_scan_impl(
     symbols: str | None = None,
     request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ):
@@ -763,12 +760,11 @@ async def vike_ai_scan(
     """Scan and technically rank live Vike events; optional model telemetry is isolated."""
     requested = [item.strip().upper().replace("/", "") for item in symbols.split(",") if item.strip()] if symbols else None
     try:
-        # GET is read-only: use persisted canonical candles without triggering collection.
-        # POST remains available for explicit collection-backed scans.
-        if request is not None and request.method == "GET":
-            candidates = await scan_vike_candidates(requested, collect=False)
-        else:
+        # Collection is explicitly selected by the route wrapper. GET is read-only.
+        if collect:
             candidates = await scan_vike_candidates(requested)
+        else:
+            candidates = await scan_vike_candidates(requested, collect=False)
         model_artifact = None
         model_state = "DISABLED"
         if settings.ml_shadow_mode_enabled:
@@ -854,6 +850,25 @@ async def vike_ai_scan(
             "message": "Vike scan failed unexpectedly; inspect server logs using request_id.",
             "request_id": request_id,
         })
+
+
+@app.post("/api/vike/scan")
+async def vike_ai_scan(
+    symbols: str | None = None,
+    request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
+    """Collection-backed scan retained for explicit POST callers and direct tests."""
+    return await _vike_scan_impl(symbols, request_id, collect=True)
+
+
+@app.get("/api/vike/scan")
+async def vike_ai_scan_readonly(
+    request: Request,
+    symbols: str | None = None,
+    request_id: str | None = Header(default=None, alias="X-Request-ID"),
+):
+    """Read-only scan over already-persisted canonical candles."""
+    return await _vike_scan_impl(symbols, request_id, collect=False)
 
 
 @app.get("/api/vike/observations")
