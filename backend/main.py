@@ -752,7 +752,9 @@ async def run_scan(exchange=settings.default_exchange, market_type="spot", symbo
 
 async def _vike_scan_impl(
     symbols: str | None = None,
-    request_id: str | None = Header(default=None, alias="X-Request-ID"),
+    request_id: str | None = None,
+    *,
+    collect: bool,
 ):
     request_id = request_id.strip() if isinstance(request_id, str) else ""
     if not request_id or len(request_id) > 80:
