@@ -155,9 +155,16 @@ class RecommendationProvider:
                 raise ProviderResponseError("NVIDIA NIM returned an unknown or duplicate candidate.")
             seen.add(key)
             original = allowed[key]
+            score_value = original.get("technical_score")
+            if score_value is None:
+                score_value = original.get("score", 0)
+            try:
+                ranking_score = float(score_value)
+            except (TypeError, ValueError) as exc:
+                raise ProviderResponseError("Scanner candidate has an invalid technical score.") from exc
             ranked.append({
                 **source_by_key[key],
-                "technical_ranking_score": float(original.get("technical_score") or 0),
+                "technical_ranking_score": ranking_score,
                 "ai_reason": str(entry.get("reason") or "No explanation supplied.")[:500],
                 "ranking_method": "nvidia_nim",
             })
