@@ -262,8 +262,8 @@ def _normalize_ohlcv_batch(rows, timeframe):
     return ordered
 
 
-def _persist_candle(symbol, timeframe, candle, collected_at_ms, exchange_id="binance_usdm"):
-    """Idempotently persist a candle using its exchange/timeframe/open-time identity."""
+def _persist_candle(symbol, timeframe, candle, collected_at_ms, exchange_id="binance_usdm", db=None):
+    """Idempotently persist a candle; accept a shared transaction for batch writes."""
     if timeframe not in TIMEFRAME_MS:
         raise ValueError(f"Unsupported timeframe: {timeframe}")
     if len(candle) < 6 or candle[0] is None:
@@ -279,28 +279,32 @@ def _persist_candle(symbol, timeframe, candle, collected_at_ms, exchange_id="bin
     if int(open_time) % TIMEFRAME_MS[timeframe] != 0:
         raise ValueError("Candle open timestamp is not aligned to timeframe")
     close_time = int(open_time) + TIMEFRAME_MS[timeframe] - 1
-    with connect() as db:
-        cursor = db.execute(
-            """INSERT INTO vike_market_candles
-            (exchange,symbol,timeframe,open_time_ms,close_time_ms,open,high,low,close,volume,collected_at_ms)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(exchange,symbol,timeframe,open_time_ms) DO NOTHING""",
-            (exchange_id, symbol, timeframe, int(open_time), close_time,
-             *values, int(collected_at_ms)),
-        )
-        if cursor.rowcount > 0:
-            return cursor.rowcount
-        existing = db.execute(
-            "SELECT close_time_ms,open,high,low,close,volume FROM vike_market_candles "
-            "WHERE exchange=? AND symbol=? AND timeframe=? AND open_time_ms=?",
-            (exchange_id, symbol, timeframe, int(open_time)),
-        ).fetchone()
-        expected = (close_time, *values)
-        actual = tuple(existing[name] for name in (
-            "close_time_ms", "open", "high", "low", "close", "volume"
-        )) if existing else None
-        if actual != expected:
-            raise ValueError("Conflicting duplicate candle differs from the stored OHLCV row")
-        return 0
+    if db is None:
+        with connect() as connection:
+            return _persist_candle(
+                symbol, timeframe, candle, collected_at_ms, exchange_id, db=connection
+            )
+    cursor = db.execute(
+        """INSERT INTO vike_market_candles
+        (exchange,symbol,timeframe,open_time_ms,close_time_ms,open,high,low,close,volume,collected_at_ms)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(exchange,symbol,timeframe,open_time_ms) DO NOTHING""",
+        (exchange_id, symbol, timeframe, int(open_time), close_time,
+         *values, int(collected_at_ms)),
+    )
+    if cursor.rowcount > 0:
+        return cursor.rowcount
+    existing = db.execute(
+        "SELECT close_time_ms,open,high,low,close,volume FROM vike_market_candles "
+        "WHERE exchange=? AND symbol=? AND timeframe=? AND open_time_ms=?",
+        (exchange_id, symbol, timeframe, int(open_time)),
+    ).fetchone()
+    expected = (close_time, *values)
+    actual = tuple(existing[name] for name in (
+        "close_time_ms", "open", "high", "low", "close", "volume"
+    )) if existing else None
+    if actual != expected:
+        raise ValueError("Conflicting duplicate candle differs from the stored OHLCV row")
+    return 0
 
 
 def _funding_timestamp_ms(funding):
@@ -320,7 +324,7 @@ def _funding_timestamp_ms(funding):
     return value * 1000 if value < 100_000_000_000 else value
 
 
-def _persist_funding(symbol, funding, collected_at_ms, exchange_id="binance_usdm"):
+def _persist_funding(symbol, funding, collected_at_ms, exchange_id="binance_usdm", db=None):
     funding_time = _funding_timestamp_ms(funding)
     rate = funding.get("fundingRate")
     if funding_time is None or rate is None:
@@ -338,14 +342,33 @@ def _persist_funding(symbol, funding, collected_at_ms, exchange_id="binance_usdm
             mark = None
     except (TypeError, ValueError, OverflowError):
         return 0
+    if db is None:
+        with connect() as connection:
+            return _persist_funding(
+                symbol, funding, collected_at_ms, exchange_id, db=connection
+            )
+    cursor = db.execute(
+        """INSERT INTO vike_funding_observations
+        (exchange,symbol,funding_time_ms,funding_rate,mark_price,collected_at_ms)
+        VALUES(?,?,?,?,?,?) ON CONFLICT(exchange,symbol,funding_time_ms) DO NOTHING""",
+        (exchange_id, symbol, funding_time, rate, mark, int(collected_at_ms)),
+    )
+    return max(0, cursor.rowcount)
+
+
+def _persist_collected_batch(candles, funding_rows, collected_at_ms, exchange_id):
+    """Persist one provider pass in one DB session, outside the asyncio event loop."""
+    candles_inserted = funding_inserted = 0
     with connect() as db:
-        cursor = db.execute(
-            """INSERT INTO vike_funding_observations
-            (exchange,symbol,funding_time_ms,funding_rate,mark_price,collected_at_ms)
-            VALUES(?,?,?,?,?,?) ON CONFLICT(exchange,symbol,funding_time_ms) DO NOTHING""",
-            (exchange_id, symbol, funding_time, rate, mark, int(collected_at_ms)),
-        )
-        return max(0, cursor.rowcount)
+        for symbol, timeframe, candle in candles:
+            candles_inserted += _persist_candle(
+                symbol, timeframe, candle, collected_at_ms, exchange_id, db=db
+            )
+        for symbol, funding in funding_rows:
+            funding_inserted += _persist_funding(
+                symbol, funding, collected_at_ms, exchange_id, db=db
+            )
+    return candles_inserted, funding_inserted
 
 
 async def collect_once(
@@ -363,6 +386,8 @@ async def collect_once(
     started = _now_ms()
     collected = _now_ms()
     candles_inserted = funding_inserted = errors = 0
+    pending_candles = []
+    pending_funding = []
     details = []
     try:
         _ensure_rate_limit_cooldown(exchange_id)
@@ -392,9 +417,7 @@ async def collect_once(
                         # A bar is closed only when its full interval has elapsed.
                         if candle[0] + TIMEFRAME_MS[timeframe] > now:
                             continue
-                        candles_inserted += _persist_candle(
-                            symbol, timeframe, candle, collected, exchange_id=exchange_id
-                        )
+                        pending_candles.append((symbol, timeframe, candle))
                 except Exception as exc:
                     cooldown = _activate_rate_limit_cooldown(client, exc, exchange_id)
                     if cooldown is not None:
@@ -418,9 +441,7 @@ async def collect_once(
                         symbol, limit=100
                     )
                     for funding in funding_rows or []:
-                        funding_inserted += _persist_funding(
-                            symbol, funding, collected, exchange_id=exchange_id
-                        )
+                        pending_funding.append((symbol, funding))
             except Exception as exc:
                 cooldown = _activate_rate_limit_cooldown(client, exc, exchange_id)
                 if cooldown is not None:
@@ -430,10 +451,40 @@ async def collect_once(
                     "symbol": symbol, "operation": "funding",
                     "error": type(exc).__name__,
                 })
+        # PostgreSQL work is deliberately moved off-loop and batched. Persisting
+        # thousands of rows synchronously here starves FastAPI health checks.
+        candles_inserted, funding_inserted = await asyncio.to_thread(
+            _persist_collected_batch, pending_candles, pending_funding,
+            collected, exchange_id,
+        )
     except asyncio.CancelledError:
+        # Preserve already fetched rows if the bounded cycle is cancelled.
+        if pending_candles or pending_funding:
+            try:
+                await asyncio.to_thread(
+                    _persist_collected_batch, pending_candles, pending_funding,
+                    collected, exchange_id,
+                )
+            except Exception as persist_exc:
+                logger.error(
+                    "vike_market_partial_persist_failed error_type=%s",
+                    type(persist_exc).__name__,
+                )
         logger.warning("vike_market_collection_cancelled")
         raise
     except Exception as exc:
+        # Preserve completed symbols/timeframes before propagating a provider error.
+        if pending_candles or pending_funding:
+            try:
+                await asyncio.to_thread(
+                    _persist_collected_batch, pending_candles, pending_funding,
+                    collected, exchange_id,
+                )
+            except Exception as persist_exc:
+                logger.error(
+                    "vike_market_partial_persist_failed error_type=%s",
+                    type(persist_exc).__name__,
+                )
         # Never log exception text: exchange exceptions may contain request URLs.
         logger.error(
             "vike_market_collection_failed error_type=%s",
