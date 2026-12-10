@@ -65,8 +65,12 @@ class Settings(BaseSettings):
     scan_symbols: str = "BTC/USDT,ETH/USDT,SOL/USDT"
     scan_timeframe: str = "1h"
 
-    # Provider-neutral AI Choose Best; local is free and remains the default.
-    ai_choose_best_provider: str = "local"
+    # AI Choose Best defaults to NVIDIA NIM; secrets are supplied only via environment.
+    ai_choose_best_provider: str = "nvidia_nim"
+    nvidia_nim_api_key: str = Field(default="", repr=False)
+    nvidia_nim_base_url: str = "https://integrate.api.nvidia.com/v1"
+    nvidia_nim_model: str = "nvidia/llama-3.3-nemotron-super-49b-v1.5"
+    nvidia_nim_timeout_seconds: float = Field(default=30.0, gt=0, le=180)
 
     # Diagnostic-only Vike inference; never changes scanner or trade decisions.
     ml_shadow_mode_enabled: bool = False
