@@ -42,6 +42,9 @@ class RecommendationProvider:
             symbol = str(item.get("symbol") or "").strip()
             if not symbol or signal not in {"LONG", "SHORT"} or item.get("error"):
                 continue
+            identity = (symbol, signal)
+            if identity in source_by_key:
+                raise ProviderResponseError("Scanner returned duplicate symbol/direction candidates.")
             features = item.get("raw_features") if isinstance(item.get("raw_features"), dict) else {}
             candidates.append({
                 "symbol": symbol,
@@ -55,7 +58,7 @@ class RecommendationProvider:
                 "trend": item.get("trend"),
                 "raw_features": features,
             })
-            source_by_key[(symbol, signal)] = item
+            source_by_key[identity] = item
 
         if not candidates:
             return {
