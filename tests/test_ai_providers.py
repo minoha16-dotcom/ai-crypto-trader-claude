@@ -110,3 +110,14 @@ def test_nvidia_nim_provider_catalog_does_not_expose_secret(monkeypatch):
     catalog = provider_catalog("nvidia_nim")
     assert catalog["available_providers"][0]["available"] is True
     assert "super-secret" not in json.dumps(catalog)
+
+
+
+def test_nvidia_nim_rejects_duplicate_scanner_candidate_keys(monkeypatch):
+    monkeypatch.setattr(settings, "nvidia_nim_api_key", "test-secret")
+    candidates = [
+        {"symbol": "BTC/USDT", "signal": "LONG", "score": 1},
+        {"symbol": "BTC/USDT", "signal": "LONG", "score": 2},
+    ]
+    with pytest.raises(ProviderResponseError, match="duplicate symbol/direction"):
+        get_provider("nvidia_nim").recommend(candidates, "spot", "1h")
