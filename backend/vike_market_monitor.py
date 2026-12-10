@@ -350,7 +350,11 @@ def _persist_funding(symbol, funding, collected_at_ms, exchange_id="binance_usdm
     cursor = db.execute(
         """INSERT INTO vike_funding_observations
         (exchange,symbol,funding_time_ms,funding_rate,mark_price,collected_at_ms)
-        VALUES(?,?,?,?,?,?) ON CONFLICT(exchange,symbol,funding_time_ms) DO NOTHING""",
+        VALUES(?,?,?,?,?,?) ON CONFLICT(exchange,symbol,funding_time_ms) DO UPDATE SET
+            funding_rate=excluded.funding_rate,
+            mark_price=excluded.mark_price,
+            collected_at_ms=excluded.collected_at_ms
+        WHERE excluded.collected_at_ms >= vike_funding_observations.collected_at_ms""",
         (exchange_id, symbol, funding_time, rate, mark, int(collected_at_ms)),
     )
     return max(0, cursor.rowcount)
