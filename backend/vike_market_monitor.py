@@ -445,7 +445,8 @@ async def collect_once(
                 else:
                     funding_since_ms = max(0, collected - FUNDING_MAX_AGE_MS)
                     funding_rows = await client.fetch_funding_rate_history(
-                        symbol, since=funding_since_ms, limit=100
+                        symbol, since=funding_since_ms, limit=100,
+                        params={"until": collected},
                     )
                     for funding in funding_rows or []:
                         funding_time_ms = _funding_timestamp_ms(funding)
