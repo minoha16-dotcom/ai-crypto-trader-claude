@@ -34,6 +34,7 @@ class RecommendationProvider:
             )
 
         candidates = []
+        source_by_key = {}
         for item in scan_results:
             if not isinstance(item, dict):
                 continue
@@ -54,6 +55,7 @@ class RecommendationProvider:
                 "trend": item.get("trend"),
                 "raw_features": features,
             })
+            source_by_key[(symbol, signal)] = item
 
         if not candidates:
             return {
@@ -151,7 +153,7 @@ class RecommendationProvider:
             seen.add(key)
             original = allowed[key]
             ranked.append({
-                **original,
+                **source_by_key[key],
                 "technical_ranking_score": float(original.get("technical_score") or 0),
                 "ai_reason": str(entry.get("reason") or "No explanation supplied.")[:500],
                 "ranking_method": "nvidia_nim",
