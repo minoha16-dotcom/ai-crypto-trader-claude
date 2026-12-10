@@ -266,3 +266,8 @@ def test_postgres_session_lock_is_released_after_worker_failure(monkeypatch):
             raise RuntimeError("synthetic stage failure")
     assert any("pg_try_advisory_lock" in sql for sql in calls)
     assert any("pg_advisory_unlock" in sql for sql in calls)
+
+
+def test_market_collection_timeout_covers_sequential_eight_symbol_pass():
+    # 32 provider requests can each use the CCXT 20-second request timeout.
+    assert vike_api.MARKET_COLLECTION_TIMEOUT_SECONDS >= 32 * 20
