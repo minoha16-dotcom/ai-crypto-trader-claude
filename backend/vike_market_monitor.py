@@ -458,9 +458,33 @@ async def collect_once(
             collected, exchange_id,
         )
     except asyncio.CancelledError:
+        # Preserve already fetched rows if the bounded cycle is cancelled.
+        if pending_candles or pending_funding:
+            try:
+                await asyncio.to_thread(
+                    _persist_collected_batch, pending_candles, pending_funding,
+                    collected, exchange_id,
+                )
+            except Exception as persist_exc:
+                logger.error(
+                    "vike_market_partial_persist_failed error_type=%s",
+                    type(persist_exc).__name__,
+                )
         logger.warning("vike_market_collection_cancelled")
         raise
     except Exception as exc:
+        # Preserve completed symbols/timeframes before propagating a provider error.
+        if pending_candles or pending_funding:
+            try:
+                await asyncio.to_thread(
+                    _persist_collected_batch, pending_candles, pending_funding,
+                    collected, exchange_id,
+                )
+            except Exception as persist_exc:
+                logger.error(
+                    "vike_market_partial_persist_failed error_type=%s",
+                    type(persist_exc).__name__,
+                )
         # Never log exception text: exchange exceptions may contain request URLs.
         logger.error(
             "vike_market_collection_failed error_type=%s",
