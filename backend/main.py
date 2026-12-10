@@ -753,7 +753,7 @@ async def run_scan(exchange=settings.default_exchange, market_type="spot", symbo
 @app.get("/api/vike/scan")
 @app.post("/api/vike/scan")
 async def vike_ai_scan(
-    request: Request,
+    request: Request | None = None,
     symbols: str | None = None,
     request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ):
@@ -765,7 +765,10 @@ async def vike_ai_scan(
     try:
         # GET is read-only: use persisted canonical candles without triggering collection.
         # POST remains available for explicit collection-backed scans.
-        candidates = await scan_vike_candidates(requested, collect=request.method != "GET")
+        if request is not None and request.method == "GET":
+            candidates = await scan_vike_candidates(requested, collect=False)
+        else:
+            candidates = await scan_vike_candidates(requested)
         model_artifact = None
         model_state = "DISABLED"
         if settings.ml_shadow_mode_enabled:
