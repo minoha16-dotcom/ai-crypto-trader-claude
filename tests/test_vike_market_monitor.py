@@ -12,6 +12,7 @@ class FakeExchange:
         self.markets = {symbol: {} for symbol in monitor.SYMBOLS[:1]}
         self.has = {"fetchFundingRateHistory": True}
         self.closed = False
+        self.funding_since = None
 
     async def load_markets(self):
         return self.markets
@@ -25,7 +26,8 @@ class FakeExchange:
             [forming_open, 105, 115, 95, 110, 15],
         ]
 
-    async def fetch_funding_rate_history(self, symbol, limit):
+    async def fetch_funding_rate_history(self, symbol, since=None, limit=None):
+        self.funding_since = since
         return [{
             "timestamp": self.now_ms - 8 * 3_600_000,
             "fundingRate": 0.0001,
@@ -59,6 +61,7 @@ def test_only_fully_closed_candles_are_persisted(monkeypatch):
     ))
 
     assert report["candles_inserted"] == 3
+    assert fake.funding_since == now - monitor.FUNDING_MAX_AGE_MS
     assert len(persisted) == 3
     assert sources == ["bybit_linear"] * 3
     assert persistence_threads and all(thread_id != caller_thread for thread_id in persistence_threads)
@@ -82,6 +85,38 @@ class _FakeConnection:
 
     def __exit__(self, *args):
         return False
+
+
+def test_collect_once_rejects_stale_funding_even_if_adapter_ignores_since(monkeypatch):
+    now = 1_800_000_000_000
+    monitor._RATE_LIMIT_COOLDOWNS.clear()
+    persisted_funding = []
+
+    class StaleFundingExchange(FakeExchange):
+        async def fetch_funding_rate_history(self, symbol, since=None, limit=None):
+            self.funding_since = since
+            return [{
+                "timestamp": since - 1,
+                "fundingRate": 0.0001,
+                "markPrice": 100.0,
+            }]
+
+    monkeypatch.setattr(monitor, "_now_ms", lambda: now)
+    monkeypatch.setattr(monitor, "_persist_candle", lambda *args, **kwargs: 1)
+    monkeypatch.setattr(
+        monitor, "_persist_funding",
+        lambda symbol, funding, *args, **kwargs: persisted_funding.append(funding) or 1,
+    )
+    monkeypatch.setattr(monitor, "connect", lambda: _FakeConnection())
+    fake = StaleFundingExchange(now)
+
+    report = asyncio.run(monitor.collect_once(
+        exchange=fake, symbols=monitor.SYMBOLS[:1], timeframes=("15m",)
+    ))
+
+    assert fake.funding_since == now - monitor.FUNDING_MAX_AGE_MS
+    assert report["funding_inserted"] == 0
+    assert persisted_funding == []
 
 
 def test_persist_candle_uses_idempotent_event_key(monkeypatch):
