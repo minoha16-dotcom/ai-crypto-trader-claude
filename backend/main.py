@@ -893,7 +893,7 @@ async def ai_recommendations(
     try:
         adapter = get_provider(selected_provider)
     except ProviderUnavailableError as exc:
-        raise HTTPException(400, str(exc))
+        raise HTTPException(503, str(exc))
 
     scan_result = await run_scan(exchange, market_type, symbols, timeframe)
     try:
@@ -908,6 +908,8 @@ async def ai_recommendations(
         }
         result["execution"] = "Advisory only; no orders are placed automatically."
         return result
+    except ProviderUnavailableError as exc:
+        raise HTTPException(503, str(exc))
     except Exception as exc:
         logger.exception("AI Choose Best provider failed: %s", adapter.provider_id)
         raise HTTPException(500, f"AI Choose Best provider could not rank opportunities: {exc}")
