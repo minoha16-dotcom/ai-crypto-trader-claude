@@ -86,7 +86,7 @@ def test_unified_technical_analysis_fails_closed_on_bad_market_data(mutation, ma
     elif mutation == "nan":
         rows[30][4] = float("nan")
     elif mutation == "ohlc":
-        rows[30][2] = rows[30][0] - 1
+        rows[30][2] = rows[30][1] - 1
     with pytest.raises(VikeTechnicalAnalysisError, match=match):
         analyze_closed_candles(rows, "15m", rows[-1][6])
 
