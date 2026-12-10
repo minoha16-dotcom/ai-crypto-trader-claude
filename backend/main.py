@@ -30,6 +30,7 @@ from .position_monitor import run_position_monitor, POLL_INTERVAL_SECONDS
 from .metrics import position_pnl, position_risk, trading_cost_rate
 from .futures import liquidation_price, margin_snapshot
 from .advisor import analyze_closed_trade_history
+from .ai_providers import ProviderUnavailableError, get_provider, provider_catalog
 from .version import APP_VERSION
 from .ml_shadow import ShadowModelError, load_artifact, run_shadow_prediction
 from .vike_live import scan_vike_candidates, technical_rank_score, vike_event_key, VikeMarketDataError
@@ -873,17 +874,43 @@ def vike_shadow_observations(limit: int = 50, offset: int = 0):
             "outcome_note": "PENDING means no forward outcome has been independently measured yet."}
 
 
+@app.get("/api/ai/providers")
+def ai_provider_options():
+    """Return safe provider availability metadata for the dashboard."""
+    return provider_catalog(settings.ai_choose_best_provider)
+
+
 @app.post("/api/ai/recommendations")
-async def ai_recommendations(exchange=settings.default_exchange, market_type="spot", symbols=None, timeframe="1h"):
-    """Scan public markets and rank candidates from local closed paper-trade outcomes."""
+async def ai_recommendations(
+    exchange=settings.default_exchange,
+    market_type="spot",
+    symbols=None,
+    timeframe="1h",
+    provider: str | None = None,
+):
+    """Scan public markets and rank candidates through the selected advisory provider."""
+    selected_provider = str(provider or settings.ai_choose_best_provider).strip().lower()
+    try:
+        adapter = get_provider(selected_provider)
+    except ProviderUnavailableError as exc:
+        raise HTTPException(400, str(exc))
+
     scan_result = await run_scan(exchange, market_type, symbols, timeframe)
     try:
-        return await run_in_threadpool(
-            analyze_closed_trade_history,
+        result = await run_in_threadpool(
+            adapter.recommend,
             scan_result["results"], market_type, timeframe,
         )
+        result["provider"] = {
+            "id": adapter.provider_id,
+            "name": adapter.display_name,
+            "contract_version": 1,
+        }
+        result["execution"] = "Advisory only; no orders are placed automatically."
+        return result
     except Exception as exc:
-        raise HTTPException(500, f"Local advisor could not rank opportunities: {exc}")
+        logger.exception("AI Choose Best provider failed: %s", adapter.provider_id)
+        raise HTTPException(500, f"AI Choose Best provider could not rank opportunities: {exc}")
 
 
 @app.get("/api/signals")
