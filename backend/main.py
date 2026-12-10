@@ -750,8 +750,10 @@ async def run_scan(exchange=settings.default_exchange, market_type="spot", symbo
         raise HTTPException(400, str(exc))
 
 
+@app.get("/api/vike/scan")
 @app.post("/api/vike/scan")
 async def vike_ai_scan(
+    request: Request,
     symbols: str | None = None,
     request_id: str | None = Header(default=None, alias="X-Request-ID"),
 ):
@@ -761,7 +763,9 @@ async def vike_ai_scan(
     """Scan and technically rank live Vike events; optional model telemetry is isolated."""
     requested = [item.strip().upper().replace("/", "") for item in symbols.split(",") if item.strip()] if symbols else None
     try:
-        candidates = await scan_vike_candidates(requested)
+        # GET is read-only: use persisted canonical candles without triggering collection.
+        # POST remains available for explicit collection-backed scans.
+        candidates = await scan_vike_candidates(requested, collect=request.method != "GET")
         model_artifact = None
         model_state = "DISABLED"
         if settings.ml_shadow_mode_enabled:
