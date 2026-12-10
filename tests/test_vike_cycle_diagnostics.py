@@ -187,6 +187,13 @@ def test_market_coverage_requires_all_symbols_timeframes_and_current_funding(mon
                         "INSERT INTO vike_market_candles VALUES(?,?,?,?,?)",
                         ("bybit_linear", symbol, timeframe, opened, opened + duration - 1),
                     )
+            # Two funding rows can share collected_at_ms because a collector batch
+            # persists them with one timestamp. The coverage query must choose the
+            # newest funding event, not an older row tied on collection time.
+            db.execute(
+                "INSERT INTO vike_funding_observations VALUES(?,?,?,?,?)",
+                ("bybit_linear", symbol, now - 30 * 3_600_000, collection_started + 1, 0.0002),
+            )
             db.execute(
                 "INSERT INTO vike_funding_observations VALUES(?,?,?,?,?)",
                 ("bybit_linear", symbol, now - 8 * 3_600_000, collection_started + 1, 0.0001),
@@ -197,6 +204,10 @@ def test_market_coverage_requires_all_symbols_timeframes_and_current_funding(mon
     )
     assert passed["passed"] is True
     assert len(passed["coverage"]) == 8
+    assert all(
+        passed["coverage"][symbol]["funding"]["funding_time_ms"] == now - 8 * 3_600_000
+        for symbol in vike_market_monitor.SYMBOLS
+    )
 
     with database.connect() as db:
         db.execute(

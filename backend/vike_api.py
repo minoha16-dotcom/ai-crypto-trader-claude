@@ -215,7 +215,7 @@ def _validate_market_data_coverage(source_exchange, symbols, collection_started_
         with connect() as db:
             row = db.execute(
                 """SELECT funding_time_ms,collected_at_ms,funding_rate FROM vike_funding_observations
-                WHERE exchange=? AND symbol=? ORDER BY collected_at_ms DESC LIMIT 1""",
+                WHERE exchange=? AND symbol=? ORDER BY collected_at_ms DESC, funding_time_ms DESC LIMIT 1""",
                 (source_exchange, symbol),
             ).fetchone()
         funding = dict(row) if row else None
