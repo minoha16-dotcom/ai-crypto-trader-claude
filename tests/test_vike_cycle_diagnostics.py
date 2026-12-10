@@ -266,3 +266,43 @@ def test_postgres_session_lock_is_released_after_worker_failure(monkeypatch):
             raise RuntimeError("synthetic stage failure")
     assert any("pg_try_advisory_lock" in sql for sql in calls)
     assert any("pg_advisory_unlock" in sql for sql in calls)
+
+
+def test_market_collection_timeout_covers_sequential_eight_symbol_pass():
+    # 32 provider requests can each use the CCXT 20-second request timeout.
+    assert vike_api.MARKET_COLLECTION_TIMEOUT_SECONDS >= 32 * 20
+
+
+def test_timed_out_collection_reuses_only_a_fully_validated_persisted_snapshot(monkeypatch, tmp_path):
+    _use_sqlite_db(monkeypatch, tmp_path)
+    _patch_fast_stages(monkeypatch)
+    cycle_id = _create_cycle()
+    cycle = vike_api._get_cycle(cycle_id)
+    cycle["stages"]["market_collection"] = {
+        "status": "RETRYABLE", "error_type": "TimeoutError", "started_at_ms": 123456,
+    }
+    vike_api._update_cycle(
+        cycle_id, status="RETRYABLE", current_stage="market_collection",
+        stages=cycle["stages"], results=cycle["results"], error_type="TimeoutError",
+    )
+
+    async def unexpected_collection(provider=None):
+        raise AssertionError("complete persisted snapshot must be reused")
+
+    def validate(source, symbols, collection_started):
+        assert source == "bybit_linear"
+        assert symbols == vike_market_monitor.SYMBOLS
+        assert collection_started == 123456
+        return {"passed": True, "blockers": [], "source_exchange": source}
+
+    monkeypatch.setattr(vike_api, "collect_once", unexpected_collection)
+    monkeypatch.setattr(vike_api, "_validate_market_data_coverage", validate)
+
+    asyncio.run(vike_api._run_cycle(cycle_id))
+    state = vike_api._get_cycle(cycle_id)
+
+    assert state["status"] == "COMPLETED"
+    assert state["stages"]["market_collection"]["recovered_from_persisted_snapshot"] is True
+    assert state["results"]["market_collection"]["status"] == "RECOVERED"
+    assert state["stages"]["market_validation"]["status"] == "COMPLETED"
+    assert state["results"]["simulation"]["horizon_bars"] == 48

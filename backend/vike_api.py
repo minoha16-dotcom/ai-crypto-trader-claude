@@ -27,7 +27,9 @@ _VIKE_CYCLE_ADVISORY_LOCK_KEY = 721904222
 _SQLITE_CYCLE_LOCK = threading.Lock()
 _ACTIVE_CYCLE_TASKS = {}
 logger = logging.getLogger("ai_crypto_trader.vike_research")
-MARKET_COLLECTION_TIMEOUT_SECONDS = 180
+# Eight symbols x (15m/1h/4h candles + funding) are fetched sequentially.
+# Allow a bounded 12-minute window for provider latency and batch persistence.
+MARKET_COLLECTION_TIMEOUT_SECONDS = 720
 OPPORTUNITY_SCAN_TIMEOUT_SECONDS = 90
 FUNDING_MAX_AGE_MS = 24 * 60 * 60 * 1000
 MIN_CLOSED_CANDLES_BY_TIMEFRAME = {"15m": 55, "1h": 5, "4h": 5}
@@ -312,10 +314,45 @@ async def _execute_cycle_stages(cycle_id):
     cycle = _get_cycle(cycle_id)
     source_exchange = cycle["source_exchange"]
     stages = cycle["stages"]
-    # A failed/unfinished coverage gate always causes a fresh collection attempt.
+    results = cycle["results"]
+    # A timed-out collector may already have persisted a complete fresh snapshot.
+    # Reuse it only when the same strict coverage gate proves every required
+    # candle and funding observation was collected after that attempt began.
     if stages.get("market_validation", {}).get("status") != "COMPLETED":
-        stages["market_collection"] = {"status": "PENDING"}
-        _update_cycle(cycle_id, stages=stages)
+        previous_collection = stages.get("market_collection", {})
+        recovered = False
+        if (
+            previous_collection.get("status") == "RETRYABLE"
+            and previous_collection.get("error_type") in ("TimeoutError", "CancelledError")
+        ):
+            collection_started = int(previous_collection.get("started_at_ms") or 0)
+            if collection_started > 0:
+                snapshot_report = await asyncio.to_thread(
+                    _validate_market_data_coverage, source_exchange, SYMBOLS, collection_started,
+                )
+                if snapshot_report["passed"]:
+                    finished_ms = int(time.time() * 1000)
+                    stages["market_collection"] = {
+                        "status": "COMPLETED",
+                        "started_at_ms": collection_started,
+                        "finished_at_ms": finished_ms,
+                        "recovered_from_persisted_snapshot": True,
+                    }
+                    results["market_collection"] = {
+                        "status": "RECOVERED",
+                        "source_exchange": source_exchange,
+                        "errors": 0,
+                        "recovered_from_persisted_snapshot": True,
+                    }
+                    _update_cycle(cycle_id, stages=stages, results=results)
+                    logger.info(
+                        "vike_market_collection_recovered cycle_id=%s source=%s",
+                        cycle_id, source_exchange,
+                    )
+                    recovered = True
+        if not recovered:
+            stages["market_collection"] = {"status": "PENDING"}
+            _update_cycle(cycle_id, stages=stages)
 
     provider = {"bybit_linear": "bybit", "kucoin_futures": "kucoin"}.get(source_exchange)
     if provider is None:
@@ -326,7 +363,7 @@ async def _execute_cycle_stages(cycle_id):
     )
     if (
         market.get("source_exchange") != source_exchange
-        or market.get("status") != "OK"
+        or market.get("status") not in ("OK", "RECOVERED")
         or int(market.get("errors", 0)) != 0
     ):
         raise RuntimeError("MARKET_COLLECTION_NOT_CLEAN")
