@@ -27,7 +27,9 @@ _VIKE_CYCLE_ADVISORY_LOCK_KEY = 721904222
 _SQLITE_CYCLE_LOCK = threading.Lock()
 _ACTIVE_CYCLE_TASKS = {}
 logger = logging.getLogger("ai_crypto_trader.vike_research")
-MARKET_COLLECTION_TIMEOUT_SECONDS = 180
+# Eight symbols x (15m/1h/4h candles + funding) are fetched sequentially.
+# Allow a bounded 12-minute window for provider latency and batch persistence.
+MARKET_COLLECTION_TIMEOUT_SECONDS = 720
 OPPORTUNITY_SCAN_TIMEOUT_SECONDS = 90
 FUNDING_MAX_AGE_MS = 24 * 60 * 60 * 1000
 MIN_CLOSED_CANDLES_BY_TIMEFRAME = {"15m": 55, "1h": 5, "4h": 5}
