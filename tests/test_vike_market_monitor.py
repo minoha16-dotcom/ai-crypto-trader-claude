@@ -328,3 +328,36 @@ def test_bybit_failure_does_not_silently_switch_to_kucoin(monkeypatch):
             symbols=monitor.SYMBOLS[:1], timeframes=("15m",), provider="bybit"
         ))
     assert selected == ["bybit"]
+
+
+def test_persist_funding_refreshes_collected_at_on_duplicate_event(monkeypatch):
+    calls = []
+
+    class DB(_FakeDB):
+        def execute(self, sql, params=()):
+            calls.append((sql, params))
+            return _FakeCursor()
+
+    class Connection:
+        def __enter__(self):
+            return DB()
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(monitor, "connect", Connection)
+    collected_at_ms = 1_800_000_100_000
+    assert monitor._persist_funding(
+        "BTC/USDT:USDT",
+        {"fundingTimestamp": 1_800_000_000_000, "fundingRate": 0.0002,
+         "markPrice": 101.0},
+        collected_at_ms,
+        exchange_id="bybit_linear",
+    ) == 1
+
+    sql, params = calls[0]
+    assert "ON CONFLICT(exchange,symbol,funding_time_ms) DO UPDATE SET" in sql
+    assert "collected_at_ms=excluded.collected_at_ms" in sql
+    assert "funding_rate=excluded.funding_rate" in sql
+    assert "mark_price=excluded.mark_price" in sql
+    assert "excluded.collected_at_ms >= vike_funding_observations.collected_at_ms" in sql
+    assert params[-1] == collected_at_ms
