@@ -13,6 +13,7 @@ class FakeExchange:
         self.has = {"fetchFundingRateHistory": True}
         self.closed = False
         self.funding_since = None
+        self.funding_until = None
 
     async def load_markets(self):
         return self.markets
@@ -26,8 +27,9 @@ class FakeExchange:
             [forming_open, 105, 115, 95, 110, 15],
         ]
 
-    async def fetch_funding_rate_history(self, symbol, since=None, limit=None):
+    async def fetch_funding_rate_history(self, symbol, since=None, limit=None, params=None):
         self.funding_since = since
+        self.funding_until = (params or {}).get("until")
         return [{
             "timestamp": self.now_ms - 8 * 3_600_000,
             "fundingRate": 0.0001,
@@ -62,6 +64,7 @@ def test_only_fully_closed_candles_are_persisted(monkeypatch):
 
     assert report["candles_inserted"] == 3
     assert fake.funding_since == now - monitor.FUNDING_MAX_AGE_MS
+    assert fake.funding_until == now
     assert len(persisted) == 3
     assert sources == ["bybit_linear"] * 3
     assert persistence_threads and all(thread_id != caller_thread for thread_id in persistence_threads)
@@ -93,8 +96,9 @@ def test_collect_once_rejects_stale_funding_even_if_adapter_ignores_since(monkey
     persisted_funding = []
 
     class StaleFundingExchange(FakeExchange):
-        async def fetch_funding_rate_history(self, symbol, since=None, limit=None):
+        async def fetch_funding_rate_history(self, symbol, since=None, limit=None, params=None):
             self.funding_since = since
+            self.funding_until = (params or {}).get("until")
             return [{
                 "timestamp": since - 1,
                 "fundingRate": 0.0001,
@@ -115,6 +119,7 @@ def test_collect_once_rejects_stale_funding_even_if_adapter_ignores_since(monkey
     ))
 
     assert fake.funding_since == now - monitor.FUNDING_MAX_AGE_MS
+    assert fake.funding_until == now
     assert report["funding_inserted"] == 0
     assert persisted_funding == []
 
