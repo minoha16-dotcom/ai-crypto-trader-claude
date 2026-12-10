@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     scan_symbols: str = "BTC/USDT,ETH/USDT,SOL/USDT"
     scan_timeframe: str = "1h"
 
+    # Provider-neutral AI Choose Best; local is free and remains the default.
+    ai_choose_best_provider: str = "local"
+
     # Diagnostic-only Vike inference; never changes scanner or trade decisions.
     ml_shadow_mode_enabled: bool = False
     ml_shadow_model_path: str = ""
