@@ -328,3 +328,63 @@ def test_bybit_failure_does_not_silently_switch_to_kucoin(monkeypatch):
             symbols=monitor.SYMBOLS[:1], timeframes=("15m",), provider="bybit"
         ))
     assert selected == ["bybit"]
+
+
+def test_persist_funding_refreshes_duplicate_and_rejects_older_observation(monkeypatch):
+    import sqlite3
+
+    db = sqlite3.connect(":memory:")
+    db.execute(
+        """CREATE TABLE vike_funding_observations (
+            exchange TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            funding_time_ms BIGINT NOT NULL,
+            funding_rate DOUBLE PRECISION NOT NULL,
+            mark_price DOUBLE PRECISION,
+            collected_at_ms BIGINT NOT NULL,
+            UNIQUE(exchange, symbol, funding_time_ms)
+        )"""
+    )
+    monkeypatch.setattr(monitor, "connect", lambda: db)
+
+    funding = {
+        "fundingTimestamp": 1_800_000_000_000,
+        "fundingRate": 0.0002,
+        "markPrice": 101.0,
+    }
+    first_collected = 1_800_000_010_000
+    refreshed_collected = 1_800_000_020_000
+
+    assert monitor._persist_funding(
+        "BTC/USDT:USDT", funding, first_collected, exchange_id="bybit_linear"
+    ) == 1
+    assert monitor._persist_funding(
+        "BTC/USDT:USDT",
+        {**funding, "fundingRate": 0.0003, "markPrice": 102.0},
+        refreshed_collected,
+        exchange_id="bybit_linear",
+    ) == 1
+
+    row = db.execute(
+        """SELECT funding_rate, mark_price, collected_at_ms
+        FROM vike_funding_observations
+        WHERE exchange=? AND symbol=? AND funding_time_ms=?""",
+        ("bybit_linear", "BTC/USDT:USDT", 1_800_000_000_000),
+    ).fetchone()
+    assert row == (0.0003, 102.0, refreshed_collected)
+
+    # An older worker must not overwrite a more recent observation.
+    assert monitor._persist_funding(
+        "BTC/USDT:USDT",
+        {**funding, "fundingRate": 0.0001, "markPrice": 99.0},
+        first_collected,
+        exchange_id="bybit_linear",
+    ) == 0
+    row = db.execute(
+        """SELECT funding_rate, mark_price, collected_at_ms
+        FROM vike_funding_observations
+        WHERE exchange=? AND symbol=? AND funding_time_ms=?""",
+        ("bybit_linear", "BTC/USDT:USDT", 1_800_000_000_000),
+    ).fetchone()
+    assert row == (0.0003, 102.0, refreshed_collected)
+    db.close()
