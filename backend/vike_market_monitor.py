@@ -30,6 +30,8 @@ TIMEFRAME_MS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000}
 # Backfill enough history for Donchian/indicator warmup and the 48-bar
 # (12-hour) paper horizon. Keep the request bounded across all venues.
 OHLCV_LIMIT = 200
+# Keep the funding query inside the same freshness contract used by the cycle gate.
+FUNDING_MAX_AGE_MS = 24 * 60 * 60 * 1000
 CLIENT_CLOSE_TIMEOUT_SECONDS = 10
 
 # Serialize collector cycles in this process and pause after exchange rate limits.
@@ -441,10 +443,20 @@ async def collect_once(
                         "error": "FUNDING_HISTORY_UNSUPPORTED",
                     })
                 else:
+                    funding_since_ms = max(0, collected - FUNDING_MAX_AGE_MS)
                     funding_rows = await client.fetch_funding_rate_history(
-                        symbol, limit=100
+                        symbol, since=funding_since_ms, limit=100
                     )
                     for funding in funding_rows or []:
+                        funding_time_ms = _funding_timestamp_ms(funding)
+                        # Some venue adapters may ignore the requested start time.
+                        # Never let an old or future event masquerade as a fresh observation.
+                        if (
+                            funding_time_ms is None
+                            or funding_time_ms < funding_since_ms
+                            or funding_time_ms > collected
+                        ):
+                            continue
                         pending_funding.append((symbol, funding))
             except Exception as exc:
                 cooldown = _activate_rate_limit_cooldown(client, exc, exchange_id)
