@@ -1,4 +1,5 @@
 import asyncio
+import threading
 
 import pytest
 
@@ -40,11 +41,15 @@ def test_only_fully_closed_candles_are_persisted(monkeypatch):
     monitor._RATE_LIMIT_COOLDOWNS.clear()
     persisted = []
     sources = []
+    persistence_threads = []
+    caller_thread = threading.get_ident()
     monkeypatch.setattr(monitor, "_now_ms", lambda: now)
-    monkeypatch.setattr(
-        monitor, "_persist_candle",
-        lambda symbol, timeframe, candle, collected, exchange_id="binance_usdm": (sources.append(exchange_id), persisted.append((timeframe, candle[0])))[1] or 1,
-    )
+    def record_candle(symbol, timeframe, candle, collected, exchange_id="binance_usdm", db=None):
+        sources.append(exchange_id)
+        persisted.append((timeframe, candle[0]))
+        persistence_threads.append(threading.get_ident())
+        return 1
+    monkeypatch.setattr(monitor, "_persist_candle", record_candle)
     monkeypatch.setattr(monitor, "_persist_funding", lambda *args, **kwargs: 1)
     monkeypatch.setattr(monitor, "connect", lambda: _FakeConnection())
     fake = FakeExchange(now)
@@ -56,6 +61,7 @@ def test_only_fully_closed_candles_are_persisted(monkeypatch):
     assert report["candles_inserted"] == 3
     assert len(persisted) == 3
     assert sources == ["bybit_linear"] * 3
+    assert persistence_threads and all(thread_id != caller_thread for thread_id in persistence_threads)
     for timeframe, open_time in persisted:
         assert open_time + monitor.TIMEFRAME_MS[timeframe] <= now
     assert fake.closed is False  # Injected clients remain caller-owned.
