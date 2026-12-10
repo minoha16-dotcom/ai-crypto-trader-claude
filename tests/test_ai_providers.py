@@ -121,3 +121,26 @@ def test_nvidia_nim_rejects_duplicate_scanner_candidate_keys(monkeypatch):
     ]
     with pytest.raises(ProviderResponseError, match="duplicate symbol/direction"):
         get_provider("nvidia_nim").recommend(candidates, "spot", "1h")
+
+def test_nvidia_nim_technical_ranking_score_falls_back_to_scanner_score(monkeypatch):
+    monkeypatch.setattr(settings, "nvidia_nim_api_key", "test-secret")
+
+    class FakeResponse:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def read(self):
+            return json.dumps({"choices": [{"message": {"content": json.dumps({
+                "ranking": [
+                    {"symbol": "BTC/USDT", "signal": "LONG", "reason": "Scanner score retained."}
+                ]
+            })}}]}).encode()
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs: FakeResponse())
+    result = get_provider("nvidia_nim").recommend(
+        [{"symbol": "BTC/USDT", "signal": "LONG", "score": 2.75, "price": 100}],
+        "spot", "1h"
+    )
+
+    candidate = result["ranked_opportunities"][0]
+    assert candidate["technical_ranking_score"] == 2.75
+    assert candidate["score"] == 2.75
