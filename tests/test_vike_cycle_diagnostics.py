@@ -291,7 +291,7 @@ def test_timed_out_collection_reuses_only_a_fully_validated_persisted_snapshot(m
 
     def validate(source, symbols, collection_started):
         assert source == "bybit_linear"
-        assert symbols == LIVE_SYMBOLS
+        assert symbols == vike_market_monitor.SYMBOLS
         assert collection_started == 123456
         return {"passed": True, "blockers": [], "source_exchange": source}
 
