@@ -456,7 +456,62 @@ async def _run_cycle(cycle_id):
                              cycle_id, stage, type(exc).__name__)
                 return
             cycle = _get_cycle(cycle_id)
-            verdict = cycle["results"].get("acceptance", {}).get("verdict", "UNKNOWN")
+            acceptance = cycle["results"].get("acceptance", {})
+            verdict = acceptance.get("verdict", "UNKNOWN")
+            if verdict != "ACCEPTED":
+                # Acceptance is a hard gate. Re-open the earliest stage that can
+                # address the reported blockers and invalidate only its downstream
+                # checkpoints so a resume does not falsely skip required work.
+                counts = acceptance.get("counts", {})
+                blockers = set(acceptance.get("blockers", []))
+                if (
+                    counts.get("opportunities", 0) == 0
+                    or counts.get("opportunities_missing_shadow", 0) > 0
+                    or counts.get("source_candle_mismatches", 0) > 0
+                    or counts.get("noncanonical_event_keys", 0) > 0
+                    or blockers.intersection({
+                        "source_candle_lineage", "canonical_event_identity",
+                        "every_opportunity_has_shadow", "forward_research_holdout_guard",
+                    })
+                ):
+                    retry_stage = "opportunity_shadow"
+                elif (
+                    counts.get("paper_simulations", 0) == 0
+                    or counts.get("invalid_simulations", 0) > 0
+                    or counts.get("orphan_simulations", 0) > 0
+                    or "simulation_contract_v2_48_bars" in blockers
+                ):
+                    retry_stage = "simulation"
+                elif (
+                    counts.get("matured_labels", 0) == 0
+                    or counts.get("closed_simulations_missing_label", 0) > 0
+                    or counts.get("invalid_or_training_eligible_labels", 0) > 0
+                    or "matured_labels_consistent_and_ineligible" in blockers
+                ):
+                    retry_stage = "labels"
+                else:
+                    retry_stage = "acceptance"
+
+                retry_index = CYCLE_STAGE_ORDER.index(retry_stage)
+                stages = cycle["stages"]
+                for downstream in CYCLE_STAGE_ORDER[retry_index:]:
+                    stages[downstream] = {"status": "PENDING"}
+                stages[retry_stage] = {
+                    "status": "RETRYABLE",
+                    "error_type": "AcceptanceRejected",
+                    "blockers": sorted(blockers),
+                }
+                _update_cycle(
+                    cycle_id, status="RETRYABLE", current_stage=retry_stage,
+                    stages=stages, results=cycle["results"],
+                    error_type="AcceptanceRejected",
+                )
+                logger.warning(
+                    "vike_cycle_acceptance_blocked cycle_id=%s retry_stage=%s blocker_count=%s",
+                    cycle_id, retry_stage, len(blockers),
+                )
+                return
+
             _update_cycle(cycle_id, status="COMPLETED", current_stage="complete",
                           stages=cycle["stages"], results=cycle["results"], error_type="",
                           finished_at_ms=int(time.time() * 1000))
