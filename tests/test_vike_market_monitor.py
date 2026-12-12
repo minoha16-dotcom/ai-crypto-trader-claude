@@ -539,3 +539,67 @@ def test_candle_conflict_audit_is_append_only_and_preserves_original_row(monkeyp
     ).fetchone()
     assert tuple(stored) == (448.71, 450.0, 448.51, 449.65, 393.49)
     db.close()
+
+
+def test_batch_isolates_historical_candle_conflict_and_persists_fresh_rows(monkeypatch):
+    import json
+    import sqlite3
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE vike_market_candles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        exchange TEXT NOT NULL, symbol TEXT NOT NULL, timeframe TEXT NOT NULL,
+        open_time_ms BIGINT NOT NULL, close_time_ms BIGINT NOT NULL,
+        open DOUBLE PRECISION NOT NULL, high DOUBLE PRECISION NOT NULL,
+        low DOUBLE PRECISION NOT NULL, close DOUBLE PRECISION NOT NULL,
+        volume DOUBLE PRECISION NOT NULL, collected_at_ms BIGINT NOT NULL,
+        UNIQUE(exchange,symbol,timeframe,open_time_ms)
+    )""")
+    db.execute("""CREATE TABLE vike_market_candle_conflicts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        exchange TEXT NOT NULL, market_scope TEXT NOT NULL, symbol TEXT NOT NULL,
+        timeframe TEXT NOT NULL, open_time_ms BIGINT NOT NULL,
+        collected_at_ms BIGINT NOT NULL, source_adapter TEXT NOT NULL,
+        ccxt_version TEXT NOT NULL, mismatch_values_json TEXT NOT NULL,
+        incoming_ohlcv_json TEXT NOT NULL, raw_response_available INTEGER NOT NULL DEFAULT 0,
+        created_at_ms BIGINT NOT NULL,
+        UNIQUE(exchange,symbol,timeframe,open_time_ms,collected_at_ms)
+    )""")
+    old_open = 1_800_000_000_000
+    duration = monitor.TIMEFRAME_MS["15m"]
+    db.execute(
+        "INSERT INTO vike_market_candles "
+        "(exchange,symbol,timeframe,open_time_ms,close_time_ms,open,high,low,close,volume,collected_at_ms) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        ("bybit_linear","BNB/USDT:USDT","15m",old_open,old_open+duration-1,
+         448.71,450.0,448.51,449.65,393.49,1_800_000_001_000),
+    )
+    db.commit()
+    monkeypatch.setattr(monitor, "connect", lambda: db)
+    monkeypatch.setattr(monitor, "_now_ms", lambda: 1_800_000_003_000)
+
+    conflicting = [old_open,448.71,450.0,448.51,449.65,394.25]
+    fresh = [old_open+duration,449.65,451.0,449.0,450.5,120.0]
+    inserted, funding_inserted = monitor._persist_collected_batch(
+        [("BNB/USDT:USDT","15m",conflicting),
+         ("BNB/USDT:USDT","15m",fresh)],
+        [], 1_800_000_004_000, "bybit_linear",
+    )
+
+    assert inserted == 1
+    assert funding_inserted == 0
+    old = db.execute(
+        "SELECT volume FROM vike_market_candles WHERE exchange=? AND symbol=? AND timeframe=? AND open_time_ms=?",
+        ("bybit_linear","BNB/USDT:USDT","15m",old_open),
+    ).fetchone()
+    assert old["volume"] == 393.49
+    new = db.execute(
+        "SELECT volume FROM vike_market_candles WHERE exchange=? AND symbol=? AND timeframe=? AND open_time_ms=?",
+        ("bybit_linear","BNB/USDT:USDT","15m",old_open+duration),
+    ).fetchone()
+    assert new["volume"] == 120.0
+    audit = db.execute("SELECT mismatch_values_json FROM vike_market_candle_conflicts").fetchone()
+    mismatch = json.loads(audit["mismatch_values_json"])
+    assert mismatch == [{"field":"volume","stored":393.49,"incoming":394.25}]
+    db.close()
