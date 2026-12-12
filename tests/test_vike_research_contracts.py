@@ -369,3 +369,61 @@ def test_wfo_excludes_forward_paper_rows_marked_ineligible(tmp_path):
         writer.writeheader()
         writer.writerow(row)
     assert wfo.load_rows(path) == []
+
+
+def test_incremental_simulation_closes_on_early_barrier_without_waiting_for_48():
+    entry_time = 1_800_000_000_000
+    event = {"signal_time_ms": entry_time, "side": "LONG", "stop_price": 98.5, "target_price": 103.0}
+    bars = []
+    for index in range(10):
+        open_time = entry_time + 1 + index * research.BAR_MS
+        bars.append({
+            "open_time_ms": open_time,
+            "close_time_ms": open_time + research.BAR_MS - 1,
+            "high": 101.0, "low": 99.0, "close": 100.0,
+        })
+    bars[-1]["low"] = 98.0
+    result = research._evaluate_simulation_bars(event, bars, bars[-1]["close_time_ms"] + 1)
+    assert result == {
+        "state": "CLOSED", "exit_price": 98.5, "exit_reason": "STOP",
+        "exit_time_ms": bars[-1]["close_time_ms"], "bars_held": 10,
+    }
+
+
+def test_incremental_simulation_keeps_47_bars_pending_and_does_not_bridge_gaps():
+    entry_time = 1_800_000_000_000
+    event = {"signal_time_ms": entry_time, "side": "LONG", "stop_price": 98.5, "target_price": 103.0}
+    bars = []
+    for index in range(47):
+        open_time = entry_time + 1 + index * research.BAR_MS
+        bars.append({
+            "open_time_ms": open_time,
+            "close_time_ms": open_time + research.BAR_MS - 1,
+            "high": 101.0, "low": 99.0, "close": 100.0,
+        })
+    now = bars[-1]["close_time_ms"] + 1
+    assert research._evaluate_simulation_bars(event, bars, now)["reason"] == "HORIZON_INCOMPLETE"
+    gap = [dict(bar) for bar in bars]
+    gap[12]["open_time_ms"] += research.BAR_MS
+    gap[12]["close_time_ms"] += research.BAR_MS
+    assert research._evaluate_simulation_bars(event, gap, now) == {
+        "state": "PENDING", "reason": "DATA_GAP",
+    }
+
+
+def test_incremental_simulation_uses_time_exit_only_at_bar_48():
+    entry_time = 1_800_000_000_000
+    event = {"signal_time_ms": entry_time, "side": "LONG", "stop_price": 98.5, "target_price": 103.0}
+    bars = []
+    for index in range(research.HORIZON_BARS):
+        open_time = entry_time + 1 + index * research.BAR_MS
+        bars.append({
+            "open_time_ms": open_time,
+            "close_time_ms": open_time + research.BAR_MS - 1,
+            "high": 101.0, "low": 99.0, "close": 100.5,
+        })
+    result = research._evaluate_simulation_bars(event, bars, bars[-1]["close_time_ms"] + 1)
+    assert result["state"] == "CLOSED"
+    assert result["exit_reason"] == "TIME"
+    assert result["bars_held"] == 48
+    assert result["exit_time_ms"] == bars[-1]["close_time_ms"]

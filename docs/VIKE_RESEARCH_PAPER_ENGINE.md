@@ -59,6 +59,14 @@ flags. Forward Paper observations cannot become historical development data.
   Missing historical interval rates are not fabricated.
 - Simulation output is written only to `vike_paper_simulations`, not to the
   production paper-position journal.
+- Simulation maturity is incremental: inspect each next contiguous, fully
+  closed 15m candle in order. STOP/TARGET closes on the first qualifying bar
+  without waiting for the remaining horizon; if neither barrier is hit, the
+  event remains pending until all 48 bars are closed, then exits at bar 48.
+  Missing/gapped candles are never bridged. Acceptance reports immature pending
+  opportunities separately and blocks only when an opportunity is mature but
+  still lacks its simulation. Existing pre-v2 rows remain immutable and are
+  not reinterpreted under the v2 horizon.
 
 ## Running the research evaluator
 

@@ -335,13 +335,48 @@ def _has_complete_horizon(bars, entry_time_ms, now_ms):
     return True
 
 
+def _evaluate_simulation_bars(event, bars, now_ms):
+    """Return an early barrier exit or a 48-bar TIME exit; never bridge gaps."""
+    expected_open = int(event["signal_time_ms"]) + 1
+    side = event["side"]
+    for index, bar in enumerate(bars, 1):
+        open_time = int(bar["open_time_ms"])
+        close_time = int(bar["close_time_ms"])
+        if open_time != expected_open or close_time != open_time + BAR_MS - 1:
+            return {"state": "PENDING", "reason": "DATA_GAP"}
+        if close_time >= int(now_ms):
+            return {"state": "PENDING", "reason": "BAR_NOT_CLOSED"}
+        high, low = float(bar["high"]), float(bar["low"])
+        stop_hit = low <= float(event["stop_price"]) if side == "LONG" else high >= float(event["stop_price"])
+        target_hit = high >= float(event["target_price"]) if side == "LONG" else low <= float(event["target_price"])
+        # Conservative tie-break: if both barriers are touched in one OHLC bar, STOP wins.
+        if stop_hit or target_hit:
+            return {
+                "state": "CLOSED",
+                "exit_price": float(event["stop_price"] if stop_hit else event["target_price"]),
+                "exit_reason": "STOP" if stop_hit else "TARGET",
+                "exit_time_ms": close_time,
+                "bars_held": index,
+            }
+        expected_open += BAR_MS
+    if len(bars) == HORIZON_BARS:
+        last = bars[-1]
+        return {
+            "state": "CLOSED", "exit_price": float(last["close"]),
+            "exit_reason": "TIME", "exit_time_ms": int(last["close_time_ms"]),
+            "bars_held": HORIZON_BARS,
+        }
+    return {"state": "PENDING", "reason": "HORIZON_INCOMPLETE"}
+
+
 def simulate_pending_events(limit=100):
-    """Simulate events against stored future candles; incomplete horizons remain pending."""
+    """Process every available closed bar; barrier exits mature early, TIME exits at bar 48."""
     ensure_research_schema()
     fee = float(settings.taker_fee_rate)
     slip = float(settings.slippage_bps) / 10000.0
     if not (0 <= fee < 1 and 0 <= slip < 0.01):
         raise ValueError("Invalid paper simulation fee/slippage assumptions")
+    now_ms = int(time.time() * 1000)
     with connect() as db:
         events = db.execute(
             "SELECT * FROM vike_opportunity_events e WHERE NOT EXISTS "
@@ -355,37 +390,19 @@ def simulate_pending_events(limit=100):
         with connect() as db:
             bars = db.execute(
                 "SELECT * FROM vike_market_candles WHERE exchange=? AND symbol=? AND timeframe='15m' "
-                "AND open_time_ms>? ORDER BY open_time_ms LIMIT ?",
-                (e["source_exchange"], _ccxt_symbol(e["symbol"]), entry_ts - 899999, HORIZON_BARS),
+                "AND open_time_ms>? AND close_time_ms<? ORDER BY open_time_ms LIMIT ?",
+                (e["source_exchange"], _ccxt_symbol(e["symbol"]), entry_ts - 899999, now_ms, HORIZON_BARS),
             ).fetchall()
-        if not _has_complete_horizon(bars, entry_ts, int(time.time() * 1000)):
-            # Never shorten, bridge, or silently skip missing candles. The event
-            # remains pending until the exact 48-bar horizon is complete.
+        outcome = _evaluate_simulation_bars(e, bars, now_ms)
+        if outcome["state"] != "CLOSED":
             pending += 1
             continue
         side = e["side"]
         entry_fill = _adverse_fill(float(e["entry_price"]), side, "ENTRY", slip)
-        exit_price = None
-        exit_reason = "TIME"
-        exit_ts = None
-        bars_held = 0
-        for i, bar in enumerate(bars, 1):
-            high, low = float(bar["high"]), float(bar["low"])
-            stop_hit = low <= e["stop_price"] if side == "LONG" else high >= e["stop_price"]
-            target_hit = high >= e["target_price"] if side == "LONG" else low <= e["target_price"]
-            # Conservative tie-break: when both barriers occur in one OHLC bar,
-            # assume the stop is hit first.
-            if stop_hit or target_hit:
-                exit_price = float(e["stop_price"] if stop_hit else e["target_price"])
-                exit_reason = "STOP" if stop_hit else "TARGET"
-                exit_ts = int(bar["close_time_ms"])
-                bars_held = i
-                break
-        if exit_price is None:
-            last = bars[-1]
-            exit_price = float(last["close"])
-            exit_ts = int(last["close_time_ms"])
-            bars_held = len(bars)
+        exit_price = outcome["exit_price"]
+        exit_reason = outcome["exit_reason"]
+        exit_ts = outcome["exit_time_ms"]
+        bars_held = outcome["bars_held"]
         exit_fill = _adverse_fill(exit_price, side, "EXIT", slip)
         sign = 1.0 if side == "LONG" else -1.0
         risk_per_unit = abs(float(e["entry_price"]) - float(e["stop_price"]))
@@ -401,7 +418,6 @@ def simulate_pending_events(limit=100):
             ).fetchall()
         for fr in funding_rows:
             mark = float(fr["mark_price"] or entry_fill)
-            # Positive funding is paid by longs and received by shorts.
             funding_quote += sign * float(fr["funding_rate"]) * mark
         funding_r = funding_quote / risk_per_unit
         net_r = gross_r - fees_r - funding_r
@@ -416,19 +432,20 @@ def simulate_pending_events(limit=100):
             "funding_source": "STORED_PUBLIC_OBSERVATIONS_ONLY",
         }
         with connect() as db:
-            db.execute(
+            inserted = db.execute(
                 """INSERT INTO vike_paper_simulations
                 (event_key,source_exchange,market_scope,symbol,side,entry_time_ms,exit_time_ms,entry_price,exit_price,
                  stop_price,target_price,exit_reason,gross_r,fees_r,funding_r,net_r,bars_held,
                  status,assumptions_json,created_at_ms)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING RETURNING id""",
                 (e["event_key"], e["source_exchange"], e["market_scope"], e["symbol"], side, entry_ts, exit_ts, entry_fill,
                  exit_fill, e["stop_price"], e["target_price"], exit_reason, gross_r,
                  fees_r, funding_r, net_r, bars_held, "CLOSED",
                  json.dumps(assumptions, sort_keys=True), int(time.time()*1000)),
-            )
-            db.execute("UPDATE vike_opportunity_events SET status='SIMULATED' WHERE event_key=?", (e["event_key"],))
-        completed += 1
+            ).fetchone()
+            if inserted is not None:
+                db.execute("UPDATE vike_opportunity_events SET status='SIMULATED' WHERE event_key=?", (e["event_key"],))
+                completed += 1
     return {
         "completed": completed,
         "pending_maturity": pending,
@@ -551,6 +568,22 @@ def acceptance_report():
 
     event_keys = {row["event_key"] for row in events}
     shadow_keys = {row["event_key"] for row in shadows}
+    unsimulated_events = [row for row in events if row["event_key"] not in {s["event_key"] for s in simulations}]
+    mature_missing_simulation = 0
+    pending_maturity = 0
+    for event in unsimulated_events:
+        with connect() as db:
+            future_bars = db.execute(
+                "SELECT * FROM vike_market_candles WHERE exchange=? AND symbol=? AND timeframe='15m' "
+                "AND open_time_ms>? AND close_time_ms<? ORDER BY open_time_ms LIMIT ?",
+                (event["source_exchange"], _ccxt_symbol(event["symbol"]),
+                 int(event["signal_time_ms"]) - 899999, now, HORIZON_BARS),
+            ).fetchall()
+        progress = _evaluate_simulation_bars(event, future_bars, now)
+        if progress["state"] == "CLOSED":
+            mature_missing_simulation += 1
+        else:
+            pending_maturity += 1
     prediction_keys = {row["event_key"] for row in predictions}
     simulation_keys = {row["event_key"] for row in simulations}
     label_keys = {row["event_key"] for row in labels}
@@ -609,14 +642,19 @@ def acceptance_report():
             assumptions = json.loads(row["assumptions_json"])
         except (TypeError, json.JSONDecodeError):
             assumptions = {}
-        if (
-            assumptions.get("simulation_contract_version") != SIMULATION_CONTRACT_VERSION
-            or assumptions.get("horizon_bars") != HORIZON_BARS
+        # Existing pre-v2 rows are immutable historical records. Validate v2
+        # rows against the current 48-bar contract without reinterpreting legacy rows.
+        contract_version = assumptions.get("simulation_contract_version")
+        if contract_version not in (None, 1, SIMULATION_CONTRACT_VERSION):
+            invalid_simulations += 1
+        elif contract_version == SIMULATION_CONTRACT_VERSION and (
+            assumptions.get("horizon_bars") != HORIZON_BARS
             or assumptions.get("horizon_minutes") != HORIZON_BARS * 15
             or not isinstance(row["bars_held"], int)
             or row["bars_held"] < 1
             or row["bars_held"] > HORIZON_BARS
             or (row["exit_reason"] == "TIME" and row["bars_held"] != HORIZON_BARS)
+            or (row["exit_reason"] in ("STOP", "TARGET") and row["bars_held"] >= HORIZON_BARS)
         ):
             invalid_simulations += 1
 
@@ -658,6 +696,7 @@ def acceptance_report():
         "no_orphan_records": orphan_total == 0,
         "unique_event_chain": duplicate_total == 0,
         "simulation_contract_v2_48_bars": invalid_simulations == 0,
+        "every_mature_opportunity_has_simulation": mature_missing_simulation == 0,
         "matured_labels_consistent_and_ineligible": invalid_labels == 0 and closed_missing_labels == 0,
         "forward_research_holdout_guard": events_outside_forward_window == 0,
     }
@@ -669,6 +708,8 @@ def acceptance_report():
         "model_predictions_missing_when_enabled": model_predictions_missing,
         "paper_simulations": len(simulations),
         "matured_labels": len(labels),
+        "opportunities_pending_maturity": pending_maturity,
+        "mature_opportunities_missing_simulation": mature_missing_simulation,
         "opportunities_missing_shadow": missing_shadow,
         "shadow_identity_mismatches": shadow_identity_mismatches,
         "simulation_identity_mismatches": simulation_identity_mismatches,
