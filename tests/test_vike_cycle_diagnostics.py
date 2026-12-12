@@ -74,22 +74,38 @@ def test_cycle_post_returns_202_immediately_and_is_idempotent(monkeypatch, tmp_p
     assert scheduled == [first_body["cycle_id"], first_body["cycle_id"]]
 
 
-def test_cycle_stages_checkpoint_and_complete_in_order(monkeypatch, tmp_path, caplog):
+def test_rejected_acceptance_blocks_completion_and_reopens_blocked_stage(monkeypatch, tmp_path, caplog):
     caplog.set_level("INFO")
     _use_sqlite_db(monkeypatch, tmp_path)
     _patch_fast_stages(monkeypatch)
+    verdicts = iter(["REJECTED", "ACCEPTED"])
+    def acceptance():
+        verdict = next(verdicts)
+        return {
+            "verdict": verdict,
+            "blockers": ["pipeline_has_matured_chain"] if verdict == "REJECTED" else [],
+            "counts": {"opportunities": 0, "opportunities_missing_shadow": 0},
+            "horizon_bars": 48, "live_orders_enabled": False,
+        }
+    monkeypatch.setattr(vike_api, "acceptance_report", acceptance)
     cycle_id = _create_cycle()
 
     asyncio.run(vike_api._run_cycle(cycle_id))
-    state = vike_api._get_cycle(cycle_id)
+    blocked = vike_api._get_cycle(cycle_id)
+    assert blocked["status"] == "RETRYABLE"
+    assert blocked["current_stage"] == "opportunity_shadow"
+    assert blocked["stages"]["opportunity_shadow"]["status"] == "RETRYABLE"
+    assert blocked["stages"]["simulation"]["status"] == "PENDING"
+    assert blocked["stages"]["labels"]["status"] == "PENDING"
+    assert blocked["stages"]["acceptance"]["status"] == "PENDING"
+    assert blocked["results"]["acceptance"]["verdict"] == "REJECTED"
+    assert "vike_cycle_acceptance_blocked" in caplog.text
 
-    assert state["status"] == "COMPLETED"
-    assert state["current_stage"] == "complete"
-    assert [state["stages"][name]["status"] for name in vike_api.CYCLE_STAGE_ORDER] == ["COMPLETED"] * 6
-    assert state["results"]["simulation"]["horizon_bars"] == 48
-    assert state["results"]["acceptance"]["verdict"] == "REJECTED"
-    assert state["results"]["acceptance"]["live_orders_enabled"] is False
-    assert "vike_cycle_worker_completed" in caplog.text
+    asyncio.run(vike_api._run_cycle(cycle_id))
+    accepted = vike_api._get_cycle(cycle_id)
+    assert accepted["status"] == "COMPLETED"
+    assert accepted["current_stage"] == "complete"
+    assert accepted["results"]["acceptance"]["verdict"] == "ACCEPTED"
     with vike_api._cycle_guard() as acquired:
         assert acquired is True
 
