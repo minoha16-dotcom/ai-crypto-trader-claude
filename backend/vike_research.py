@@ -554,6 +554,41 @@ def acceptance_report():
     prediction_keys = {row["event_key"] for row in predictions}
     simulation_keys = {row["event_key"] for row in simulations}
     label_keys = {row["event_key"] for row in labels}
+    event_by_key = {row["event_key"]: row for row in events}
+    simulation_by_key = {row["event_key"]: row for row in simulations}
+
+    # Matching event_key is necessary but not sufficient: verify the copied
+    # identity and source lineage at every edge of the chain.
+    shadow_identity_mismatches = sum(
+        1 for row in shadows
+        if row["event_key"] in event_by_key and any((
+            row["symbol"] != event_by_key[row["event_key"]]["symbol"],
+            row["side"] != event_by_key[row["event_key"]]["side"],
+            row["timeframe"] != event_by_key[row["event_key"]]["timeframe"],
+            int(row["signal_time_ms"]) != int(event_by_key[row["event_key"]]["signal_time_ms"]),
+        ))
+    )
+    simulation_identity_mismatches = sum(
+        1 for row in simulations
+        if row["event_key"] in event_by_key and any((
+            row["source_exchange"] != event_by_key[row["event_key"]]["source_exchange"],
+            row["market_scope"] != event_by_key[row["event_key"]]["market_scope"],
+            row["symbol"] != event_by_key[row["event_key"]]["symbol"],
+            row["side"] != event_by_key[row["event_key"]]["side"],
+            int(row["entry_time_ms"]) != int(event_by_key[row["event_key"]]["signal_time_ms"]),
+        ))
+    )
+    label_identity_mismatches = sum(
+        1 for row in labels
+        if row["event_key"] in simulation_by_key and row["event_key"] in event_by_key and any((
+            row["source_exchange"] != simulation_by_key[row["event_key"]]["source_exchange"],
+            row["market_scope"] != simulation_by_key[row["event_key"]]["market_scope"],
+            row["symbol"] != event_by_key[row["event_key"]]["symbol"],
+            row["side"] != event_by_key[row["event_key"]]["side"],
+            int(row["signal_time_ms"]) != int(event_by_key[row["event_key"]]["signal_time_ms"]),
+            row["feature_json"] != event_by_key[row["event_key"]]["feature_json"],
+        ))
+    )
 
     missing_shadow = len(event_keys - shadow_keys)
     orphan_shadow = len(shadow_keys - event_keys)
@@ -616,6 +651,9 @@ def acceptance_report():
         "source_candle_lineage": source_mismatches == 0,
         "canonical_event_identity": noncanonical_event_keys == 0,
         "every_opportunity_has_shadow": missing_shadow == 0,
+        "shadow_identity_matches_opportunity": shadow_identity_mismatches == 0,
+        "simulation_identity_matches_opportunity": simulation_identity_mismatches == 0,
+        "label_identity_matches_simulation_and_opportunity": label_identity_mismatches == 0,
         "shadow_model_predictions_complete_when_enabled": shadow_model_check,
         "no_orphan_records": orphan_total == 0,
         "unique_event_chain": duplicate_total == 0,
@@ -632,6 +670,9 @@ def acceptance_report():
         "paper_simulations": len(simulations),
         "matured_labels": len(labels),
         "opportunities_missing_shadow": missing_shadow,
+        "shadow_identity_mismatches": shadow_identity_mismatches,
+        "simulation_identity_mismatches": simulation_identity_mismatches,
+        "label_identity_mismatches": label_identity_mismatches,
         "orphan_shadow_observations": orphan_shadow,
         "orphan_model_predictions": orphan_predictions,
         "orphan_simulations": orphan_simulations,
