@@ -304,17 +304,24 @@ def _persist_candle(symbol, timeframe, candle, collected_at_ms, exchange_id="bin
     expected = (close_time, *values)
     actual = tuple(existing[name] for name in field_names) if existing else None
     if actual != expected:
-        mismatches = [
-            name for name, stored, incoming in zip(field_names, actual or (), expected)
+        mismatch_pairs = [
+            (name, stored, incoming)
+            for name, stored, incoming in zip(field_names, actual or (), expected)
             if stored != incoming
         ]
-        # Preserve immutable historical OHLCV and fail closed, while exposing
-        # the exact row identity and differing fields without request details.
+        mismatches = [name for name, _, _ in mismatch_pairs]
+        mismatch_values = ",".join(
+            f"{name}:stored={stored!r},incoming={incoming!r}"
+            for name, stored, incoming in mismatch_pairs
+        ) or "stored_row_missing"
+        # Preserve immutable historical OHLCV and fail closed. Log only the
+        # conflicting numeric fields and row identity; never request URLs/headers.
         logger.error(
             "vike_market_candle_conflict exchange=%s symbol=%s timeframe=%s "
-            "open_time_ms=%s mismatch_fields=%s",
+            "open_time_ms=%s mismatch_fields=%s mismatch_values=%s",
             exchange_id, symbol, timeframe, int(open_time),
             ",".join(mismatches) if mismatches else "stored_row_missing",
+            mismatch_values,
         )
         raise ValueError("Conflicting duplicate candle differs from the stored OHLCV row")
     return 0
