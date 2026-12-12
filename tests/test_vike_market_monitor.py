@@ -453,7 +453,8 @@ def test_conflicting_persisted_candle_logs_safe_identity_and_mismatch_fields(mon
          100.0, 110.0, 90.0, 105.0, 12.0, 1_800_000_001_000),
     )
     monkeypatch.setattr(monitor, "connect", lambda: db)
-    incoming = [open_time, 100.0, 111.0, 90.0, 106.0, 12.0]
+    # Reproduce the production failure shape: volume differs while OHLC is identical.
+    incoming = [open_time, 100.0, 110.0, 90.0, 105.0, 13.0]
 
     with pytest.raises(ValueError, match="Conflicting duplicate candle"):
         monitor._persist_candle(
@@ -464,6 +465,14 @@ def test_conflicting_persisted_candle_logs_safe_identity_and_mismatch_fields(mon
     assert "vike_market_candle_conflict" in caplog.text
     assert "symbol=ADA/USDT:USDT" in caplog.text
     assert "timeframe=15m" in caplog.text
-    assert "mismatch_fields=high,close" in caplog.text
+    assert "mismatch_fields=volume" in caplog.text
+    assert "mismatch_values=volume:stored=12.0,incoming=13.0" in caplog.text
     assert "open_time_ms=1800000000000" in caplog.text
+    # The immutable stored row must remain untouched after the diagnostic.
+    stored = db.execute(
+        "SELECT high, close, volume FROM vike_market_candles "
+        "WHERE exchange=? AND symbol=? AND timeframe=? AND open_time_ms=?",
+        ("bybit_linear", "ADA/USDT:USDT", "15m", open_time),
+    ).fetchone()
+    assert tuple(stored) == (110.0, 105.0, 12.0)
     db.close()
