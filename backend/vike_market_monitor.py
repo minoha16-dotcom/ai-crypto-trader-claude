@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import json
 import math
 import os
 import re
@@ -192,6 +193,24 @@ def ensure_market_monitor_schema():
             )"""
         )
         db.execute(
+            f"""CREATE TABLE IF NOT EXISTS vike_market_candle_conflicts (
+                id {identity},
+                exchange TEXT NOT NULL,
+                market_scope TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                open_time_ms BIGINT NOT NULL,
+                collected_at_ms BIGINT NOT NULL,
+                source_adapter TEXT NOT NULL,
+                ccxt_version TEXT NOT NULL,
+                mismatch_values_json TEXT NOT NULL,
+                incoming_ohlcv_json TEXT NOT NULL,
+                raw_response_available INTEGER NOT NULL DEFAULT 0,
+                created_at_ms BIGINT NOT NULL,
+                UNIQUE(exchange,symbol,timeframe,open_time_ms,collected_at_ms)
+            )"""
+        )
+        db.execute(
             f"""CREATE TABLE IF NOT EXISTS vike_funding_observations (
                 id {identity},
                 exchange TEXT NOT NULL,
@@ -264,6 +283,51 @@ def _normalize_ohlcv_batch(rows, timeframe):
     return ordered
 
 
+class CandleConflictError(ValueError):
+    """Structured, safe-to-audit immutable historical candle conflict."""
+
+    def __init__(self, *, exchange_id, symbol, timeframe, open_time_ms,
+                 collected_at_ms, mismatch_pairs, incoming_candle):
+        self.exchange_id = str(exchange_id)
+        self.symbol = str(symbol)
+        self.timeframe = str(timeframe)
+        self.open_time_ms = int(open_time_ms)
+        self.collected_at_ms = int(collected_at_ms)
+        self.mismatch_pairs = tuple(mismatch_pairs)
+        self.incoming_candle = tuple(incoming_candle[:6])
+        super().__init__("Conflicting duplicate candle differs from the stored OHLCV row")
+
+
+def _persist_candle_conflict_audit(exc):
+    """Persist conflict evidence on a fresh connection after the candle transaction rolls back."""
+    if not isinstance(exc, CandleConflictError):
+        return 0
+    _, market_scope = provider_identity({
+        "bybit_linear": "bybit", "kucoin_futures": "kucoin",
+        "binance_usdm": "binance",
+    }.get(exc.exchange_id, "bybit"))
+    mismatch_payload = [
+        {"field": name, "stored": stored, "incoming": incoming}
+        for name, stored, incoming in exc.mismatch_pairs
+    ]
+    with connect() as db:
+        cursor = db.execute(
+            """INSERT INTO vike_market_candle_conflicts
+            (exchange,market_scope,symbol,timeframe,open_time_ms,collected_at_ms,
+             source_adapter,ccxt_version,mismatch_values_json,incoming_ohlcv_json,
+             raw_response_available,created_at_ms)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(exchange,symbol,timeframe,open_time_ms,collected_at_ms) DO NOTHING""",
+            (exc.exchange_id, market_scope, exc.symbol, exc.timeframe,
+             exc.open_time_ms, exc.collected_at_ms, "ccxt.fetch_ohlcv",
+             str(getattr(ccxt, "__version__", "unknown")),
+             json.dumps(mismatch_payload, sort_keys=True, allow_nan=False),
+             json.dumps(list(exc.incoming_candle), allow_nan=False),
+             0, _now_ms()),
+        )
+        return max(0, cursor.rowcount)
+
+
 def _persist_candle(symbol, timeframe, candle, collected_at_ms, exchange_id="binance_usdm", db=None):
     """Idempotently persist a candle; accept a shared transaction for batch writes."""
     if timeframe not in TIMEFRAME_MS:
@@ -323,7 +387,11 @@ def _persist_candle(symbol, timeframe, candle, collected_at_ms, exchange_id="bin
             ",".join(mismatches) if mismatches else "stored_row_missing",
             mismatch_values,
         )
-        raise ValueError("Conflicting duplicate candle differs from the stored OHLCV row")
+        raise CandleConflictError(
+            exchange_id=exchange_id, symbol=symbol, timeframe=timeframe,
+            open_time_ms=int(open_time), collected_at_ms=int(collected_at_ms),
+            mismatch_pairs=mismatch_pairs, incoming_candle=candle,
+        )
     return 0
 
 
@@ -508,6 +576,16 @@ async def collect_once(
         logger.warning("vike_market_collection_cancelled")
         raise
     except Exception as exc:
+        # The candle batch transaction has exited and rolled back before this
+        # independent append-only audit write. Never mutate the historical row.
+        if isinstance(exc, CandleConflictError):
+            try:
+                await asyncio.to_thread(_persist_candle_conflict_audit, exc)
+            except Exception as audit_exc:
+                logger.error(
+                    "vike_market_candle_conflict_audit_failed error_type=%s",
+                    type(audit_exc).__name__,
+                )
         # Preserve completed symbols/timeframes before propagating a provider error.
         if pending_candles or pending_funding:
             try:
