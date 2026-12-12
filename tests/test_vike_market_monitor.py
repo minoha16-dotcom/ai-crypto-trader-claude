@@ -479,3 +479,63 @@ def test_conflicting_persisted_candle_logs_safe_identity_and_mismatch_fields(mon
     ).fetchone()
     assert tuple(stored) == (110.0, 105.0, 12.0)
     db.close()
+
+
+def test_candle_conflict_audit_is_append_only_and_preserves_original_row(monkeypatch):
+    import json
+    import sqlite3
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE vike_market_candles (
+        exchange TEXT, symbol TEXT, timeframe TEXT, open_time_ms BIGINT,
+        close_time_ms BIGINT, open DOUBLE PRECISION, high DOUBLE PRECISION,
+        low DOUBLE PRECISION, close DOUBLE PRECISION, volume DOUBLE PRECISION,
+        collected_at_ms BIGINT,
+        UNIQUE(exchange, symbol, timeframe, open_time_ms)
+    )""")
+    db.execute("""CREATE TABLE vike_market_candle_conflicts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        exchange TEXT NOT NULL, market_scope TEXT NOT NULL, symbol TEXT NOT NULL,
+        timeframe TEXT NOT NULL, open_time_ms BIGINT NOT NULL,
+        collected_at_ms BIGINT NOT NULL, source_adapter TEXT NOT NULL,
+        ccxt_version TEXT NOT NULL, mismatch_values_json TEXT NOT NULL,
+        incoming_ohlcv_json TEXT NOT NULL, raw_response_available INTEGER NOT NULL DEFAULT 0,
+        created_at_ms BIGINT NOT NULL,
+        UNIQUE(exchange,symbol,timeframe,open_time_ms,collected_at_ms)
+    )""")
+    open_time = 1_800_000_000_000
+    db.execute(
+        "INSERT INTO vike_market_candles VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        ("bybit_linear", "BNB/USDT:USDT", "15m", open_time,
+         open_time + monitor.TIMEFRAME_MS["15m"] - 1,
+         448.71, 450.0, 448.51, 449.65, 393.49, 1_800_000_001_000),
+    )
+    db.commit()
+    monkeypatch.setattr(monitor, "connect", lambda: db)
+    monkeypatch.setattr(monitor, "_now_ms", lambda: 1_800_000_003_000)
+    incoming = [open_time, 448.71, 450.0, 448.51, 449.65, 394.25]
+
+    with pytest.raises(monitor.CandleConflictError) as caught:
+        monitor._persist_candle(
+            "BNB/USDT:USDT", "15m", incoming, 1_800_000_002_000,
+            exchange_id="bybit_linear",
+        )
+
+    # The production collector writes this only after the batch transaction rolls back.
+    assert monitor._persist_candle_conflict_audit(caught.value) == 1
+    assert monitor._persist_candle_conflict_audit(caught.value) == 0
+    audit = db.execute("SELECT * FROM vike_market_candle_conflicts").fetchone()
+    assert audit["market_scope"] == "BYBIT_LINEAR_PERPETUAL"
+    assert audit["source_adapter"] == "ccxt.fetch_ohlcv"
+    assert audit["raw_response_available"] == 0
+    mismatches = json.loads(audit["mismatch_values_json"])
+    assert mismatches == [{"field": "volume", "incoming": 394.25, "stored": 393.49}]
+    assert json.loads(audit["incoming_ohlcv_json"]) == incoming
+    stored = db.execute(
+        "SELECT open,high,low,close,volume FROM vike_market_candles "
+        "WHERE exchange=? AND symbol=? AND timeframe=? AND open_time_ms=?",
+        ("bybit_linear", "BNB/USDT:USDT", "15m", open_time),
+    ).fetchone()
+    assert tuple(stored) == (448.71, 450.0, 448.51, 449.65, 393.49)
+    db.close()
