@@ -452,6 +452,9 @@ def test_conflicting_persisted_candle_logs_safe_identity_and_mismatch_fields(mon
          open_time + monitor.TIMEFRAME_MS["15m"] - 1,
          100.0, 110.0, 90.0, 105.0, 12.0, 1_800_000_001_000),
     )
+    # The production helper owns a transaction and rolls it back on conflict.
+    # Commit the fixture row first so the test verifies immutable persisted data.
+    db.commit()
     monkeypatch.setattr(monitor, "connect", lambda: db)
     # Reproduce the production failure shape: volume differs while OHLC is identical.
     incoming = [open_time, 100.0, 110.0, 90.0, 105.0, 13.0]
