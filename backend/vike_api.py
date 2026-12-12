@@ -471,7 +471,8 @@ async def _run_cycle(cycle_id):
                     or counts.get("noncanonical_event_keys", 0) > 0
                     or blockers.intersection({
                         "source_candle_lineage", "canonical_event_identity",
-                        "every_opportunity_has_shadow", "forward_research_holdout_guard",
+                        "every_opportunity_has_shadow", "shadow_identity_matches_opportunity",
+                        "forward_research_holdout_guard",
                     })
                 ):
                     retry_stage = "opportunity_shadow"
@@ -480,6 +481,7 @@ async def _run_cycle(cycle_id):
                     or counts.get("invalid_simulations", 0) > 0
                     or counts.get("orphan_simulations", 0) > 0
                     or "simulation_contract_v2_48_bars" in blockers
+                    or "simulation_identity_matches_opportunity" in blockers
                 ):
                     retry_stage = "simulation"
                 elif (
@@ -487,6 +489,7 @@ async def _run_cycle(cycle_id):
                     or counts.get("closed_simulations_missing_label", 0) > 0
                     or counts.get("invalid_or_training_eligible_labels", 0) > 0
                     or "matured_labels_consistent_and_ineligible" in blockers
+                    or "label_identity_matches_simulation_and_opportunity" in blockers
                 ):
                     retry_stage = "labels"
                 else:
