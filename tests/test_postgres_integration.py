@@ -274,3 +274,119 @@ def test_postgres_vike_cycle_lock_serializes_sessions_and_endpoint_returns_202(p
         assert verifier.execute(
             "SELECT pg_advisory_unlock(%s)", (lock_key,)
         ).fetchone()[0] is True
+
+
+def test_postgres_vike_incremental_paper_simulation_and_acceptance(postgres_db, monkeypatch):
+    """PostgreSQL persists early exits idempotently while immature 48-bar events remain pending."""
+    import json
+    from backend import vike_research as research
+
+    monkeypatch.setattr(settings, "taker_fee_rate", 0.0005)
+    monkeypatch.setattr(settings, "slippage_bps", 2.0)
+    research.ensure_research_schema()
+
+    # This is a disposable CI database. Isolate this integration case from prior tests.
+    with connect() as db:
+        for table in ("vike_matured_labels", "vike_paper_simulations",
+                      "vike_shadow_observations", "vike_opportunity_events"):
+            db.execute(f"DELETE FROM {table}")
+
+    now_ms = int(time.time() * 1000)
+    entry_time = (now_ms // research.BAR_MS - 60) * research.BAR_MS - 1
+    created_at = now_ms
+    event_keys = []
+    with connect() as db:
+        for symbol, side, signal_time, bar_count, stop_at in (
+            ("BTCUSDT", "LONG", entry_time, 10, 10),
+            ("ETHUSDT", "LONG", entry_time + research.BAR_MS, 47, None),
+        ):
+            ccxt_symbol = research._ccxt_symbol(symbol)
+            source_open = signal_time - research.BAR_MS + 1
+            h1_close = ((signal_time + 1) // 3_600_000) * 3_600_000 - 1
+            h4_close = ((signal_time + 1) // 14_400_000) * 14_400_000 - 1
+            event_key = f"v2|binance_usdm|BINANCE_USDM_PERPETUAL|{symbol}|{side}|15m|{signal_time}"
+            event_keys.append(event_key)
+            db.execute(
+                "INSERT INTO vike_market_candles(exchange,symbol,timeframe,open_time_ms,close_time_ms,"
+                "open,high,low,close,volume,collected_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("binance_usdm", ccxt_symbol, "15m", source_open, signal_time,
+                 100.0, 101.0, 99.0, 100.0, 10.0, created_at),
+            )
+            for timeframe, close_time, duration in (
+                ("1h", h1_close, 3_600_000), ("4h", h4_close, 14_400_000)
+            ):
+                open_time = close_time - duration + 1
+                db.execute(
+                    "INSERT INTO vike_market_candles(exchange,symbol,timeframe,open_time_ms,close_time_ms,"
+                    "open,high,low,close,volume,collected_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    ("binance_usdm", ccxt_symbol, timeframe, open_time, close_time,
+                     100.0, 101.0, 99.0, 100.0, 10.0, created_at),
+                )
+            db.execute(
+                "INSERT INTO vike_opportunity_events(event_key,source_exchange,market_scope,symbol,side,timeframe,"
+                "signal_time_ms,feature_available_time_ms,htf_1h_close_time_ms,htf_4h_close_time_ms,"
+                "entry_price,atr,stop_price,target_price,feature_json,source_candle_key,status,created_at_ms) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (event_key, "binance_usdm", "BINANCE_USDM_PERPETUAL", symbol, side, "15m",
+                 signal_time, signal_time, h1_close, h4_close, 100.0, 1.0, 98.5, 103.0,
+                 "{}", f"binance_usdm|{symbol}|15m|{source_open}", "PENDING", created_at),
+            )
+            db.execute(
+                "INSERT INTO vike_shadow_observations(event_key,symbol,side,timeframe,signal_time_ms,"
+                "technical_score,features_sha256,model_probability,model_version,artifact_sha256,"
+                "observation_status,outcome_status,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (event_key, symbol, side, "15m", signal_time, 75.0, "b" * 64,
+                 None, None, None, "OBSERVED", "PENDING", "{}"),
+            )
+            for index in range(bar_count):
+                open_time = signal_time + 1 + index * research.BAR_MS
+                close_time = open_time + research.BAR_MS - 1
+                low = 98.0 if stop_at == index + 1 else 99.0
+                db.execute(
+                    "INSERT INTO vike_market_candles(exchange,symbol,timeframe,open_time_ms,close_time_ms,"
+                    "open,high,low,close,volume,collected_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    ("binance_usdm", ccxt_symbol, "15m", open_time, close_time,
+                     100.0, 101.0, low, 100.0, 10.0, created_at),
+                )
+
+    first = research.simulate_pending_events(limit=100)
+    assert first["completed"] == 1
+    assert first["pending_maturity"] == 1
+    with connect() as db:
+        stopped = db.execute(
+            "SELECT exit_reason,bars_held,status,assumptions_json FROM vike_paper_simulations WHERE event_key=?",
+            (event_keys[0],),
+        ).fetchone()
+        pending = db.execute(
+            "SELECT COUNT(*) AS n FROM vike_paper_simulations WHERE event_key=?",
+            (event_keys[1],),
+        ).fetchone()["n"]
+    assert stopped["exit_reason"] == "STOP"
+    assert stopped["bars_held"] == 10
+    assert stopped["status"] == "CLOSED"
+    assumptions = json.loads(stopped["assumptions_json"])
+    assert assumptions["horizon_bars"] == 48
+    assert assumptions["horizon_minutes"] == 720
+    assert pending == 0
+
+    # Re-running the engine cannot duplicate or rewrite the already closed event.
+    second = research.simulate_pending_events(limit=100)
+    assert second["completed"] == 0
+    assert second["pending_maturity"] == 1
+    research.mature_labels(limit=100)
+    acceptance = research.acceptance_report()
+    assert acceptance["verdict"] == "ACCEPTED"
+    assert acceptance["counts"]["opportunities_pending_maturity"] == 1
+    assert acceptance["counts"]["mature_opportunities_missing_simulation"] == 0
+    assert acceptance["checks"]["every_mature_opportunity_has_simulation"]
+
+    with connect() as db:
+        for table in ("vike_matured_labels", "vike_paper_simulations",
+                      "vike_shadow_observations", "vike_opportunity_events"):
+            db.execute(f"DELETE FROM {table}")
+        for symbol in ("BTC/USDT:USDT", "ETH/USDT:USDT"):
+            db.execute(
+                "DELETE FROM vike_market_candles WHERE exchange='binance_usdm' AND symbol=? "
+                "AND open_time_ms>=? AND open_time_ms<?",
+                (symbol, entry_time - 3 * research.BAR_MS, entry_time + 50 * research.BAR_MS),
+            )
