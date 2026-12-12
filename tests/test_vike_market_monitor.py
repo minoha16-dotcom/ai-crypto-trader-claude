@@ -428,3 +428,42 @@ def test_persist_funding_refreshes_duplicate_and_rejects_older_observation(monke
     ).fetchone()
     assert row == (0.0003, 102.0, refreshed_collected)
     db.close()
+
+
+def test_conflicting_persisted_candle_logs_safe_identity_and_mismatch_fields(monkeypatch, caplog):
+    import sqlite3
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute(
+        """CREATE TABLE vike_market_candles (
+            exchange TEXT, symbol TEXT, timeframe TEXT, open_time_ms BIGINT,
+            close_time_ms BIGINT, open DOUBLE PRECISION, high DOUBLE PRECISION,
+            low DOUBLE PRECISION, close DOUBLE PRECISION, volume DOUBLE PRECISION,
+            collected_at_ms BIGINT,
+            UNIQUE(exchange, symbol, timeframe, open_time_ms)
+        )"""
+    )
+    open_time = 1_800_000_000_000
+    db.execute(
+        """INSERT INTO vike_market_candles
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+        ("bybit_linear", "ADA/USDT:USDT", "15m", open_time,
+         open_time + monitor.TIMEFRAME_MS["15m"] - 1,
+         100.0, 110.0, 90.0, 105.0, 12.0, 1_800_000_001_000),
+    )
+    monkeypatch.setattr(monitor, "connect", lambda: db)
+    incoming = [open_time, 100.0, 111.0, 90.0, 106.0, 12.0]
+
+    with pytest.raises(ValueError, match="Conflicting duplicate candle"):
+        monitor._persist_candle(
+            "ADA/USDT:USDT", "15m", incoming, 1_800_000_002_000,
+            exchange_id="bybit_linear",
+        )
+
+    assert "vike_market_candle_conflict" in caplog.text
+    assert "symbol=ADA/USDT:USDT" in caplog.text
+    assert "timeframe=15m" in caplog.text
+    assert "mismatch_fields=high,close" in caplog.text
+    assert "open_time_ms=1800000000000" in caplog.text
+    db.close()
