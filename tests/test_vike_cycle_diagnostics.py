@@ -47,7 +47,8 @@ def _patch_fast_stages(monkeypatch):
         "labels_created": 0, "training_eligible": 0,
     })
     monkeypatch.setattr(vike_api, "acceptance_report", lambda: {
-        "verdict": "REJECTED", "blockers": ["pipeline_has_matured_chain"],
+        "verdict": "ACCEPTED", "blockers": [],
+        "counts": {"opportunities": 1, "paper_simulations": 1, "matured_labels": 1},
         "horizon_bars": 48, "live_orders_enabled": False,
     })
     monkeypatch.setattr(vike_api, "_validate_market_data_coverage", lambda *args: {
