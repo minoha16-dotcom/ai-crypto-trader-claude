@@ -449,17 +449,39 @@ def _persist_funding(symbol, funding, collected_at_ms, exchange_id="binance_usdm
 
 
 def _persist_collected_batch(candles, funding_rows, collected_at_ms, exchange_id):
-    """Persist one provider pass in one DB session, outside the asyncio event loop."""
-    candles_inserted = funding_inserted = 0
+    """Persist a provider pass while isolating immutable historical candle conflicts."""
+    candles_inserted = funding_inserted = conflicts = 0
     with connect() as db:
-        for symbol, timeframe, candle in candles:
-            candles_inserted += _persist_candle(
-                symbol, timeframe, candle, collected_at_ms, exchange_id, db=db
-            )
+        for index, (symbol, timeframe, candle) in enumerate(candles):
+            savepoint = f"vike_candle_{index}"
+            db.execute(f"SAVEPOINT {savepoint}")
+            try:
+                candles_inserted += _persist_candle(
+                    symbol, timeframe, candle, collected_at_ms, exchange_id, db=db
+                )
+            except CandleConflictError as exc:
+                # Roll back only this candle. A stale/revised historical bar must
+                # never discard fresh candles later in the same provider batch.
+                db.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                db.execute(f"RELEASE SAVEPOINT {savepoint}")
+                _persist_candle_conflict_audit(exc)
+                conflicts += 1
+                logger.warning(
+                    "vike_market_candle_conflict_skipped exchange=%s symbol=%s "
+                    "timeframe=%s open_time_ms=%s",
+                    exchange_id, symbol, timeframe, int(candle[0]),
+                )
+            else:
+                db.execute(f"RELEASE SAVEPOINT {savepoint}")
         for symbol, funding in funding_rows:
             funding_inserted += _persist_funding(
                 symbol, funding, collected_at_ms, exchange_id, db=db
             )
+    if conflicts:
+        logger.warning(
+            "vike_market_batch_conflicts_isolated exchange=%s count=%s",
+            exchange_id, conflicts,
+        )
     return candles_inserted, funding_inserted
 
 
