@@ -427,3 +427,82 @@ def test_incremental_simulation_uses_time_exit_only_at_bar_48():
     assert result["exit_reason"] == "TIME"
     assert result["bars_held"] == 48
     assert result["exit_time_ms"] == bars[-1]["close_time_ms"]
+
+
+@pytest.mark.parametrize(
+    ("side", "stop_price", "target_price", "high", "low"),
+    [
+        ("LONG", 98.5, 103.0, 103.2, 99.0),
+        ("SHORT", 101.5, 97.0, 101.0, 96.8),
+    ],
+)
+def test_incremental_simulation_closes_on_target_before_48_bars(
+    side, stop_price, target_price, high, low
+):
+    entry_time = 1_800_000_000_000
+    event = {
+        "signal_time_ms": entry_time,
+        "side": side,
+        "stop_price": stop_price,
+        "target_price": target_price,
+    }
+    bars = []
+    for index in range(3):
+        open_time = entry_time + 1 + index * research.BAR_MS
+        bars.append({
+            "open_time_ms": open_time,
+            "close_time_ms": open_time + research.BAR_MS - 1,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+        })
+    bars[1]["high"] = high
+    bars[1]["low"] = low
+
+    result = research._evaluate_simulation_bars(
+        event, bars, bars[-1]["close_time_ms"] + 1
+    )
+
+    assert result == {
+        "state": "CLOSED",
+        "exit_price": target_price,
+        "exit_reason": "TARGET",
+        "exit_time_ms": bars[1]["close_time_ms"],
+        "bars_held": 2,
+    }
+
+
+@pytest.mark.parametrize(
+    ("side", "stop_price", "target_price", "high", "low"),
+    [
+        ("LONG", 98.5, 103.0, 103.5, 98.0),
+        ("SHORT", 101.5, 97.0, 102.0, 96.5),
+    ],
+)
+def test_incremental_simulation_prefers_stop_when_stop_and_target_hit_same_bar(
+    side, stop_price, target_price, high, low
+):
+    entry_time = 1_800_000_000_000
+    event = {
+        "signal_time_ms": entry_time,
+        "side": side,
+        "stop_price": stop_price,
+        "target_price": target_price,
+    }
+    open_time = entry_time + 1
+    bar = {
+        "open_time_ms": open_time,
+        "close_time_ms": open_time + research.BAR_MS - 1,
+        "high": high,
+        "low": low,
+        "close": 100.0,
+    }
+
+    result = research._evaluate_simulation_bars(
+        event, [bar], bar["close_time_ms"] + 1
+    )
+
+    assert result["state"] == "CLOSED"
+    assert result["exit_reason"] == "STOP"
+    assert result["exit_price"] == stop_price
+    assert result["bars_held"] == 1
