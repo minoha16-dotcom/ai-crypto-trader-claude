@@ -51,6 +51,7 @@ def ensure_research_schema():
             market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL', symbol TEXT NOT NULL,
             side TEXT NOT NULL, entry_time_ms BIGINT NOT NULL, exit_time_ms BIGINT,
             entry_price DOUBLE PRECISION NOT NULL, exit_price DOUBLE PRECISION,
+            entry_reference_price DOUBLE PRECISION, exit_reference_price DOUBLE PRECISION,
             stop_price DOUBLE PRECISION NOT NULL, target_price DOUBLE PRECISION NOT NULL,
             exit_reason TEXT, gross_r DOUBLE PRECISION, fees_r DOUBLE PRECISION,
             funding_r DOUBLE PRECISION, net_r DOUBLE PRECISION,
@@ -75,6 +76,8 @@ def ensure_research_schema():
             db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS source_exchange TEXT NOT NULL DEFAULT 'binance_usdm'")
             db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL'")
             db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS exit_bar INTEGER")
+            db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS entry_reference_price DOUBLE PRECISION")
+            db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS exit_reference_price DOUBLE PRECISION")
             db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS slippage_r DOUBLE PRECISION")
             db.execute("ALTER TABLE vike_matured_labels ADD COLUMN IF NOT EXISTS slippage_r DOUBLE PRECISION NOT NULL DEFAULT 0")
             db.execute("ALTER TABLE vike_matured_labels ADD COLUMN IF NOT EXISTS source_exchange TEXT NOT NULL DEFAULT 'binance_usdm'")
@@ -90,7 +93,9 @@ def ensure_research_schema():
                     if column not in columns:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
             simulation_columns = {row["name"] for row in db.execute("PRAGMA table_info(vike_paper_simulations)").fetchall()}
-            for column, definition in (("exit_bar", "INTEGER"), ("slippage_r", "DOUBLE PRECISION")):
+            for column, definition in (("exit_bar", "INTEGER"), ("slippage_r", "DOUBLE PRECISION"),
+                                      ("entry_reference_price", "DOUBLE PRECISION"),
+                                      ("exit_reference_price", "DOUBLE PRECISION")):
                 if column not in simulation_columns:
                     db.execute(f"ALTER TABLE vike_paper_simulations ADD COLUMN {column} {definition}")
             label_columns = {row["name"] for row in db.execute("PRAGMA table_info(vike_matured_labels)").fetchall()}
@@ -477,11 +482,12 @@ def simulate_pending_events(limit=100):
             inserted = db.execute(
                 """INSERT INTO vike_paper_simulations
                 (event_key,source_exchange,market_scope,symbol,side,entry_time_ms,exit_time_ms,entry_price,exit_price,
-                 stop_price,target_price,exit_reason,gross_r,fees_r,funding_r,net_r,bars_held,exit_bar,slippage_r,
-                 status,assumptions_json,created_at_ms)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING RETURNING id""",
-                (e["event_key"], e["source_exchange"], e["market_scope"], e["symbol"], side, entry_ts, exit_ts, entry_fill,
-                 exit_fill, e["stop_price"], e["target_price"], exit_reason, gross_r,
+                 entry_reference_price,exit_reference_price,stop_price,target_price,exit_reason,gross_r,fees_r,
+                 funding_r,net_r,bars_held,exit_bar,slippage_r,status,assumptions_json,created_at_ms)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING RETURNING id""",
+                (e["event_key"], e["source_exchange"], e["market_scope"], e["symbol"], side, entry_ts, exit_ts,
+                 entry_fill, exit_fill, float(e["entry_price"]), float(exit_price),
+                 e["stop_price"], e["target_price"], exit_reason, gross_r,
                  fees_r, funding_r, net_r, bars_held, bars_held, slippage_r, "CLOSED",
                  json.dumps(assumptions, sort_keys=True), int(time.time()*1000)),
             ).fetchone()
@@ -699,6 +705,22 @@ def acceptance_report():
             or (row["exit_reason"] in ("STOP", "TARGET") and row["bars_held"] >= HORIZON_BARS)
             or row.get("exit_bar") != row.get("bars_held")
             or row.get("slippage_r") is None
+            or row.get("entry_reference_price") is None
+            or row.get("exit_reference_price") is None
+            or not math.isclose(
+                float(row["gross_r"]),
+                ((float(row["exit_reference_price"]) - float(row["entry_reference_price"]))
+                 * (1.0 if row["side"] == "LONG" else -1.0))
+                / abs(float(row["entry_reference_price"]) - float(row["stop_price"])),
+                rel_tol=1e-9, abs_tol=1e-9,
+            )
+            or not math.isclose(
+                float(row["slippage_r"]),
+                (abs(float(row["entry_price"]) - float(row["entry_reference_price"]))
+                 + abs(float(row["exit_price"]) - float(row["exit_reference_price"])))
+                / abs(float(row["entry_reference_price"]) - float(row["stop_price"])),
+                rel_tol=1e-9, abs_tol=1e-9,
+            )
             or not math.isclose(
                 float(row["net_r"]),
                 float(row["gross_r"]) - float(row["fees_r"]) - float(row["slippage_r"]) - float(row["funding_r"]),
