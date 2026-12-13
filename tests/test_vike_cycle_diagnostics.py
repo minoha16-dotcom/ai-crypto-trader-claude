@@ -46,7 +46,7 @@ def _patch_fast_stages(monkeypatch):
     monkeypatch.setattr(vike_api, "mature_labels", lambda limit: {
         "labels_created": 0, "training_eligible": 0,
     })
-    monkeypatch.setattr(vike_api, "acceptance_report", lambda: {
+    monkeypatch.setattr(vike_api, "acceptance_report_read_only", lambda since_ms=None: {
         "verdict": "ACCEPTED", "blockers": [],
         "counts": {"opportunities": 1, "paper_simulations": 1, "matured_labels": 1},
         "horizon_bars": 48, "live_orders_enabled": False,
@@ -88,7 +88,7 @@ def test_rejected_acceptance_blocks_completion_and_reopens_blocked_stage(monkeyp
             "counts": {"opportunities": 0, "opportunities_missing_shadow": 0},
             "horizon_bars": 48, "live_orders_enabled": False,
         }
-    monkeypatch.setattr(vike_api, "acceptance_report", acceptance)
+    monkeypatch.setattr(vike_api, "acceptance_report_read_only", lambda since_ms=None: acceptance())
     cycle_id = _create_cycle()
 
     asyncio.run(vike_api._run_cycle(cycle_id))
