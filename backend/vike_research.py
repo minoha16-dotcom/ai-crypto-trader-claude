@@ -707,6 +707,7 @@ def acceptance_report():
             or row.get("slippage_r") is None
             or row.get("entry_reference_price") is None
             or row.get("exit_reference_price") is None
+            or abs(float(row["entry_reference_price"]) - float(row["stop_price"])) <= 0
             or not math.isclose(
                 float(row["gross_r"]),
                 ((float(row["exit_reference_price"]) - float(row["entry_reference_price"]))
