@@ -32,6 +32,8 @@ logger = logging.getLogger("ai_crypto_trader.vike_research")
 # Allow a bounded 12-minute window for provider latency and batch persistence.
 MARKET_COLLECTION_TIMEOUT_SECONDS = 720
 OPPORTUNITY_SCAN_TIMEOUT_SECONDS = 90
+PAPER_SIMULATION_LIMIT = 25
+MATURED_LABEL_LIMIT = 50
 FUNDING_MAX_AGE_MS = 24 * 60 * 60 * 1000
 MIN_CLOSED_CANDLES_BY_TIMEFRAME = {"15m": 55, "1h": 5, "4h": 5}
 VALIDATION_CANDLE_LIMIT_BY_TIMEFRAME = {"15m": 160, "1h": 80, "4h": 80}
@@ -398,11 +400,11 @@ async def _execute_cycle_stages(cycle_id):
     await _run_stage(cycle_id, "opportunity_shadow", capture)
     await _run_stage(
         cycle_id, "simulation",
-        lambda: asyncio.to_thread(simulate_pending_events, limit=1000),
+        lambda: asyncio.to_thread(simulate_pending_events, limit=PAPER_SIMULATION_LIMIT),
     )
     await _run_stage(
         cycle_id, "labels",
-        lambda: asyncio.to_thread(mature_labels, limit=2000),
+        lambda: asyncio.to_thread(mature_labels, limit=MATURED_LABEL_LIMIT),
     )
     cycle_started_ms = int(_get_cycle(cycle_id)["started_at_ms"] or 0)
     await _run_stage(
@@ -482,6 +484,9 @@ async def _run_cycle(cycle_id):
                     counts.get("paper_simulations", 0) == 0
                     or counts.get("invalid_simulations", 0) > 0
                     or counts.get("orphan_simulations", 0) > 0
+                    or counts.get("invalid_v3_simulations", 0) > 0
+                    or "v3_simulation_accounting_valid" in blockers
+                    or "v3_simulations_present" in blockers
                     or "simulation_contract_v2_48_bars" in blockers
                     or "simulation_identity_matches_opportunity" in blockers
                 ):
@@ -490,6 +495,9 @@ async def _run_cycle(cycle_id):
                     counts.get("matured_labels", 0) == 0
                     or counts.get("closed_simulations_missing_label", 0) > 0
                     or counts.get("invalid_or_training_eligible_labels", 0) > 0
+                    or counts.get("closed_v3_simulations_missing_v3_label", 0) > 0
+                    or counts.get("v3_label_formula_mismatches", 0) > 0
+                    or "v3_matured_label_accounting_valid" in blockers
                     or "matured_labels_consistent_and_ineligible" in blockers
                     or "label_identity_matches_simulation_and_opportunity" in blockers
                 ):
