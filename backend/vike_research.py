@@ -687,7 +687,7 @@ def acceptance_report():
         # Existing pre-v2 rows are immutable historical records. Validate v2
         # rows against the current 48-bar contract without reinterpreting legacy rows.
         contract_version = assumptions.get("simulation_contract_version")
-        if contract_version not in (None, 1, SIMULATION_CONTRACT_VERSION):
+        if contract_version not in (None, 1, 2, SIMULATION_CONTRACT_VERSION):
             invalid_simulations += 1
         elif contract_version == SIMULATION_CONTRACT_VERSION and (
             assumptions.get("horizon_bars") != HORIZON_BARS
