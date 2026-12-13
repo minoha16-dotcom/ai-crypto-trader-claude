@@ -87,7 +87,7 @@ def _log_cycle_stage(cycle_id, stage, started_at, **safe_fields):
     elapsed_ms = int((time.monotonic() - started_at) * 1000)
     fields = " ".join(
         f"{key}={value}" for key, value in sorted(safe_fields.items())
-        if key in {"status", "error_type", "timeout_seconds"}
+        if key in {"status", "error_type", "error_code", "timeout_seconds"}
     )
     logger.info(
         "vike_cycle_stage stage=%s cycle_id=%s elapsed_ms=%s%s",
