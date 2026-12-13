@@ -37,6 +37,8 @@ def test_read_only_v3_gate_accepts_complete_chain_without_schema_writes(monkeypa
         "exit_reason": "TIME", "training_eligible": 0,
     }
 
+    label_rows = [label]
+
     class DB:
         def execute(self, sql, params=()):
             if "FROM vike_opportunity_events" in sql:
@@ -46,7 +48,7 @@ def test_read_only_v3_gate_accepts_complete_chain_without_schema_writes(monkeypa
             elif "FROM vike_paper_simulations" in sql:
                 rows = [simulation]
             elif "FROM vike_matured_labels" in sql:
-                rows = [label]
+                rows = label_rows
             else:
                 raise AssertionError(f"Unexpected query: {sql}")
             return type("Cursor", (), {"fetchall": lambda self: rows})()
@@ -63,4 +65,12 @@ def test_read_only_v3_gate_accepts_complete_chain_without_schema_writes(monkeypa
     assert result["verdict"] == "ACCEPTED"
     assert result["checks"]["v3_simulation_accounting_valid"]
     assert result["checks"]["v3_matured_label_accounting_valid"]
+    assert result["counts"]["v3_matured_labels"] == 1
     assert result["mode"] == "READ_ONLY_AUDIT"
+
+    # A closed V3 simulation without a matured V3 label must fail closed.
+    label_rows.clear()
+    rejected = audit.acceptance_report_read_only()
+    assert rejected["verdict"] == "REJECTED"
+    assert not rejected["checks"]["v3_matured_label_accounting_valid"]
+    assert rejected["counts"]["closed_v3_simulations_missing_v3_label"] == 1
