@@ -323,3 +323,31 @@ def test_timed_out_collection_reuses_only_a_fully_validated_persisted_snapshot(m
     assert state["results"]["market_collection"]["status"] == "RECOVERED"
     assert state["stages"]["market_validation"]["status"] == "COMPLETED"
     assert state["results"]["simulation"]["horizon_bars"] == 48
+
+
+
+def test_data_unavailable_scan_persists_safe_symbol_diagnostics(monkeypatch, tmp_path):
+    _use_sqlite_db(monkeypatch, tmp_path)
+    _patch_fast_stages(monkeypatch)
+
+    async def scan(collect=False, provider=None):
+        return [
+            {"symbol": symbol, "status": "DATA_UNAVAILABLE", "error_type": "VikeMarketDataError"}
+            if symbol == LIVE_SYMBOLS[0]
+            else {"symbol": symbol, "status": "NO_FRESH_DONCHIAN_EVENT"}
+            for symbol in LIVE_SYMBOLS
+        ]
+
+    monkeypatch.setattr(vike_api, "scan_vike_candidates", scan)
+    cycle_id = _create_cycle()
+
+    asyncio.run(vike_api._run_cycle(cycle_id))
+    failed = vike_api._get_cycle(cycle_id)
+    stage = failed["stages"]["opportunity_shadow"]
+    assert failed["status"] == "RETRYABLE"
+    assert failed["current_stage"] == "opportunity_shadow"
+    assert stage["error_code"] == "OPPORTUNITY_SCAN_DATA_UNAVAILABLE"
+    assert len(stage["diagnostics"]) == len(LIVE_SYMBOLS)
+    assert stage["diagnostics"][0]["status"] == "DATA_UNAVAILABLE"
+    assert stage["diagnostics"][0]["error_type"] == "VikeMarketDataError"
+    assert "error" not in stage["diagnostics"][0]
