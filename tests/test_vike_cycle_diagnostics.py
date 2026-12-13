@@ -351,3 +351,57 @@ def test_data_unavailable_scan_persists_safe_symbol_diagnostics(monkeypatch, tmp
     assert stage["diagnostics"][0]["status"] == "DATA_UNAVAILABLE"
     assert stage["diagnostics"][0]["error_type"] == "VikeMarketDataError"
     assert "error" not in stage["diagnostics"][0]
+
+
+
+def test_retry_recollects_when_completed_market_snapshot_is_stale(monkeypatch, tmp_path):
+    _use_sqlite_db(monkeypatch, tmp_path)
+    _patch_fast_stages(monkeypatch)
+    cycle_id = _create_cycle()
+    base_ms = int(time.time() * 1000)
+    collection_calls = {"count": 0}
+    scan_calls = {"count": 0}
+
+    async def collect(provider=None):
+        collection_calls["count"] += 1
+        return {
+            "status": "OK", "source_exchange": "bybit_linear", "errors": 0,
+            "candles_inserted": 8, "funding_inserted": 8,
+        }
+
+    async def validate(*args):
+        latest_close = int(vike_api.time.time() * 1000) - 60_000
+        return {
+            "passed": True, "blockers": [], "source_exchange": "bybit_linear",
+            "coverage": {
+                symbol: {"15m": {"latest_close_time_ms": latest_close}}
+                for symbol in LIVE_SYMBOLS
+            },
+        }
+
+    async def scan(collect=False, provider=None):
+        scan_calls["count"] += 1
+        if scan_calls["count"] == 1:
+            raise RuntimeError("transient scan failure")
+        return [
+            {"symbol": symbol, "status": "NO_FRESH_DONCHIAN_EVENT"}
+            for symbol in LIVE_SYMBOLS
+        ]
+
+    monkeypatch.setattr(vike_api, "collect_once", collect)
+    monkeypatch.setattr(vike_api, "_validate_market_data_coverage", validate)
+    monkeypatch.setattr(vike_api, "scan_vike_candidates", scan)
+
+    asyncio.run(vike_api._run_cycle(cycle_id))
+    first = vike_api._get_cycle(cycle_id)
+    assert first["status"] == "RETRYABLE"
+    assert collection_calls["count"] == 1
+
+    monkeypatch.setattr(vike_api.time, "time", lambda: (base_ms + 31 * 60_000) / 1000)
+    asyncio.run(vike_api._run_cycle(cycle_id))
+    resumed = vike_api._get_cycle(cycle_id)
+    assert resumed["status"] == "COMPLETED"
+    assert collection_calls["count"] == 2
+    assert scan_calls["count"] == 2
+    assert resumed["stages"]["market_collection"]["status"] == "COMPLETED"
+    assert resumed["stages"]["market_validation"]["status"] == "COMPLETED"
