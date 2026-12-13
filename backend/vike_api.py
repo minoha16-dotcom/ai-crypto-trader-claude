@@ -17,9 +17,10 @@ from .vike_market_monitor import (
     collect_once, ensure_market_monitor_schema, provider_identity,
 )
 from .vike_research import (
-    acceptance_report, ensure_research_schema, mature_labels, persist_candidates,
+    ensure_research_schema, mature_labels, persist_candidates,
     research_status, simulate_pending_events,
 )
+from .vike_acceptance_readonly import acceptance_report_read_only
 from .vike_live import scan_vike_candidates
 
 router = APIRouter(prefix="/api/vike/research", tags=["vike-research"])
@@ -403,9 +404,10 @@ async def _execute_cycle_stages(cycle_id):
         cycle_id, "labels",
         lambda: asyncio.to_thread(mature_labels, limit=2000),
     )
+    cycle_started_ms = int(_get_cycle(cycle_id)["started_at_ms"] or 0)
     await _run_stage(
         cycle_id, "acceptance",
-        lambda: asyncio.to_thread(acceptance_report),
+        lambda: asyncio.to_thread(acceptance_report_read_only, since_ms=cycle_started_ms),
     )
 
 
@@ -557,7 +559,7 @@ def _snapshot(cycle):
 @router.get("/acceptance")
 def acceptance():
     try:
-        return acceptance_report()
+        return acceptance_report_read_only()
     except Exception:
         raise HTTPException(503, "Vike acceptance audit is unavailable")
 
