@@ -14,7 +14,7 @@ def test_paper_simulation_uses_48_closed_15m_bars():
     from backend.vike_research import HORIZON_BARS, SIMULATION_CONTRACT_VERSION, BAR_MS
 
     assert HORIZON_BARS == 48
-    assert SIMULATION_CONTRACT_VERSION == 2
+    assert SIMULATION_CONTRACT_VERSION == 3
     assert HORIZON_BARS * BAR_MS == 12 * 60 * 60 * 1000
 
 

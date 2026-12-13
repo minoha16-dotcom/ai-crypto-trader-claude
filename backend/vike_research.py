@@ -21,9 +21,9 @@ from .vike_market_monitor import ensure_market_monitor_schema
 
 LOCKED_START_MS = 1777593600000  # 2026-05-01T00:00:00Z
 LIVE_RESEARCH_START_MS = 1793491200000  # 2026-11-01T00:00:00Z
-# Simulation contract v2: 48 closed 15m bars (12 hours). PR #76 used 16.
+# Simulation contract v3: 48 closed 15m bars with separately audited costs.
 HORIZON_BARS = 48
-SIMULATION_CONTRACT_VERSION = 2
+SIMULATION_CONTRACT_VERSION = 3
 BAR_MS = 900_000
 
 
@@ -51,10 +51,12 @@ def ensure_research_schema():
             market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL', symbol TEXT NOT NULL,
             side TEXT NOT NULL, entry_time_ms BIGINT NOT NULL, exit_time_ms BIGINT,
             entry_price DOUBLE PRECISION NOT NULL, exit_price DOUBLE PRECISION,
+            entry_reference_price DOUBLE PRECISION, exit_reference_price DOUBLE PRECISION,
             stop_price DOUBLE PRECISION NOT NULL, target_price DOUBLE PRECISION NOT NULL,
             exit_reason TEXT, gross_r DOUBLE PRECISION, fees_r DOUBLE PRECISION,
             funding_r DOUBLE PRECISION, net_r DOUBLE PRECISION,
-            bars_held INTEGER, status TEXT NOT NULL, assumptions_json TEXT NOT NULL,
+            bars_held INTEGER, exit_bar INTEGER, slippage_r DOUBLE PRECISION,
+            status TEXT NOT NULL, assumptions_json TEXT NOT NULL,
             created_at_ms BIGINT NOT NULL
         )""")
         db.execute(f"""CREATE TABLE IF NOT EXISTS vike_matured_labels (
@@ -63,7 +65,8 @@ def ensure_research_schema():
             side TEXT NOT NULL, signal_time_ms BIGINT NOT NULL,
             feature_json TEXT NOT NULL, gross_r DOUBLE PRECISION NOT NULL,
             fees_r DOUBLE PRECISION NOT NULL, funding_r DOUBLE PRECISION NOT NULL,
-            net_r DOUBLE PRECISION NOT NULL, label INTEGER NOT NULL,
+            net_r DOUBLE PRECISION NOT NULL, slippage_r DOUBLE PRECISION NOT NULL DEFAULT 0,
+            label INTEGER NOT NULL,
             exit_reason TEXT NOT NULL, matured_at_ms BIGINT NOT NULL,
             training_eligible INTEGER NOT NULL DEFAULT 0
         )""")
@@ -72,6 +75,11 @@ def ensure_research_schema():
             db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL'")
             db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS source_exchange TEXT NOT NULL DEFAULT 'binance_usdm'")
             db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL'")
+            db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS exit_bar INTEGER")
+            db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS entry_reference_price DOUBLE PRECISION")
+            db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS exit_reference_price DOUBLE PRECISION")
+            db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS slippage_r DOUBLE PRECISION")
+            db.execute("ALTER TABLE vike_matured_labels ADD COLUMN IF NOT EXISTS slippage_r DOUBLE PRECISION NOT NULL DEFAULT 0")
             db.execute("ALTER TABLE vike_matured_labels ADD COLUMN IF NOT EXISTS source_exchange TEXT NOT NULL DEFAULT 'binance_usdm'")
             db.execute("ALTER TABLE vike_matured_labels ADD COLUMN IF NOT EXISTS market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL'")
             db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS feature_available_time_ms BIGINT")
@@ -84,6 +92,15 @@ def ensure_research_schema():
                                            ("market_scope", "TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL'")):
                     if column not in columns:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            simulation_columns = {row["name"] for row in db.execute("PRAGMA table_info(vike_paper_simulations)").fetchall()}
+            for column, definition in (("exit_bar", "INTEGER"), ("slippage_r", "DOUBLE PRECISION"),
+                                      ("entry_reference_price", "DOUBLE PRECISION"),
+                                      ("exit_reference_price", "DOUBLE PRECISION")):
+                if column not in simulation_columns:
+                    db.execute(f"ALTER TABLE vike_paper_simulations ADD COLUMN {column} {definition}")
+            label_columns = {row["name"] for row in db.execute("PRAGMA table_info(vike_matured_labels)").fetchall()}
+            if "slippage_r" not in label_columns:
+                db.execute("ALTER TABLE vike_matured_labels ADD COLUMN slippage_r DOUBLE PRECISION NOT NULL DEFAULT 0")
             event_columns = {row["name"] for row in db.execute("PRAGMA table_info(vike_opportunity_events)").fetchall()}
             for column in ("feature_available_time_ms", "htf_1h_close_time_ms", "htf_4h_close_time_ms"):
                 if column not in event_columns:
@@ -319,6 +336,27 @@ def _adverse_fill(price, side, action, slippage):
     return price * (1 + direction * slippage)
 
 
+def _simulation_return_components(*, entry_price, exit_price, entry_fill, exit_fill,
+                                  side, risk_per_unit, fee_rate, funding_quote):
+    """Return auditable R components; funding_r is signed cost (debit positive)."""
+    values = (entry_price, exit_price, entry_fill, exit_fill, risk_per_unit, fee_rate, funding_quote)
+    if side not in ("LONG", "SHORT") or not all(math.isfinite(float(x)) for x in values):
+        raise ValueError("simulation accounting inputs must be finite and side-valid")
+    risk = float(risk_per_unit)
+    fee = float(fee_rate)
+    if risk <= 0 or fee < 0 or fee >= 1:
+        raise ValueError("simulation risk and fee rate are outside valid bounds")
+    sign = 1.0 if side == "LONG" else -1.0
+    gross_r = ((float(exit_price) - float(entry_price)) * sign) / risk
+    fees_r = ((float(entry_fill) + float(exit_fill)) * fee) / risk
+    slippage_r = (abs(float(entry_fill) - float(entry_price))
+                  + abs(float(exit_fill) - float(exit_price))) / risk
+    funding_r = float(funding_quote) / risk
+    net_r = gross_r - fees_r - slippage_r - funding_r
+    return {"gross_r": gross_r, "fees_r": fees_r, "slippage_r": slippage_r,
+            "funding_r": funding_r, "net_r": net_r}
+
+
 def _has_complete_horizon(bars, entry_time_ms, now_ms):
     """Require the exact next 48 contiguous, fully closed 15m bars after entry."""
     if len(bars) != HORIZON_BARS:
@@ -406,9 +444,6 @@ def simulate_pending_events(limit=100):
         exit_fill = _adverse_fill(exit_price, side, "EXIT", slip)
         sign = 1.0 if side == "LONG" else -1.0
         risk_per_unit = abs(float(e["entry_price"]) - float(e["stop_price"]))
-        gross_r = ((exit_fill - entry_fill) * sign) / risk_per_unit
-        fee_quote = (entry_fill + exit_fill) * fee
-        fees_r = fee_quote / risk_per_unit
         funding_quote = 0.0
         with connect() as db:
             funding_rows = db.execute(
@@ -419,8 +454,16 @@ def simulate_pending_events(limit=100):
         for fr in funding_rows:
             mark = float(fr["mark_price"] or entry_fill)
             funding_quote += sign * float(fr["funding_rate"]) * mark
-        funding_r = funding_quote / risk_per_unit
-        net_r = gross_r - fees_r - funding_r
+        components = _simulation_return_components(
+            entry_price=float(e["entry_price"]), exit_price=float(exit_price),
+            entry_fill=entry_fill, exit_fill=exit_fill, side=side,
+            risk_per_unit=risk_per_unit, fee_rate=fee, funding_quote=funding_quote,
+        )
+        gross_r = components["gross_r"]
+        fees_r = components["fees_r"]
+        slippage_r = components["slippage_r"]
+        funding_r = components["funding_r"]
+        net_r = components["net_r"]
         assumptions = {
             "simulation_contract_version": SIMULATION_CONTRACT_VERSION,
             "horizon_bars": HORIZON_BARS,
@@ -430,17 +473,21 @@ def simulate_pending_events(limit=100):
             "stop_atr_multiple": 1.5,
             "target_atr_multiple": 3.0, "same_bar_stop_target_policy": "STOP_FIRST",
             "funding_source": "STORED_PUBLIC_OBSERVATIONS_ONLY",
+            "accounting_contract": "GROSS_MINUS_FEES_MINUS_SLIPPAGE_MINUS_SIGNED_FUNDING_COST",
+            "funding_r_convention": "SIGNED_COST_POSITIVE_DEBIT_NEGATIVE_CREDIT",
+            "exit_bar_definition": "ONE_BASED_BAR_INDEX_FROM_FIRST_CLOSED_POST_SIGNAL_BAR",
         }
         with connect() as db:
             inserted = db.execute(
                 """INSERT INTO vike_paper_simulations
                 (event_key,source_exchange,market_scope,symbol,side,entry_time_ms,exit_time_ms,entry_price,exit_price,
-                 stop_price,target_price,exit_reason,gross_r,fees_r,funding_r,net_r,bars_held,
-                 status,assumptions_json,created_at_ms)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING RETURNING id""",
-                (e["event_key"], e["source_exchange"], e["market_scope"], e["symbol"], side, entry_ts, exit_ts, entry_fill,
-                 exit_fill, e["stop_price"], e["target_price"], exit_reason, gross_r,
-                 fees_r, funding_r, net_r, bars_held, "CLOSED",
+                 entry_reference_price,exit_reference_price,stop_price,target_price,exit_reason,gross_r,fees_r,
+                 funding_r,net_r,bars_held,exit_bar,slippage_r,status,assumptions_json,created_at_ms)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING RETURNING id""",
+                (e["event_key"], e["source_exchange"], e["market_scope"], e["symbol"], side, entry_ts, exit_ts,
+                 entry_fill, exit_fill, float(e["entry_price"]), float(exit_price),
+                 e["stop_price"], e["target_price"], exit_reason, gross_r,
+                 fees_r, funding_r, net_r, bars_held, bars_held, slippage_r, "CLOSED",
                  json.dumps(assumptions, sort_keys=True), int(time.time()*1000)),
             ).fetchone()
             if inserted is not None:
@@ -461,7 +508,7 @@ def mature_labels(limit=500):
     now = int(time.time() * 1000)
     with connect() as db:
         rows = db.execute(
-            """SELECT e.*,s.gross_r,s.fees_r,s.funding_r,s.net_r,s.exit_reason,s.exit_time_ms
+            """SELECT e.*,s.gross_r,s.fees_r,s.funding_r,COALESCE(s.slippage_r,0) AS slippage_r,s.net_r,s.exit_reason,s.exit_time_ms
             FROM vike_opportunity_events e JOIN vike_paper_simulations s USING(event_key)
             WHERE s.status='CLOSED' AND s.exit_time_ms<=?
             AND NOT EXISTS (SELECT 1 FROM vike_matured_labels l WHERE l.event_key=e.event_key)
@@ -477,10 +524,10 @@ def mature_labels(limit=500):
             cur = db.execute(
                 """INSERT INTO vike_matured_labels
                 (event_key,source_exchange,market_scope,symbol,side,signal_time_ms,feature_json,gross_r,fees_r,funding_r,
-                 net_r,label,exit_reason,matured_at_ms,training_eligible)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
+                 net_r,slippage_r,label,exit_reason,matured_at_ms,training_eligible)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
                 (r["event_key"],r["source_exchange"],r["market_scope"],r["symbol"],r["side"],r["signal_time_ms"],r["feature_json"],
-                 r["gross_r"],r["fees_r"],r["funding_r"],r["net_r"],
+                 r["gross_r"],r["fees_r"],r["funding_r"],r["net_r"],r["slippage_r"],
                  int(float(r["net_r"]) > 0),r["exit_reason"],now,eligible),
             )
             created += max(0, cur.rowcount)
@@ -645,7 +692,7 @@ def acceptance_report():
         # Existing pre-v2 rows are immutable historical records. Validate v2
         # rows against the current 48-bar contract without reinterpreting legacy rows.
         contract_version = assumptions.get("simulation_contract_version")
-        if contract_version not in (None, 1, SIMULATION_CONTRACT_VERSION):
+        if contract_version not in (None, 1, 2, SIMULATION_CONTRACT_VERSION):
             invalid_simulations += 1
         elif contract_version == SIMULATION_CONTRACT_VERSION and (
             assumptions.get("horizon_bars") != HORIZON_BARS
@@ -655,6 +702,31 @@ def acceptance_report():
             or row["bars_held"] > HORIZON_BARS
             or (row["exit_reason"] == "TIME" and row["bars_held"] != HORIZON_BARS)
             or (row["exit_reason"] in ("STOP", "TARGET") and row["bars_held"] >= HORIZON_BARS)
+            or row.get("exit_bar") != row.get("bars_held")
+            or row.get("slippage_r") is None
+            or row.get("entry_reference_price") is None
+            or row.get("exit_reference_price") is None
+            or abs(float(row["entry_reference_price"]) - float(row["stop_price"])) <= 0
+            or not math.isclose(
+                float(row["gross_r"]),
+                ((float(row["exit_reference_price"]) - float(row["entry_reference_price"]))
+                 * (1.0 if row["side"] == "LONG" else -1.0))
+                / abs(float(row["entry_reference_price"]) - float(row["stop_price"])),
+                rel_tol=1e-9, abs_tol=1e-9,
+            )
+            or not math.isclose(
+                float(row["slippage_r"]),
+                (abs(float(row["entry_price"]) - float(row["entry_reference_price"]))
+                 + abs(float(row["exit_price"]) - float(row["exit_reference_price"])))
+                / abs(float(row["entry_reference_price"]) - float(row["stop_price"])),
+                rel_tol=1e-9, abs_tol=1e-9,
+            )
+            or not math.isclose(
+                float(row["net_r"]),
+                float(row["gross_r"]) - float(row["fees_r"]) - float(row["slippage_r"]) - float(row["funding_r"]),
+                rel_tol=1e-9, abs_tol=1e-9,
+            )
+            or assumptions.get("accounting_contract") != "GROSS_MINUS_FEES_MINUS_SLIPPAGE_MINUS_SIGNED_FUNDING_COST"
         ):
             invalid_simulations += 1
 
@@ -662,6 +734,11 @@ def acceptance_report():
         1 for row in labels
         if int(row["label"]) != int(float(row["net_r"]) > 0)
         or int(row["training_eligible"]) != 0
+        or not math.isclose(
+            float(row["net_r"]),
+            float(row["gross_r"]) - float(row["fees_r"]) - float(row["slippage_r"]) - float(row["funding_r"]),
+            rel_tol=1e-9, abs_tol=1e-9,
+        )
     )
     duplicate_total = sum(duplicate_counts.values())
     orphan_total = orphan_shadow + orphan_predictions + orphan_simulations + orphan_labels

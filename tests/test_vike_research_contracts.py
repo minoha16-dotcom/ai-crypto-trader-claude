@@ -211,6 +211,9 @@ def test_acceptance_gate_requires_complete_linked_chain_and_rejects_missing_shad
         "simulation_contract_version": research.SIMULATION_CONTRACT_VERSION,
         "horizon_bars": research.HORIZON_BARS,
         "horizon_minutes": research.HORIZON_BARS * 15,
+        "accounting_contract": "GROSS_MINUS_FEES_MINUS_SLIPPAGE_MINUS_SIGNED_FUNDING_COST",
+        "funding_r_convention": "SIGNED_COST_POSITIVE_DEBIT_NEGATIVE_CREDIT",
+        "exit_bar_definition": "ONE_BASED_BAR_INDEX_FROM_FIRST_CLOSED_POST_SIGNAL_BAR",
     }
     now = int(__import__("time").time() * 1000)
     exit_time = signal_time + research.HORIZON_BARS * research.BAR_MS
@@ -248,18 +251,18 @@ def test_acceptance_gate_requires_complete_linked_chain_and_rejects_missing_shad
         )
         db.execute(
             "INSERT INTO vike_paper_simulations(event_key,symbol,side,entry_time_ms,exit_time_ms,"
-            "entry_price,exit_price,stop_price,target_price,exit_reason,gross_r,fees_r,funding_r,"
-            "net_r,bars_held,status,assumptions_json,created_at_ms) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (event_key, "BTCUSDT", "LONG", signal_time, exit_time, 100.0, 101.0, 98.5, 103.0,
-             "TIME", 0.5, 0.1, 0.0, 0.4, 48, "CLOSED",
+            "entry_price,exit_price,entry_reference_price,exit_reference_price,stop_price,target_price,"
+            "exit_reason,gross_r,fees_r,funding_r,net_r,bars_held,exit_bar,slippage_r,status,assumptions_json,created_at_ms) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (event_key, "BTCUSDT", "LONG", signal_time, exit_time, 100.0, 101.0, 100.0, 101.0, 98.5, 103.0,
+             "TIME", 0.6666666666666666, 0.1, 0.0, 0.5666666666666667, 48, 48, 0.0, "CLOSED",
              __import__("json").dumps(assumptions), now),
         )
         db.execute(
             "INSERT INTO vike_matured_labels(event_key,symbol,side,signal_time_ms,feature_json,"
-            "gross_r,fees_r,funding_r,net_r,label,exit_reason,matured_at_ms,training_eligible) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (event_key, "BTCUSDT", "LONG", signal_time, "{}", 0.5, 0.1, 0.0, 0.4,
+            "gross_r,fees_r,funding_r,net_r,slippage_r,label,exit_reason,matured_at_ms,training_eligible) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (event_key, "BTCUSDT", "LONG", signal_time, "{}", 0.6666666666666666, 0.1, 0.0, 0.5666666666666667, 0.0,
              1, "TIME", now, 0),
         )
 
@@ -369,6 +372,41 @@ def test_wfo_excludes_forward_paper_rows_marked_ineligible(tmp_path):
         writer.writeheader()
         writer.writerow(row)
     assert wfo.load_rows(path) == []
+
+
+def test_v3_simulation_accounting_separates_gross_fees_slippage_and_funding():
+    long_case = research._simulation_return_components(
+        entry_price=100.0, exit_price=103.0, entry_fill=100.1, exit_fill=102.9,
+        side="LONG", risk_per_unit=2.0, fee_rate=0.001, funding_quote=0.2,
+    )
+    assert long_case["gross_r"] == pytest.approx(1.5)
+    assert long_case["fees_r"] == pytest.approx((100.1 + 102.9) * 0.001 / 2.0)
+    assert long_case["slippage_r"] == pytest.approx(0.1)
+    assert long_case["funding_r"] == pytest.approx(0.1)
+    assert long_case["net_r"] == pytest.approx(
+        long_case["gross_r"] - long_case["fees_r"] - long_case["slippage_r"] - long_case["funding_r"]
+    )
+
+    short_credit = research._simulation_return_components(
+        entry_price=100.0, exit_price=98.0, entry_fill=99.9, exit_fill=98.1,
+        side="SHORT", risk_per_unit=2.0, fee_rate=0.001, funding_quote=-0.2,
+    )
+    assert short_credit["gross_r"] == pytest.approx(1.0)
+    assert short_credit["funding_r"] == pytest.approx(-0.1)
+    assert short_credit["net_r"] > short_credit["gross_r"] - short_credit["fees_r"] - short_credit["slippage_r"]
+
+
+def test_v3_simulation_accounting_rejects_invalid_risk_and_nonfinite_values():
+    with pytest.raises(ValueError, match="risk and fee rate"):
+        research._simulation_return_components(
+            entry_price=100, exit_price=101, entry_fill=100, exit_fill=101,
+            side="LONG", risk_per_unit=0, fee_rate=0.001, funding_quote=0,
+        )
+    with pytest.raises(ValueError, match="finite"):
+        research._simulation_return_components(
+            entry_price=float("nan"), exit_price=101, entry_fill=100, exit_fill=101,
+            side="LONG", risk_per_unit=1, fee_rate=0.001, funding_quote=0,
+        )
 
 
 def test_incremental_simulation_closes_on_early_barrier_without_waiting_for_48():
