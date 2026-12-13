@@ -509,7 +509,7 @@ def mature_labels(limit=500):
     now = int(time.time() * 1000)
     with connect() as db:
         rows = db.execute(
-            """SELECT e.*,s.gross_r,s.fees_r,s.funding_r,s.slippage_r,s.net_r,s.exit_reason,s.exit_time_ms
+            """SELECT e.*,s.gross_r,s.fees_r,s.funding_r,COALESCE(s.slippage_r,0) AS slippage_r,s.net_r,s.exit_reason,s.exit_time_ms
             FROM vike_opportunity_events e JOIN vike_paper_simulations s USING(event_key)
             WHERE s.status='CLOSED' AND s.exit_time_ms<=?
             AND NOT EXISTS (SELECT 1 FROM vike_matured_labels l WHERE l.event_key=e.event_key)
