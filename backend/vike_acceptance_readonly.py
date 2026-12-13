@@ -39,8 +39,12 @@ def _columns(db, table):
     return {row["name"] for row in db.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
-def acceptance_report_read_only():
-    """Return a V3 and pipeline-integrity report using SELECT statements only."""
+def acceptance_report_read_only(*, since_ms: int | None = None):
+    """Return a V3 and pipeline-integrity report using SELECT statements only.
+
+    When since_ms is supplied, the report is scoped to opportunities created
+    during that cycle and their linked Shadow, simulation, and label rows.
+    """
     now = int(time.time() * 1000)
     with connect() as db:
         schema_missing = {
@@ -58,7 +62,7 @@ def acceptance_report_read_only():
             }
 
         events = [dict(r) for r in db.execute(
-            "SELECT event_key,symbol,side,timeframe,signal_time_ms,source_exchange,market_scope "
+            "SELECT event_key,symbol,side,timeframe,signal_time_ms,source_exchange,market_scope,created_at_ms "
             "FROM vike_opportunity_events"
         ).fetchall()]
         shadows = [dict(r) for r in db.execute(
@@ -70,6 +74,16 @@ def acceptance_report_read_only():
         labels = [dict(r) for r in db.execute(
             "SELECT * FROM vike_matured_labels"
         ).fetchall()]
+
+    if since_ms is not None:
+        scoped_event_keys = {
+            r["event_key"] for r in events
+            if int(r.get("created_at_ms") or 0) >= int(since_ms)
+        }
+        events = [r for r in events if r["event_key"] in scoped_event_keys]
+        shadows = [r for r in shadows if r["event_key"] in scoped_event_keys]
+        simulations = [r for r in simulations if r["event_key"] in scoped_event_keys]
+        labels = [r for r in labels if r["event_key"] in scoped_event_keys]
 
     event_by_key = {r["event_key"]: r for r in events}
     shadow_by_key = {r["event_key"]: r for r in shadows}
@@ -222,6 +236,7 @@ def acceptance_report_read_only():
     return {
         "verdict": "ACCEPTED" if not blockers else "REJECTED",
         "mode": "READ_ONLY_AUDIT", "generated_at_ms": now,
+        "scope": {"since_ms": since_ms, "event_key_count": len(event_keys)},
         "simulation_contract_version": SIMULATION_CONTRACT_VERSION,
         "horizon_bars": HORIZON_BARS, "horizon_minutes": HORIZON_BARS * 15,
         "live_orders_enabled": False, "schema_ok": schema_ok,

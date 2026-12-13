@@ -10,7 +10,7 @@ def test_read_only_v3_gate_accepts_complete_chain_without_schema_writes(monkeypa
     event = {
         "event_key": event_key, "symbol": "BTCUSDT", "side": "LONG",
         "timeframe": "15m", "signal_time_ms": LIVE_RESEARCH_START_MS,
-        "source_exchange": "binance_usdm", "market_scope": "BINANCE_USDM_PERPETUAL",
+        "source_exchange": "binance_usdm", "market_scope": "BINANCE_USDM_PERPETUAL", "created_at_ms": LIVE_RESEARCH_START_MS,
     }
     assumptions = {
         "simulation_contract_version": 3, "horizon_bars": 48,
