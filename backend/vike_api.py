@@ -73,11 +73,21 @@ class MarketDataCoverageError(RuntimeError):
         super().__init__("Vike market-data coverage gate rejected the source snapshot")
 
 
+class OpportunityScanUnavailable(RuntimeError):
+    """Safe, structured diagnostic for an incomplete per-symbol opportunity scan."""
+
+    error_code = "OPPORTUNITY_SCAN_DATA_UNAVAILABLE"
+
+    def __init__(self, diagnostics):
+        self.diagnostics = diagnostics
+        super().__init__(self.error_code)
+
+
 def _log_cycle_stage(cycle_id, stage, started_at, **safe_fields):
     elapsed_ms = int((time.monotonic() - started_at) * 1000)
     fields = " ".join(
         f"{key}={value}" for key, value in sorted(safe_fields.items())
-        if key in {"status", "error_type", "timeout_seconds"}
+        if key in {"status", "error_type", "error_code", "timeout_seconds"}
     )
     logger.info(
         "vike_cycle_stage stage=%s cycle_id=%s elapsed_ms=%s%s",
@@ -330,10 +340,27 @@ async def _run_stage(cycle_id, name, operation, timeout=None):
     except Exception as exc:
         stages[name]["status"] = "RETRYABLE"
         stages[name]["error_type"] = type(exc).__name__
+        error_code = getattr(exc, "error_code", None)
+        if error_code:
+            stages[name]["error_code"] = str(error_code)[:96]
+        diagnostics = getattr(exc, "diagnostics", None)
+        if isinstance(diagnostics, list):
+            # Persist only stable, non-sensitive per-symbol fields.
+            stages[name]["diagnostics"] = [
+                {
+                    "symbol": str(item.get("symbol", ""))[:32],
+                    "status": str(item.get("status", ""))[:48],
+                    "error_type": str(item.get("error_type", ""))[:96],
+                }
+                for item in diagnostics if isinstance(item, dict)
+            ][:8]
         _update_cycle(cycle_id, status="RETRYABLE", current_stage=name,
                       stages=stages, results=results, error_type=type(exc).__name__)
         _log_cycle_stage(cycle_id, f"{name}_failed", started,
-                         status="retryable", error_type=type(exc).__name__)
+                         status="retryable", error_type=type(exc).__name__,
+                         error_code=error_code or "UNCLASSIFIED")
+        logger.exception("vike_cycle_stage_exception cycle_id=%s stage=%s error_type=%s",
+                         cycle_id, name, type(exc).__name__)
         raise
 
 
@@ -381,6 +408,31 @@ async def _execute_cycle_stages(cycle_id):
             stages["market_collection"] = {"status": "PENDING"}
             _update_cycle(cycle_id, stages=stages)
 
+    # A completed validation is a point-in-time snapshot. If a retry resumes
+    # after the 15m feed has aged beyond the scanner's freshness contract,
+    # recollect and revalidate instead of sending stale candles to the scanner.
+    validation = results.get("market_validation", {})
+    coverage = validation.get("coverage", {}) if isinstance(validation, dict) else {}
+    if stages.get("market_validation", {}).get("status") == "COMPLETED" and coverage:
+        now_ms = int(time.time() * 1000)
+        stale_symbols = []
+        for symbol in SYMBOLS:
+            symbol_coverage = coverage.get(symbol, {})
+            candle_coverage = symbol_coverage.get("15m", {}) if isinstance(symbol_coverage, dict) else {}
+            latest_close_ms = candle_coverage.get("latest_close_time_ms") if isinstance(candle_coverage, dict) else None
+            if latest_close_ms is None or now_ms - int(latest_close_ms) > 2 * TIMEFRAME_MS["15m"]:
+                stale_symbols.append(symbol)
+        if stale_symbols:
+            stages["market_collection"] = {"status": "PENDING"}
+            stages["market_validation"] = {"status": "PENDING"}
+            results.pop("market_collection", None)
+            results.pop("market_validation", None)
+            _update_cycle(cycle_id, stages=stages, results=results)
+            logger.warning(
+                "vike_cycle_market_snapshot_stale cycle_id=%s stale_symbol_count=%s max_age_ms=%s",
+                cycle_id, len(stale_symbols), 2 * TIMEFRAME_MS["15m"],
+            )
+
     provider = {"bybit_linear": "bybit", "kucoin_futures": "kucoin"}.get(source_exchange)
     if provider is None:
         raise RuntimeError("UNSUPPORTED_OPERATIONAL_SOURCE")
@@ -411,8 +463,18 @@ async def _execute_cycle_stages(cycle_id):
         candidates = await asyncio.wait_for(
             scan_vike_candidates(collect=False, provider=provider), timeout=OPPORTUNITY_SCAN_TIMEOUT_SECONDS,
         )
-        if len(candidates) != len(SYMBOLS) or any(x.get("status") == "DATA_UNAVAILABLE" for x in candidates):
-            raise RuntimeError("OPPORTUNITY_SCAN_DATA_UNAVAILABLE")
+        diagnostics = [
+            {
+                "symbol": item.get("symbol", ""),
+                "status": item.get("status", "UNKNOWN"),
+                "error_type": item.get("error_type", ""),
+            }
+            for item in candidates if isinstance(item, dict)
+        ]
+        if len(candidates) != len(SYMBOLS) or any(
+            item.get("status") == "DATA_UNAVAILABLE" for item in candidates if isinstance(item, dict)
+        ):
+            raise OpportunityScanUnavailable(diagnostics)
         valid = [x for x in candidates if x.get("event_source") == "DONCHIAN_20_CLOSED_15M"]
         events = await asyncio.to_thread(persist_candidates, valid)
         return {
@@ -488,8 +550,11 @@ async def _run_cycle(cycle_id):
                 _update_cycle(cycle_id, status="RETRYABLE", current_stage=stage,
                               stages=stages, results=cycle["results"],
                               error_type=type(exc).__name__)
-                logger.error("vike_cycle_worker_failed cycle_id=%s stage=%s error_type=%s",
-                             cycle_id, stage, type(exc).__name__)
+                logger.error(
+                    "vike_cycle_worker_failed cycle_id=%s stage=%s error_type=%s error_code=%s",
+                    cycle_id, stage, type(exc).__name__,
+                    getattr(exc, "error_code", "UNCLASSIFIED"),
+                )
                 return
             cycle = _get_cycle(cycle_id)
             acceptance = cycle["results"].get("acceptance", {})
