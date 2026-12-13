@@ -9,6 +9,7 @@ durable, deduplicated lineage. No orders or private exchange endpoints.
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
 
@@ -21,6 +22,8 @@ from .vike_market_monitor import (
 BAR_MS = 900_000
 HOUR_MS = 3_600_000
 FOUR_HOUR_MS = 14_400_000
+
+logger = logging.getLogger(__name__)
 
 
 class VikeMarketDataError(ValueError):
@@ -287,7 +290,17 @@ async def scan_vike_candidates(
     output = []
     for symbol, result in zip(selected, results):
         if isinstance(result, Exception):
-            output.append({"symbol": symbol, "status": "DATA_UNAVAILABLE", "error": str(result)})
+            logger.error(
+                "vike_symbol_scan_failed source_exchange=%s symbol=%s error_type=%s",
+                source_exchange, symbol, type(result).__name__,
+                exc_info=(type(result), result, result.__traceback__),
+            )
+            output.append({
+                "symbol": symbol,
+                "status": "DATA_UNAVAILABLE",
+                "error_type": type(result).__name__,
+                "error": str(result),
+            })
         else:
             output.append(result)
     return output
