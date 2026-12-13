@@ -88,7 +88,8 @@ def acceptance_report_read_only():
     simulation_identity_mismatches = sum(
         1 for key in event_keys & sim_keys
         if any(sim_by_key[key].get(k) != event_by_key[key].get(k)
-               for k in ("symbol", "side", "signal_time_ms"))
+               for k in ("source_exchange", "market_scope", "symbol", "side"))
+        or int(sim_by_key[key].get("entry_time_ms") or -1) != int(event_by_key[key]["signal_time_ms"])
     )
     label_identity_mismatches = sum(
         1 for key in sim_keys & label_keys
@@ -194,7 +195,9 @@ def acceptance_report_read_only():
     checks = {
         "schema_v3_columns_present": schema_ok,
         "every_opportunity_has_shadow": event_keys <= shadow_keys,
+        "no_orphan_shadows": shadow_keys <= event_keys,
         "shadow_identity_matches_opportunity": shadow_identity_mismatches == 0,
+        "every_simulation_has_opportunity": sim_keys <= event_keys,
         "simulation_identity_matches_opportunity": simulation_identity_mismatches == 0,
         "label_identity_matches_simulation": label_keys <= sim_keys and label_identity_mismatches == 0,
         "all_closed_simulations_have_labels": closed_keys <= label_keys,
@@ -208,7 +211,12 @@ def acceptance_report_read_only():
         "all_matured_labels_training_ineligible": labels_training_eligible == 0,
         "paper_label_parity": not parity_mismatches,
         "no_duplicate_event_keys": not any(duplicates.values()),
-        "holdout_forward_guard": all(int(r["signal_time_ms"]) >= LIVE_RESEARCH_START_MS for r in events),
+        "holdout_forward_guard": (
+            all(int(r["signal_time_ms"]) >= LIVE_RESEARCH_START_MS for r in events)
+            and all(int(r["signal_time_ms"]) >= LIVE_RESEARCH_START_MS for r in shadows)
+            and all(int(r["entry_time_ms"]) >= LIVE_RESEARCH_START_MS for r in simulations)
+            and all(int(r["signal_time_ms"]) >= LIVE_RESEARCH_START_MS for r in labels)
+        ),
     }
     blockers.extend(name for name, passed in checks.items() if not passed)
     return {
