@@ -19,8 +19,9 @@ def test_read_only_v3_gate_accepts_complete_chain_without_schema_writes(monkeypa
     }
     simulation = {
         "event_key": event_key, "symbol": "BTCUSDT", "side": "LONG",
-        "signal_time_ms": LIVE_RESEARCH_START_MS, "source_exchange": "binance_usdm",
-        "market_scope": "BINANCE_USDM_PERPETUAL", "status": "CLOSED",
+        "signal_time_ms": LIVE_RESEARCH_START_MS, "entry_time_ms": LIVE_RESEARCH_START_MS,
+        "source_exchange": "binance_usdm", "market_scope": "BINANCE_USDM_PERPETUAL",
+        "status": "CLOSED",
         "exit_time_ms": LIVE_RESEARCH_START_MS + 48 * 900000,
         "entry_reference_price": 100.0, "exit_reference_price": 100.0,
         "entry_price": 100.1, "exit_price": 99.9, "stop_price": 98.0,
@@ -32,7 +33,8 @@ def test_read_only_v3_gate_accepts_complete_chain_without_schema_writes(monkeypa
     label = {
         "event_key": event_key, "source_exchange": "binance_usdm",
         "market_scope": "BINANCE_USDM_PERPETUAL", "symbol": "BTCUSDT",
-        "side": "LONG", "gross_r": 0.0, "fees_r": 0.1,
+        "side": "LONG", "signal_time_ms": LIVE_RESEARCH_START_MS,
+        "gross_r": 0.0, "fees_r": 0.1,
         "slippage_r": 0.1, "funding_r": 0.0, "net_r": -0.2,
         "exit_reason": "TIME", "training_eligible": 0,
     }
