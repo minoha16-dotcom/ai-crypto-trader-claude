@@ -408,6 +408,31 @@ async def _execute_cycle_stages(cycle_id):
             stages["market_collection"] = {"status": "PENDING"}
             _update_cycle(cycle_id, stages=stages)
 
+    # A completed validation is a point-in-time snapshot. If a retry resumes
+    # after the 15m feed has aged beyond the scanner's freshness contract,
+    # recollect and revalidate instead of sending stale candles to the scanner.
+    validation = results.get("market_validation", {})
+    coverage = validation.get("coverage", {}) if isinstance(validation, dict) else {}
+    if stages.get("market_validation", {}).get("status") == "COMPLETED" and coverage:
+        now_ms = int(time.time() * 1000)
+        stale_symbols = []
+        for symbol in SYMBOLS:
+            symbol_coverage = coverage.get(symbol, {})
+            candle_coverage = symbol_coverage.get("15m", {}) if isinstance(symbol_coverage, dict) else {}
+            latest_close_ms = candle_coverage.get("latest_close_time_ms") if isinstance(candle_coverage, dict) else None
+            if latest_close_ms is None or now_ms - int(latest_close_ms) > 2 * TIMEFRAME_MS["15m"]:
+                stale_symbols.append(symbol)
+        if stale_symbols:
+            stages["market_collection"] = {"status": "PENDING"}
+            stages["market_validation"] = {"status": "PENDING"}
+            results.pop("market_collection", None)
+            results.pop("market_validation", None)
+            _update_cycle(cycle_id, stages=stages, results=results)
+            logger.warning(
+                "vike_cycle_market_snapshot_stale cycle_id=%s stale_symbol_count=%s max_age_ms=%s",
+                cycle_id, len(stale_symbols), 2 * TIMEFRAME_MS["15m"],
+            )
+
     provider = {"bybit_linear": "bybit", "kucoin_futures": "kucoin"}.get(source_exchange)
     if provider is None:
         raise RuntimeError("UNSUPPORTED_OPERATIONAL_SOURCE")
