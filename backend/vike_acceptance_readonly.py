@@ -140,6 +140,7 @@ def acceptance_report_read_only():
     }
     label_formula_mismatches = []
     legacy_label_rows = 0
+    v3_label_keys = set()
     for row in labels:
         sim = sim_by_key.get(row["event_key"])
         if sim is None:
@@ -152,6 +153,7 @@ def acceptance_report_read_only():
         # V3 labels must match the full four-cost accounting identity. Legacy
         # labels are checked for exact Paper parity, not retroactively relabeled.
         if assumptions.get("simulation_contract_version") == SIMULATION_CONTRACT_VERSION:
+            v3_label_keys.add(row["event_key"])
             if not math.isclose(
                 float(row["net_r"]),
                 float(row["gross_r"]) - float(row["fees_r"]) - float(row["slippage_r"]) - float(row["funding_r"]),
@@ -183,6 +185,11 @@ def acceptance_report_read_only():
         "labels": len(labels) - len(label_keys),
     }
     labels_training_eligible = sum(1 for row in labels if int(row.get("training_eligible", 0)) != 0)
+    v3_closed_keys = {
+        r["event_key"] for r in v3_rows
+        if r.get("status") == "CLOSED" and r.get("exit_time_ms") is not None
+        and int(r["exit_time_ms"]) <= now
+    }
     blockers = []
     checks = {
         "schema_v3_columns_present": schema_ok,
@@ -193,7 +200,11 @@ def acceptance_report_read_only():
         "all_closed_simulations_have_labels": closed_keys <= label_keys,
         "v3_simulations_present": bool(v3_rows),
         "v3_simulation_accounting_valid": bool(v3_rows) and not invalid_v3,
-        "v3_matured_label_accounting_valid": bool(v3_rows) and not label_formula_mismatches,
+        "v3_matured_label_accounting_valid": (
+            bool(v3_label_keys)
+            and v3_closed_keys <= v3_label_keys
+            and not label_formula_mismatches
+        ),
         "all_matured_labels_training_ineligible": labels_training_eligible == 0,
         "paper_label_parity": not parity_mismatches,
         "no_duplicate_event_keys": not any(duplicates.values()),
@@ -212,6 +223,8 @@ def acceptance_report_read_only():
             "paper_simulations": len(simulations), "matured_labels": len(labels),
             "v3_simulations": len(v3_rows), "invalid_v3_simulations": len(invalid_v3),
             "legacy_matured_labels": legacy_label_rows,
+            "v3_matured_labels": len(v3_label_keys),
+            "closed_v3_simulations_missing_v3_label": len(v3_closed_keys - v3_label_keys),
             "closed_simulations_missing_label": len(closed_keys - label_keys),
             "v3_label_formula_mismatches": len(label_formula_mismatches),
             "training_eligible_labels": labels_training_eligible,
