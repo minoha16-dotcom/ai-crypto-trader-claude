@@ -243,7 +243,7 @@ def _scan_one(symbol: str, source_exchange: str | None = None) -> dict:
             "donchian_upper_20": float(upper),
             "donchian_lower_20": float(lower),
             "raw_breakout_side": raw_side,
-            "breakout_age_ms": max(0, now_ms - int(latest[6])) if raw_side else None,
+            "latest_bar_close_age_ms": max(0, now_ms - int(latest[6])),
             "freshness_limit_ms": 2 * BAR_MS,
             "higher_timeframe_context": "CLOSED_1H_AND_4H_VALIDATED",
         },
