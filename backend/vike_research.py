@@ -444,7 +444,6 @@ def simulate_pending_events(limit=100):
         exit_fill = _adverse_fill(exit_price, side, "EXIT", slip)
         sign = 1.0 if side == "LONG" else -1.0
         risk_per_unit = abs(float(e["entry_price"]) - float(e["stop_price"]))
-        fee_quote = (entry_fill + exit_fill) * fee
         funding_quote = 0.0
         with connect() as db:
             funding_rows = db.execute(
