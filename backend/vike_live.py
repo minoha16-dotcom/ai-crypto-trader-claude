@@ -222,7 +222,32 @@ def _scan_one(symbol: str, source_exchange: str | None = None) -> dict:
     if now_ms - base[-1][6] > 2 * BAR_MS:
         raise VikeMarketDataError(f"{symbol}: stored 15m candle feed is stale")
     candidate = _latest_breakout(symbol, base, h1, h4, now_ms, source_exchange)
-    return candidate or {"symbol": symbol, "status": "NO_FRESH_DONCHIAN_EVENT"}
+    if candidate:
+        return candidate
+    # Per-symbol evidence for explaining a zero-candidate scan.
+    latest = base[-1]
+    prior = base[-21:-1]
+    upper = max(row[2] for row in prior)
+    lower = min(row[3] for row in prior)
+    close = float(latest[4])
+    raw_side = "LONG" if close > upper else "SHORT" if close < lower else None
+    return {
+        "symbol": symbol,
+        "status": "NO_FRESH_DONCHIAN_EVENT",
+        "diagnostics": {
+            "timeframe": "15m",
+            "lookback_bars": 20,
+            "latest_closed_candle_open_time_ms": int(latest[0]),
+            "latest_closed_candle_close_time_ms": int(latest[6]),
+            "latest_close": close,
+            "donchian_upper_20": float(upper),
+            "donchian_lower_20": float(lower),
+            "raw_breakout_side": raw_side,
+            "breakout_age_ms": max(0, now_ms - int(latest[6])) if raw_side else None,
+            "freshness_limit_ms": 2 * BAR_MS,
+            "higher_timeframe_context": "CLOSED_1H_AND_4H_VALIDATED",
+        },
+    }
 
 
 async def scan_vike_candidates(
