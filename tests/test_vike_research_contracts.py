@@ -255,14 +255,14 @@ def test_acceptance_gate_requires_complete_linked_chain_and_rejects_missing_shad
             "exit_reason,gross_r,fees_r,funding_r,net_r,bars_held,exit_bar,slippage_r,status,assumptions_json,created_at_ms) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (event_key, "BTCUSDT", "LONG", signal_time, exit_time, 100.0, 101.0, 100.0, 101.0, 98.5, 103.0,
-             "TIME", 0.5, 0.1, 0.0, 0.4, 48, 48, 0.0, "CLOSED",
+             "TIME", 0.6666666666666666, 0.1, 0.0, 0.5666666666666667, 48, 48, 0.0, "CLOSED",
              __import__("json").dumps(assumptions), now),
         )
         db.execute(
             "INSERT INTO vike_matured_labels(event_key,symbol,side,signal_time_ms,feature_json,"
             "gross_r,fees_r,funding_r,net_r,slippage_r,label,exit_reason,matured_at_ms,training_eligible) "
             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (event_key, "BTCUSDT", "LONG", signal_time, "{}", 0.5, 0.1, 0.0, 0.4, 0.0,
+            (event_key, "BTCUSDT", "LONG", signal_time, "{}", 0.6666666666666666, 0.1, 0.0, 0.5666666666666667, 0.0,
              1, "TIME", now, 0),
         )
 
