@@ -251,10 +251,10 @@ def test_acceptance_gate_requires_complete_linked_chain_and_rejects_missing_shad
         )
         db.execute(
             "INSERT INTO vike_paper_simulations(event_key,symbol,side,entry_time_ms,exit_time_ms,"
-            "entry_price,exit_price,stop_price,target_price,exit_reason,gross_r,fees_r,funding_r,"
-            "net_r,bars_held,exit_bar,slippage_r,status,assumptions_json,created_at_ms) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (event_key, "BTCUSDT", "LONG", signal_time, exit_time, 100.0, 101.0, 98.5, 103.0,
+            "entry_price,exit_price,entry_reference_price,exit_reference_price,stop_price,target_price,"
+            "exit_reason,gross_r,fees_r,funding_r,net_r,bars_held,exit_bar,slippage_r,status,assumptions_json,created_at_ms) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (event_key, "BTCUSDT", "LONG", signal_time, exit_time, 100.0, 101.0, 100.0, 101.0, 98.5, 103.0,
              "TIME", 0.5, 0.1, 0.0, 0.4, 48, 48, 0.0, "CLOSED",
              __import__("json").dumps(assumptions), now),
         )
