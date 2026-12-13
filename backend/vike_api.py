@@ -43,6 +43,30 @@ CYCLE_STAGE_ORDER = (
 )
 
 
+def _is_clean_no_signal(acceptance, opportunity_result, stages):
+    """Recognize a healthy scan with zero fresh events without weakening acceptance."""
+    counts = acceptance.get("counts", {})
+    blockers = set(acceptance.get("blockers", []))
+    expected_empty_scope_blockers = {
+        "v3_simulations_present",
+        "v3_simulation_accounting_valid",
+        "v3_matured_label_accounting_valid",
+    }
+    return (
+        opportunity_result.get("candidate_count") == 0
+        and not opportunity_result.get("errors")
+        and counts.get("opportunities", 0) == 0
+        and counts.get("shadow_observations", 0) == 0
+        and counts.get("paper_simulations", 0) == 0
+        and counts.get("matured_labels", 0) == 0
+        and blockers == expected_empty_scope_blockers
+        and all(stages.get(name, {}).get("status") == "COMPLETED" for name in (
+            "market_collection", "market_validation", "opportunity_shadow",
+            "simulation", "labels",
+        ))
+    )
+
+
 class MarketDataCoverageError(RuntimeError):
     def __init__(self, report):
         self.report = report
@@ -463,6 +487,27 @@ async def _run_cycle(cycle_id):
             acceptance = cycle["results"].get("acceptance", {})
             verdict = acceptance.get("verdict", "UNKNOWN")
             if verdict != "ACCEPTED":
+                # Zero fresh events is a terminal NO_SIGNAL outcome, not a retry.
+                # Keep the audit verdict REJECTED; NO_SIGNAL is not V3 acceptance.
+                if _is_clean_no_signal(
+                    acceptance,
+                    cycle["results"].get("opportunity_shadow", {}),
+                    cycle["stages"],
+                ):
+                    results = cycle["results"]
+                    results["cycle_outcome"] = "NO_SIGNAL"
+                    results["no_signal_reason"] = "NO_FRESH_DONCHIAN_20_EVENT"
+                    _update_cycle(
+                        cycle_id, status="COMPLETED", current_stage="complete",
+                        stages=cycle["stages"], results=results, error_type="",
+                        finished_at_ms=int(time.time() * 1000),
+                    )
+                    logger.info(
+                        "vike_cycle_worker_completed cycle_id=%s outcome=NO_SIGNAL acceptance_verdict=%s",
+                        cycle_id, verdict,
+                    )
+                    return
+
                 # Acceptance is a hard gate. Re-open the earliest stage that can
                 # address the reported blockers and invalidate only its downstream
                 # checkpoints so a resume does not falsely skip required work.
