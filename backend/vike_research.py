@@ -712,6 +712,11 @@ def acceptance_report():
         1 for row in labels
         if int(row["label"]) != int(float(row["net_r"]) > 0)
         or int(row["training_eligible"]) != 0
+        or not math.isclose(
+            float(row["net_r"]),
+            float(row["gross_r"]) - float(row["fees_r"]) - float(row["slippage_r"]) - float(row["funding_r"]),
+            rel_tol=1e-9, abs_tol=1e-9,
+        )
     )
     duplicate_total = sum(duplicate_counts.values())
     orphan_total = orphan_shadow + orphan_predictions + orphan_simulations + orphan_labels
