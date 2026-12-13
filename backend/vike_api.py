@@ -417,6 +417,14 @@ async def _execute_cycle_stages(cycle_id):
         events = await asyncio.to_thread(persist_candidates, valid)
         return {
             "candidate_count": len(valid), **events,
+            "symbol_diagnostics": [
+                {
+                    "symbol": item.get("symbol"),
+                    "status": item.get("status", "CANDIDATE"),
+                    "diagnostics": item.get("diagnostics", {}),
+                }
+                for item in candidates
+            ],
             "opportunity_rows_inserted": events.get("inserted", 0),
             "shadow_rows_inserted": events.get("shadow_observations_inserted", 0),
         }
