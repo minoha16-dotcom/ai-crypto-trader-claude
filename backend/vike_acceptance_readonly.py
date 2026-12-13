@@ -182,6 +182,7 @@ def acceptance_report_read_only():
         "simulations": len(simulations) - len(sim_keys),
         "labels": len(labels) - len(label_keys),
     }
+    labels_training_eligible = sum(1 for row in labels if int(row.get("training_eligible", 0)) != 0)
     blockers = []
     checks = {
         "schema_v3_columns_present": schema_ok,
@@ -193,6 +194,7 @@ def acceptance_report_read_only():
         "v3_simulations_present": bool(v3_rows),
         "v3_simulation_accounting_valid": bool(v3_rows) and not invalid_v3,
         "v3_matured_label_accounting_valid": bool(v3_rows) and not label_formula_mismatches,
+        "all_matured_labels_training_ineligible": labels_training_eligible == 0,
         "paper_label_parity": not parity_mismatches,
         "no_duplicate_event_keys": not any(duplicates.values()),
         "holdout_forward_guard": all(int(r["signal_time_ms"]) >= LIVE_RESEARCH_START_MS for r in events),
@@ -212,6 +214,7 @@ def acceptance_report_read_only():
             "legacy_matured_labels": legacy_label_rows,
             "closed_simulations_missing_label": len(closed_keys - label_keys),
             "v3_label_formula_mismatches": len(label_formula_mismatches),
+            "training_eligible_labels": labels_training_eligible,
             "paper_label_parity_mismatches": len(set(parity_mismatches)),
         },
         "note": "Pipeline-integrity acceptance only; it does not establish profitability or approve a model. This function performs SELECT-only reads and never initializes schema.",
