@@ -369,7 +369,7 @@ def test_retry_recollects_when_completed_market_snapshot_is_stale(monkeypatch, t
             "candles_inserted": 8, "funding_inserted": 8,
         }
 
-    async def validate(*args):
+    def validate(*args):
         latest_close = int(vike_api.time.time() * 1000) - 60_000
         return {
             "passed": True, "blockers": [], "source_exchange": "bybit_linear",
