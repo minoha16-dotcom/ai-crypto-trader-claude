@@ -70,6 +70,27 @@ def ensure_research_schema():
             exit_reason TEXT NOT NULL, matured_at_ms BIGINT NOT NULL,
             training_eligible INTEGER NOT NULL DEFAULT 0
         )""")
+        db.execute(f"""CREATE TABLE IF NOT EXISTS vike_paper_positions (
+            event_key TEXT PRIMARY KEY, source_exchange TEXT NOT NULL,
+            market_scope TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL,
+            timeframe TEXT NOT NULL, signal_time_ms BIGINT NOT NULL,
+            opened_at_ms BIGINT NOT NULL, entry_price DOUBLE PRECISION NOT NULL,
+            stop_price DOUBLE PRECISION NOT NULL, target_price DOUBLE PRECISION NOT NULL,
+            mark_price DOUBLE PRECISION, mark_time_ms BIGINT,
+            bars_observed INTEGER NOT NULL DEFAULT 0,
+            data_status TEXT NOT NULL DEFAULT 'WAITING_FOR_CLOSED_BAR',
+            status TEXT NOT NULL DEFAULT 'OPEN',
+            exit_reason TEXT, exit_price DOUBLE PRECISION, exit_time_ms BIGINT,
+            created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS vike_paper_position_config (
+            config_key TEXT PRIMARY KEY, config_value BIGINT NOT NULL
+        )""")
+        db.execute(
+            "INSERT INTO vike_paper_position_config(config_key,config_value) VALUES(?,?) "
+            "ON CONFLICT(config_key) DO NOTHING",
+            ("lifecycle_enabled_from_ms", int(time.time() * 1000)),
+        )
         if _is_postgres():
             db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS source_exchange TEXT NOT NULL DEFAULT 'binance_usdm'")
             db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL'")
@@ -107,6 +128,7 @@ def ensure_research_schema():
                     db.execute(f"ALTER TABLE vike_opportunity_events ADD COLUMN {column} BIGINT")
         db.execute("CREATE INDEX IF NOT EXISTS idx_vike_events_time ON vike_opportunity_events(signal_time_ms)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_vike_labels_time ON vike_matured_labels(signal_time_ms, training_eligible)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_vike_paper_positions_status_time ON vike_paper_positions(status, signal_time_ms)")
 
 
 def _ccxt_symbol(symbol):
