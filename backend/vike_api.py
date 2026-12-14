@@ -190,6 +190,15 @@ def _create_or_resume_cycle(request_key):
         return cycle_id
 
 
+def _record_cycle_failure(results, error_type):
+    """Persist consecutive failed execution attempts across durable cycle resumes."""
+    monitor = dict(results.get("_monitoring") or {})
+    monitor["consecutive_failures"] = int(monitor.get("consecutive_failures", 0)) + 1
+    monitor["last_failed_at_ms"] = int(time.time() * 1000)
+    monitor["last_error_type"] = str(error_type or "UnknownError")[:96]
+    results["_monitoring"] = monitor
+
+
 def _update_cycle(cycle_id, *, status=None, current_stage=None, stages=None,
                   results=None, error_type=None, started_at_ms=None,
                   finished_at_ms=None):
@@ -532,6 +541,7 @@ async def _run_cycle(cycle_id):
                 }
                 stages["market_collection"] = {"status": "PENDING"}
                 results["market_validation"] = exc.report
+                _record_cycle_failure(results, "MarketDataCoverageError")
                 _update_cycle(cycle_id, status="RETRYABLE",
                               current_stage="market_validation", stages=stages,
                               results=results, error_type="MarketDataCoverageError")
@@ -547,8 +557,10 @@ async def _run_cycle(cycle_id):
                 if stages.get(stage, {}).get("status") == "RUNNING":
                     stages[stage]["status"] = "RETRYABLE"
                     stages[stage]["error_type"] = type(exc).__name__
+                results = cycle["results"]
+                _record_cycle_failure(results, type(exc).__name__)
                 _update_cycle(cycle_id, status="RETRYABLE", current_stage=stage,
-                              stages=stages, results=cycle["results"],
+                              stages=stages, results=results,
                               error_type=type(exc).__name__)
                 logger.error(
                     "vike_cycle_worker_failed cycle_id=%s stage=%s error_type=%s error_code=%s",
@@ -643,8 +655,13 @@ async def _run_cycle(cycle_id):
                 )
                 return
 
+            results = cycle["results"]
+            monitor = dict(results.get("_monitoring") or {})
+            monitor["consecutive_failures"] = 0
+            monitor["last_recovered_at_ms"] = int(time.time() * 1000)
+            results["_monitoring"] = monitor
             _update_cycle(cycle_id, status="COMPLETED", current_stage="complete",
-                          stages=cycle["stages"], results=cycle["results"], error_type="",
+                          stages=cycle["stages"], results=results, error_type="",
                           finished_at_ms=int(time.time() * 1000))
             logger.info("vike_cycle_worker_completed cycle_id=%s acceptance_verdict=%s",
                         cycle_id, verdict)
@@ -655,8 +672,10 @@ async def _run_cycle(cycle_id):
             stage = cycle["current_stage"]
             if stage in stages and stages[stage].get("status") == "RUNNING":
                 stages[stage]["status"] = "RETRYABLE"
+            results = cycle["results"]
+            _record_cycle_failure(results, "CancelledError")
             _update_cycle(cycle_id, status="RETRYABLE", stages=stages,
-                          results=cycle["results"], error_type="CancelledError")
+                          results=results, error_type="CancelledError")
         raise
     except Exception as exc:
         logger.error("vike_cycle_worker_crashed cycle_id=%s error_type=%s",
@@ -664,7 +683,10 @@ async def _run_cycle(cycle_id):
         try:
             cycle = _get_cycle(cycle_id)
             if cycle and cycle["status"] != "COMPLETED":
-                _update_cycle(cycle_id, status="RETRYABLE", error_type=type(exc).__name__)
+                results = cycle["results"]
+                _record_cycle_failure(results, type(exc).__name__)
+                _update_cycle(cycle_id, status="RETRYABLE", results=results,
+                              error_type=type(exc).__name__)
         except Exception:
             logger.error("vike_cycle_checkpoint_write_failed cycle_id=%s", cycle_id)
 
@@ -781,3 +803,141 @@ def alerts():
     if snapshot["counts"].get("vike_market_candles", 0) == 0:
         warnings.append({"level": "critical", "code": "NO_CLOSED_CANDLES", "message": "No closed market candles are stored."})
     return {"alerts": warnings, "delivery": "dashboard_polling_only", "live_orders_enabled": False}
+
+MONITOR_STALE_AFTER_MS = 30 * 60 * 1000
+
+
+@router.get("/monitoring")
+def monitoring():
+    """Read-only runtime watch for bounded cycles and operational market freshness."""
+    ensure_cycle_schema()
+    now_ms = int(time.time() * 1000)
+    with connect() as db:
+        cycle_rows = db.execute(
+            """SELECT cycle_id,status,current_stage,source_exchange,market_scope,
+                      stage_state_json,result_json,error_type,created_at_ms,
+                      updated_at_ms,started_at_ms,finished_at_ms
+               FROM vike_research_cycles
+               ORDER BY created_at_ms DESC LIMIT 20"""
+        ).fetchall()
+        candle_rows = db.execute(
+            """SELECT symbol,MAX(close_time_ms) AS latest_close_time_ms
+               FROM vike_market_candles
+               WHERE exchange=? AND timeframe='15m'
+               GROUP BY symbol""",
+            ("bybit_linear",),
+        ).fetchall()
+
+    cycles = []
+    for row in cycle_rows:
+        item = dict(row)
+        item["stages"] = _json(item.pop("stage_state_json"), {})
+        item["results"] = _json(item.pop("result_json"), {})
+        cycles.append(item)
+
+    terminal_cycles = [
+        item for item in cycles
+        if item["status"] in ("COMPLETED", "RETRYABLE")
+    ]
+    failure_streak = 0
+    for item in terminal_cycles:
+        if item["status"] == "RETRYABLE":
+            failure_streak += 1
+        else:
+            break
+
+    latest = cycles[0] if cycles else None
+    latest_attempt_failures = 0
+    latest_outcome = None
+    if latest:
+        results = latest["results"]
+        latest_attempt_failures = int(
+            (results.get("_monitoring") or {}).get("consecutive_failures", 0)
+        )
+        latest_outcome = (
+            "FAILED" if latest["status"] == "RETRYABLE"
+            else results.get("cycle_outcome")
+            or (results.get("acceptance") or {}).get("verdict")
+        )
+    if latest and latest["status"] != "COMPLETED":
+        failure_streak = max(failure_streak, latest_attempt_failures)
+
+    last_collection_ms = None
+    for item in cycles:
+        collection = item["stages"].get("market_collection", {})
+        if collection.get("status") == "COMPLETED":
+            last_collection_ms = collection.get("finished_at_ms")
+            if last_collection_ms:
+                break
+
+    latest_by_symbol = {
+        str(row["symbol"]): (
+            int(row["latest_close_time_ms"])
+            if row["latest_close_time_ms"] is not None else None
+        )
+        for row in candle_rows
+    }
+    symbol_freshness = {}
+    missing_symbols = []
+    stale_symbols = []
+    for symbol in SYMBOLS:
+        close_ms = latest_by_symbol.get(symbol)
+        age_ms = max(0, now_ms - close_ms) if close_ms else None
+        if close_ms is None:
+            missing_symbols.append(symbol)
+        elif age_ms > MONITOR_STALE_AFTER_MS:
+            stale_symbols.append(symbol)
+        symbol_freshness[symbol] = {
+            "latest_close_time_ms": close_ms,
+            "age_ms": age_ms,
+            "fresh": close_ms is not None and age_ms <= MONITOR_STALE_AFTER_MS,
+        }
+
+    ages = [item["age_ms"] for item in symbol_freshness.values() if item["age_ms"] is not None]
+    max_age_ms = max(ages) if ages else None
+    market_stale = bool(missing_symbols or stale_symbols or len(symbol_freshness) != len(SYMBOLS))
+    alerts_out = []
+    if failure_streak >= 2:
+        alerts_out.append({
+            "level": "critical",
+            "code": "TWO_CONSECUTIVE_CYCLE_FAILURES",
+            "message": "Two or more consecutive Vike research cycles ended in RETRYABLE state.",
+        })
+    if market_stale:
+        affected = sorted(set(missing_symbols + stale_symbols))
+        alerts_out.append({
+            "level": "critical",
+            "code": "MARKET_DATA_STALE",
+            "message": "Bybit Linear 15m closed-candle data is missing or older than 30 minutes for: "
+                       + ", ".join(affected),
+        })
+
+    return {
+        "status": "ALERT" if alerts_out else ("HEALTHY" if latest else "NO_CYCLE"),
+        "generated_at_ms": now_ms,
+        "cycle_monitor": {
+            "latest_cycle_id": latest["cycle_id"] if latest else None,
+            "latest_status": latest["status"] if latest else "NO_CYCLE",
+            "latest_stage": latest["current_stage"] if latest else None,
+            "latest_outcome": latest_outcome,
+            "latest_error_type": latest["error_type"] if latest else None,
+            "failure_streak": failure_streak,
+            "alert_threshold": 2,
+            "last_successful_collection_ms": last_collection_ms,
+        },
+        "market_data": {
+            "source_exchange": "bybit_linear",
+            "timeframe": "15m",
+            "stale_after_ms": MONITOR_STALE_AFTER_MS,
+            "stale": market_stale,
+            "symbols_required": list(SYMBOLS),
+            "symbols_fresh": sum(1 for item in symbol_freshness.values() if item["fresh"]),
+            "symbols_missing": missing_symbols,
+            "symbols_stale": stale_symbols,
+            "max_age_ms": max_age_ms,
+            "symbols": symbol_freshness,
+        },
+        "alerts": alerts_out,
+        "mode": "READ_ONLY_MONITORING",
+        "live_orders_enabled": False,
+    }
