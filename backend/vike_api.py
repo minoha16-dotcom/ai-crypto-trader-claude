@@ -17,8 +17,8 @@ from .vike_market_monitor import (
     collect_once, ensure_market_monitor_schema, provider_identity,
 )
 from .vike_research import (
-    ensure_research_schema, mature_labels, persist_candidates,
-    research_status, simulate_pending_events,
+    ensure_research_schema, list_closed_paper_positions, list_open_paper_positions,
+    mature_labels, persist_candidates, research_status, simulate_pending_events,
 )
 from .vike_acceptance_readonly import acceptance_report_read_only
 from .vike_live import scan_vike_candidates
@@ -749,6 +749,24 @@ def labels_mature(limit: int = 500):
         return mature_labels(limit)
     except Exception:
         raise HTTPException(503, "Vike matured-label job failed")
+
+
+@router.get("/positions/open")
+def open_paper_positions(limit: int = 50):
+    """Return persisted Vike Paper positions still inside their simulation horizon."""
+    try:
+        return list_open_paper_positions(limit)
+    except Exception:
+        raise HTTPException(503, "Vike open paper positions are unavailable")
+
+
+@router.get("/positions/closed")
+def closed_paper_positions(limit: int = 50):
+    """Return immutable Vike Paper simulation exits and their accounting fields."""
+    try:
+        return list_closed_paper_positions(limit)
+    except Exception:
+        raise HTTPException(503, "Vike closed paper positions are unavailable")
 
 
 @router.get("/alerts")
