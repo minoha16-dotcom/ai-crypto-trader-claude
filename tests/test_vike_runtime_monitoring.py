@@ -101,3 +101,38 @@ def test_one_retryable_cycle_does_not_trigger_two_failure_alert(monkeypatch, tmp
 
     assert report["cycle_monitor"]["failure_streak"] == 1
     assert all(item["code"] != "TWO_CONSECUTIVE_CYCLE_FAILURES" for item in report["alerts"])
+
+
+def test_repeated_retry_of_same_durable_cycle_triggers_failure_alert(monkeypatch, tmp_path):
+    _setup_monitor_db(monkeypatch, tmp_path)
+    now_ms = int(time.time() * 1000)
+    _insert_fresh_market(now_ms)
+
+    cycle_id = vike_api._create_or_resume_cycle("retry-same-cycle")
+    calls = {"scan": 0}
+
+    async def collect(provider=None):
+        return {"status": "OK", "source_exchange": "bybit_linear", "errors": 0}
+
+    async def scan(collect=False, provider=None):
+        calls["scan"] += 1
+        raise RuntimeError("temporary scan failure")
+
+    monkeypatch.setattr(vike_api, "ensure_market_monitor_schema", lambda: None)
+    monkeypatch.setattr(vike_api, "ensure_research_schema", lambda: None)
+    monkeypatch.setattr(vike_api, "collect_once", collect)
+    monkeypatch.setattr(vike_api, "scan_vike_candidates", scan)
+    monkeypatch.setattr(vike_api, "_validate_market_data_coverage", lambda *args: {
+        "passed": True, "blockers": [], "source_exchange": "bybit_linear",
+    })
+
+    import asyncio
+    asyncio.run(vike_api._run_cycle(cycle_id))
+    asyncio.run(vike_api._run_cycle(cycle_id))
+
+    state = vike_api._get_cycle(cycle_id)
+    assert state["status"] == "RETRYABLE"
+    assert state["results"]["_monitoring"]["consecutive_failures"] == 2
+    report = vike_api.monitoring()
+    assert report["cycle_monitor"]["failure_streak"] == 2
+    assert any(item["code"] == "TWO_CONSECUTIVE_CYCLE_FAILURES" for item in report["alerts"])
