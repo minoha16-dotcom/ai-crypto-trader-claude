@@ -82,7 +82,7 @@ def test_vike_paper_positions_are_persisted_and_historical_events_are_not_backfi
     position = opened["items"][0]
     assert position["event_key"] == new_event_key
     assert position["source_exchange"] == "bybit_linear"
-    assert position["mark_source"] if "mark_source" in position else True
+    assert opened["mark_source"] == "LAST_CLOSED_15M_CANDLE"
     assert position["mark_price"] == pytest.approx(100.5)
     assert position["bars_observed"] == 10
     assert position["unrealized_r"] == pytest.approx((100.5 - 100.0) / 1.5)
