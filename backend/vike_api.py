@@ -781,3 +781,135 @@ def alerts():
     if snapshot["counts"].get("vike_market_candles", 0) == 0:
         warnings.append({"level": "critical", "code": "NO_CLOSED_CANDLES", "message": "No closed market candles are stored."})
     return {"alerts": warnings, "delivery": "dashboard_polling_only", "live_orders_enabled": False}
+
+MONITOR_STALE_AFTER_MS = 30 * 60 * 1000
+
+
+@router.get("/monitoring")
+def monitoring():
+    """Read-only runtime watch for bounded cycles and operational market freshness."""
+    ensure_cycle_schema()
+    now_ms = int(time.time() * 1000)
+    with connect() as db:
+        cycle_rows = db.execute(
+            """SELECT cycle_id,status,current_stage,source_exchange,market_scope,
+                      stage_state_json,result_json,error_type,created_at_ms,
+                      updated_at_ms,started_at_ms,finished_at_ms
+               FROM vike_research_cycles
+               ORDER BY created_at_ms DESC LIMIT 20"""
+        ).fetchall()
+        candle_rows = db.execute(
+            """SELECT symbol,MAX(close_time_ms) AS latest_close_time_ms
+               FROM vike_market_candles
+               WHERE exchange=? AND timeframe='15m'
+               GROUP BY symbol""",
+            ("bybit_linear",),
+        ).fetchall()
+
+    cycles = []
+    for row in cycle_rows:
+        item = dict(row)
+        item["stages"] = _json(item.pop("stage_state_json"), {})
+        item["results"] = _json(item.pop("result_json"), {})
+        cycles.append(item)
+
+    terminal_cycles = [
+        item for item in cycles
+        if item["status"] in ("COMPLETED", "RETRYABLE")
+    ]
+    failure_streak = 0
+    for item in terminal_cycles:
+        if item["status"] == "RETRYABLE":
+            failure_streak += 1
+        else:
+            break
+
+    latest = cycles[0] if cycles else None
+    latest_outcome = None
+    if latest:
+        results = latest["results"]
+        latest_outcome = (
+            results.get("cycle_outcome")
+            or (results.get("acceptance") or {}).get("verdict")
+            or ("FAILED" if latest["status"] == "RETRYABLE" else None)
+        )
+
+    last_collection_ms = None
+    for item in cycles:
+        collection = item["stages"].get("market_collection", {})
+        if collection.get("status") == "COMPLETED":
+            last_collection_ms = collection.get("finished_at_ms")
+            if last_collection_ms:
+                break
+
+    latest_by_symbol = {
+        str(row["symbol"]): (
+            int(row["latest_close_time_ms"])
+            if row["latest_close_time_ms"] is not None else None
+        )
+        for row in candle_rows
+    }
+    symbol_freshness = {}
+    missing_symbols = []
+    stale_symbols = []
+    for symbol in SYMBOLS:
+        close_ms = latest_by_symbol.get(symbol)
+        age_ms = max(0, now_ms - close_ms) if close_ms else None
+        if close_ms is None:
+            missing_symbols.append(symbol)
+        elif age_ms > MONITOR_STALE_AFTER_MS:
+            stale_symbols.append(symbol)
+        symbol_freshness[symbol] = {
+            "latest_close_time_ms": close_ms,
+            "age_ms": age_ms,
+            "fresh": close_ms is not None and age_ms <= MONITOR_STALE_AFTER_MS,
+        }
+
+    ages = [item["age_ms"] for item in symbol_freshness.values() if item["age_ms"] is not None]
+    max_age_ms = max(ages) if ages else None
+    market_stale = bool(missing_symbols or stale_symbols or len(symbol_freshness) != len(SYMBOLS))
+    alerts_out = []
+    if failure_streak >= 2:
+        alerts_out.append({
+            "level": "critical",
+            "code": "TWO_CONSECUTIVE_CYCLE_FAILURES",
+            "message": "Two or more consecutive Vike research cycles ended in RETRYABLE state.",
+        })
+    if market_stale:
+        affected = sorted(set(missing_symbols + stale_symbols))
+        alerts_out.append({
+            "level": "critical",
+            "code": "MARKET_DATA_STALE",
+            "message": "Bybit Linear 15m closed-candle data is missing or older than 30 minutes for: "
+                       + ", ".join(affected),
+        })
+
+    return {
+        "status": "ALERT" if alerts_out else ("HEALTHY" if latest else "NO_CYCLE"),
+        "generated_at_ms": now_ms,
+        "cycle_monitor": {
+            "latest_cycle_id": latest["cycle_id"] if latest else None,
+            "latest_status": latest["status"] if latest else "NO_CYCLE",
+            "latest_stage": latest["current_stage"] if latest else None,
+            "latest_outcome": latest_outcome,
+            "latest_error_type": latest["error_type"] if latest else None,
+            "failure_streak": failure_streak,
+            "alert_threshold": 2,
+            "last_successful_collection_ms": last_collection_ms,
+        },
+        "market_data": {
+            "source_exchange": "bybit_linear",
+            "timeframe": "15m",
+            "stale_after_ms": MONITOR_STALE_AFTER_MS,
+            "stale": market_stale,
+            "symbols_required": list(SYMBOLS),
+            "symbols_fresh": sum(1 for item in symbol_freshness.values() if item["fresh"]),
+            "symbols_missing": missing_symbols,
+            "symbols_stale": stale_symbols,
+            "max_age_ms": max_age_ms,
+            "symbols": symbol_freshness,
+        },
+        "alerts": alerts_out,
+        "mode": "READ_ONLY_MONITORING",
+        "live_orders_enabled": False,
+    }
