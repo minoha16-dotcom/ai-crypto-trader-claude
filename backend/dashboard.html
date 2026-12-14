@@ -382,8 +382,10 @@ async function refreshSystemStatus(){
    const cycleStatus=String(cycle.latest_status||'NO_CYCLE').toUpperCase();
    const cycleAlert=failureStreak>=2;
    const cycleValue=cycleAlert?'ALERT':cycleStatus;
-   const cycleDetail='Last stage '+(cycle.latest_stage||'—')+' · consecutive failures '+failureStreak+
-    ' · outcome '+(cycle.latest_outcome||'—');
+   const lastCollection=statusTimestamp(cycle.last_successful_collection_ms);
+   const collectionDetail=lastCollection>0?' · last collection '+new Date(lastCollection).toLocaleTimeString():' · no successful collection yet';
+   const cycleDetail='Stage '+(cycle.latest_stage||'—')+' · failures '+failureStreak+
+    ' · outcome '+(cycle.latest_outcome||'—')+collectionDetail;
    setSystemCard('research',cycleAlert?'bad':(cycleStatus==='RETRYABLE'?'warn':'good'),cycleValue,cycleDetail);
    const alertBox=$('runtime-monitor-alert');
    const activeAlerts=monitor.alerts||[];
