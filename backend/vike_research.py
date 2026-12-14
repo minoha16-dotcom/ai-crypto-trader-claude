@@ -70,6 +70,27 @@ def ensure_research_schema():
             exit_reason TEXT NOT NULL, matured_at_ms BIGINT NOT NULL,
             training_eligible INTEGER NOT NULL DEFAULT 0
         )""")
+        db.execute(f"""CREATE TABLE IF NOT EXISTS vike_paper_positions (
+            event_key TEXT PRIMARY KEY REFERENCES vike_opportunity_events(event_key), source_exchange TEXT NOT NULL,
+            market_scope TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL CHECK (side IN ('LONG','SHORT')),
+            timeframe TEXT NOT NULL, signal_time_ms BIGINT NOT NULL,
+            opened_at_ms BIGINT NOT NULL, entry_price DOUBLE PRECISION NOT NULL,
+            stop_price DOUBLE PRECISION NOT NULL, target_price DOUBLE PRECISION NOT NULL,
+            mark_price DOUBLE PRECISION, mark_time_ms BIGINT,
+            bars_observed INTEGER NOT NULL DEFAULT 0,
+            data_status TEXT NOT NULL DEFAULT 'WAITING_FOR_CLOSED_BAR',
+            status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN','CLOSED')),
+            exit_reason TEXT, exit_price DOUBLE PRECISION, exit_time_ms BIGINT,
+            created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS vike_paper_position_config (
+            config_key TEXT PRIMARY KEY, config_value BIGINT NOT NULL
+        )""")
+        db.execute(
+            "INSERT INTO vike_paper_position_config(config_key,config_value) VALUES(?,?) "
+            "ON CONFLICT(config_key) DO NOTHING",
+            ("lifecycle_enabled_from_ms", int(time.time() * 1000)),
+        )
         if _is_postgres():
             db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS source_exchange TEXT NOT NULL DEFAULT 'binance_usdm'")
             db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL'")
@@ -107,6 +128,7 @@ def ensure_research_schema():
                     db.execute(f"ALTER TABLE vike_opportunity_events ADD COLUMN {column} BIGINT")
         db.execute("CREATE INDEX IF NOT EXISTS idx_vike_events_time ON vike_opportunity_events(signal_time_ms)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_vike_labels_time ON vike_matured_labels(signal_time_ms, training_eligible)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_vike_paper_positions_status_time ON vike_paper_positions(status, signal_time_ms)")
 
 
 def _ccxt_symbol(symbol):
@@ -416,6 +438,11 @@ def simulate_pending_events(limit=100):
         raise ValueError("Invalid paper simulation fee/slippage assumptions")
     now_ms = int(time.time() * 1000)
     with connect() as db:
+        activation = db.execute(
+            "SELECT config_value FROM vike_paper_position_config WHERE config_key=?",
+            ("lifecycle_enabled_from_ms",),
+        ).fetchone()
+        position_activation_ms = int(activation["config_value"]) if activation else now_ms
         events = db.execute(
             "SELECT * FROM vike_opportunity_events e WHERE NOT EXISTS "
             "(SELECT 1 FROM vike_paper_simulations s WHERE s.event_key=e.event_key) "
@@ -433,6 +460,41 @@ def simulate_pending_events(limit=100):
             ).fetchall()
         outcome = _evaluate_simulation_bars(e, bars, now_ms)
         if outcome["state"] != "CLOSED":
+            if int(e.get("created_at_ms") or 0) >= position_activation_ms:
+                latest_bar = dict(bars[-1]) if bars else None
+                reason = outcome.get("reason")
+                data_status = ("WAITING_FOR_CLOSED_BAR" if latest_bar is None
+                               else "DATA_GAP" if reason == "DATA_GAP" else "OK")
+                mark_price = float(latest_bar["close"]) if latest_bar is not None else None
+                mark_time_ms = int(latest_bar["close_time_ms"]) if latest_bar is not None else None
+                with connect() as db:
+                    db.execute(
+                        """INSERT INTO vike_paper_positions
+                        (event_key,source_exchange,market_scope,symbol,side,timeframe,signal_time_ms,
+                         opened_at_ms,entry_price,stop_price,target_price,mark_price,mark_time_ms,
+                         bars_observed,data_status,status,created_at_ms,updated_at_ms)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(event_key) DO UPDATE SET
+                          mark_price=CASE
+                            WHEN excluded.mark_time_ms IS NOT NULL
+                             AND (vike_paper_positions.mark_time_ms IS NULL
+                                  OR excluded.mark_time_ms >= vike_paper_positions.mark_time_ms)
+                            THEN excluded.mark_price ELSE vike_paper_positions.mark_price END,
+                          mark_time_ms=CASE
+                            WHEN excluded.mark_time_ms IS NOT NULL
+                             AND (vike_paper_positions.mark_time_ms IS NULL
+                                  OR excluded.mark_time_ms >= vike_paper_positions.mark_time_ms)
+                            THEN excluded.mark_time_ms ELSE vike_paper_positions.mark_time_ms END,
+                          bars_observed=CASE
+                            WHEN excluded.bars_observed > vike_paper_positions.bars_observed
+                            THEN excluded.bars_observed ELSE vike_paper_positions.bars_observed END,
+                          data_status=excluded.data_status,
+                          updated_at_ms=excluded.updated_at_ms
+                        WHERE vike_paper_positions.status='OPEN'""",
+                        (e["event_key"],e["source_exchange"],e["market_scope"],e["symbol"],e["side"],e["timeframe"],
+                         entry_ts,entry_ts,float(e["entry_price"]),float(e["stop_price"]),float(e["target_price"]),
+                         mark_price,mark_time_ms,len(bars),data_status,"OPEN",now_ms,now_ms),
+                    )
             pending += 1
             continue
         side = e["side"]
@@ -492,6 +554,14 @@ def simulate_pending_events(limit=100):
             ).fetchone()
             if inserted is not None:
                 db.execute("UPDATE vike_opportunity_events SET status='SIMULATED' WHERE event_key=?", (e["event_key"],))
+                db.execute(
+                    """UPDATE vike_paper_positions SET status='CLOSED',data_status='CLOSED',
+                       exit_reason=?,exit_price=?,exit_time_ms=?,mark_price=?,mark_time_ms=?,
+                       bars_observed=?,updated_at_ms=?
+                       WHERE event_key=? AND status='OPEN'""",
+                    (exit_reason,float(exit_price),int(exit_ts),float(exit_price),int(exit_ts),
+                     int(bars_held),int(time.time()*1000),e["event_key"]),
+                )
                 completed += 1
     return {
         "completed": completed,
@@ -533,6 +603,72 @@ def mature_labels(limit=500):
             created += max(0, cur.rowcount)
     return {"labels_created": created, "training_eligible": 0}
 
+
+
+def list_open_paper_positions(limit=100):
+    """Read persisted Vike lifecycle positions; marks use the latest closed 15m candle."""
+    ensure_research_schema()
+    now_ms = int(time.time() * 1000)
+    bounded_limit = max(1, min(int(limit), 200))
+    with connect() as db:
+        total = int(db.execute(
+            "SELECT COUNT(*) AS n FROM vike_paper_positions WHERE status='OPEN'"
+        ).fetchone()["n"])
+        rows = db.execute(
+            """SELECT event_key,source_exchange,market_scope,symbol,side,timeframe,
+                      signal_time_ms,opened_at_ms,entry_price,stop_price,target_price,
+                      mark_price,mark_time_ms,bars_observed,data_status,status
+               FROM vike_paper_positions WHERE status='OPEN'
+               ORDER BY signal_time_ms DESC LIMIT ?""",
+            (bounded_limit,),
+        ).fetchall()
+    items = []
+    for raw in rows:
+        item = dict(raw)
+        risk = abs(float(item["entry_price"]) - float(item["stop_price"]))
+        mark = item.get("mark_price")
+        item["unrealized_r"] = (
+            ((float(mark) - float(item["entry_price"])) *
+             (1.0 if item["side"] == "LONG" else -1.0) / risk)
+            if mark is not None and risk > 0 else None
+        )
+        item["mark_age_seconds"] = (
+            max(0.0, (now_ms - int(item["mark_time_ms"])) / 1000.0)
+            if item.get("mark_time_ms") is not None else None
+        )
+        items.append(item)
+    return {
+        "items": items, "total": total, "as_of_ms": now_ms,
+        "mark_source": "LAST_CLOSED_15M_CANDLE",
+        "mode": "PAPER_ONLY", "live_orders_enabled": False,
+    }
+
+
+def list_closed_paper_positions(limit=100):
+    """Read immutable closed simulation records, including legacy rows without rewriting them."""
+    ensure_research_schema()
+    bounded_limit = max(1, min(int(limit), 200))
+    with connect() as db:
+        total = int(db.execute(
+            "SELECT COUNT(*) AS n FROM vike_paper_simulations WHERE status='CLOSED'"
+        ).fetchone()["n"])
+        rows = db.execute(
+            """SELECT s.event_key,s.source_exchange,s.market_scope,s.symbol,s.side,
+                      e.timeframe,s.entry_time_ms,s.exit_time_ms,s.entry_price,s.exit_price,
+                      s.stop_price,s.target_price,s.exit_reason,s.bars_held,s.gross_r,
+                      s.fees_r,s.slippage_r,s.funding_r,s.net_r,s.status,
+                      l.matured_at_ms,l.training_eligible
+               FROM vike_paper_simulations s
+               LEFT JOIN vike_opportunity_events e ON e.event_key=s.event_key
+               LEFT JOIN vike_matured_labels l ON l.event_key=s.event_key
+               WHERE s.status='CLOSED'
+               ORDER BY COALESCE(s.exit_time_ms,s.created_at_ms) DESC LIMIT ?""",
+            (bounded_limit,),
+        ).fetchall()
+    return {
+        "items": [dict(row) for row in rows], "total": total,
+        "mode": "PAPER_ONLY", "live_orders_enabled": False,
+    }
 
 
 def acceptance_report():

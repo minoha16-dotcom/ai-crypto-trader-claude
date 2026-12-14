@@ -287,7 +287,7 @@ def test_postgres_vike_incremental_paper_simulation_and_acceptance(postgres_db, 
 
     # This is a disposable CI database. Isolate this integration case from prior tests.
     with connect() as db:
-        for table in ("vike_matured_labels", "vike_paper_simulations",
+        for table in ("vike_matured_labels", "vike_paper_simulations", "vike_paper_positions",
                       "vike_shadow_observations", "vike_opportunity_events"):
             db.execute(f"DELETE FROM {table}")
 
@@ -383,7 +383,7 @@ def test_postgres_vike_incremental_paper_simulation_and_acceptance(postgres_db, 
     assert acceptance["checks"]["every_mature_opportunity_has_simulation"]
 
     with connect() as db:
-        for table in ("vike_matured_labels", "vike_paper_simulations",
+        for table in ("vike_matured_labels", "vike_paper_simulations", "vike_paper_positions",
                       "vike_shadow_observations", "vike_opportunity_events"):
             db.execute(f"DELETE FROM {table}")
         for symbol in ("BTC/USDT:USDT", "ETH/USDT:USDT"):
