@@ -1,0 +1,45 @@
+name: Render Free web-service keep-alive
+
+on:
+  schedule:
+    # Keep inbound traffic below Render Free's 15-minute idle spin-down window.
+    # GitHub schedule delivery is best-effort and does not guarantee 24/7 uptime.
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-free-web-keepalive
+  cancel-in-progress: false
+
+jobs:
+  health-ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Validate Render base URL
+        env:
+          VIKE_BASE_URL: ${{ secrets.VIKE_BASE_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$VIKE_BASE_URL"
+          case "$VIKE_BASE_URL" in
+            https://*) ;;
+            *) echo "VIKE_BASE_URL must use HTTPS" >&2; exit 1 ;;
+          esac
+
+      - name: Send lightweight public liveness request
+        env:
+          VIKE_BASE_URL: ${{ secrets.VIKE_BASE_URL }}
+        run: |
+          set -euo pipefail
+          response="$(curl --fail-with-body --silent --show-error \
+            --connect-timeout 10 --max-time 25 \
+            --header "Accept: application/json" \
+            "${VIKE_BASE_URL%/}/api/health")"
+          printf '%s\n' "$response" | jq -e '
+            .status == "ok" and .mode == "paper-only"
+          ' >/dev/null
+          echo "Render liveness check passed (paper-only)."
