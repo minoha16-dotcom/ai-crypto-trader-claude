@@ -801,7 +801,7 @@ async function refreshVikePaperPositions(){
    return '<tr><td>'+timestamp(p.opened_at_ms)+'</td><td>'+escapeHtml(p.source_exchange)+'</td><td>'+escapeHtml(p.symbol)+'</td><td class="'+escapeHtml(p.side)+'">'+escapeHtml(p.side)+'</td><td>'+number(p.entry_price)+'</td><td>'+mark+'</td><td>'+number(p.stop_price)+'</td><td>'+number(p.target_price)+'</td><td>'+Number(p.bars_observed||0)+'</td><td>'+rvalue(p.unrealized_r)+'</td><td>'+escapeHtml(dataStatus)+'</td></tr>';
   }).join(''):'<tr><td colspan="11">No open Vike Paper positions. Events created before lifecycle activation are intentionally not backfilled.</td></tr>';
   $('vike-closed-position-rows').innerHTML=closedItems.length?closedItems.map(p=>{
-   const label=p.matured_at_ms==null?'Pending label':'Matured · training ineligible';
+   const label=p.matured_at_ms==null?'Pending label':(Number(p.training_eligible)===0?'Matured · ineligible':'Matured · legacy eligible');
    return '<tr><td>'+timestamp(p.exit_time_ms)+'</td><td>'+escapeHtml(p.source_exchange||'—')+'</td><td>'+escapeHtml(p.symbol)+'</td><td class="'+escapeHtml(p.side)+'">'+escapeHtml(p.side)+'</td><td>'+number(p.entry_price)+'</td><td>'+number(p.exit_price)+'</td><td>'+escapeHtml(p.exit_reason||'—')+'</td><td>'+Number(p.bars_held||0)+'</td><td>'+rvalue(p.gross_r)+'</td><td>'+rvalue(p.fees_r)+'</td><td>'+rvalue(p.slippage_r)+'</td><td>'+rvalue(p.funding_r)+'</td><td>'+rvalue(p.net_r)+'</td><td>'+escapeHtml(label)+'</td></tr>';
   }).join(''):'<tr><td colspan="14">No closed Vike Paper simulations recorded yet.</td></tr>';
  }catch(error){
