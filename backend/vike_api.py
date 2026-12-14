@@ -190,6 +190,15 @@ def _create_or_resume_cycle(request_key):
         return cycle_id
 
 
+def _record_cycle_failure(results, error_type):
+    """Persist consecutive failed execution attempts across durable cycle resumes."""
+    monitor = dict(results.get("_monitoring") or {})
+    monitor["consecutive_failures"] = int(monitor.get("consecutive_failures", 0)) + 1
+    monitor["last_failed_at_ms"] = int(time.time() * 1000)
+    monitor["last_error_type"] = str(error_type or "UnknownError")[:96]
+    results["_monitoring"] = monitor
+
+
 def _update_cycle(cycle_id, *, status=None, current_stage=None, stages=None,
                   results=None, error_type=None, started_at_ms=None,
                   finished_at_ms=None):
@@ -532,6 +541,7 @@ async def _run_cycle(cycle_id):
                 }
                 stages["market_collection"] = {"status": "PENDING"}
                 results["market_validation"] = exc.report
+                _record_cycle_failure(results, "MarketDataCoverageError")
                 _update_cycle(cycle_id, status="RETRYABLE",
                               current_stage="market_validation", stages=stages,
                               results=results, error_type="MarketDataCoverageError")
@@ -547,8 +557,10 @@ async def _run_cycle(cycle_id):
                 if stages.get(stage, {}).get("status") == "RUNNING":
                     stages[stage]["status"] = "RETRYABLE"
                     stages[stage]["error_type"] = type(exc).__name__
+                results = cycle["results"]
+                _record_cycle_failure(results, type(exc).__name__)
                 _update_cycle(cycle_id, status="RETRYABLE", current_stage=stage,
-                              stages=stages, results=cycle["results"],
+                              stages=stages, results=results,
                               error_type=type(exc).__name__)
                 logger.error(
                     "vike_cycle_worker_failed cycle_id=%s stage=%s error_type=%s error_code=%s",
@@ -643,8 +655,13 @@ async def _run_cycle(cycle_id):
                 )
                 return
 
+            results = cycle["results"]
+            monitor = dict(results.get("_monitoring") or {})
+            monitor["consecutive_failures"] = 0
+            monitor["last_recovered_at_ms"] = int(time.time() * 1000)
+            results["_monitoring"] = monitor
             _update_cycle(cycle_id, status="COMPLETED", current_stage="complete",
-                          stages=cycle["stages"], results=cycle["results"], error_type="",
+                          stages=cycle["stages"], results=results, error_type="",
                           finished_at_ms=int(time.time() * 1000))
             logger.info("vike_cycle_worker_completed cycle_id=%s acceptance_verdict=%s",
                         cycle_id, verdict)
@@ -655,8 +672,10 @@ async def _run_cycle(cycle_id):
             stage = cycle["current_stage"]
             if stage in stages and stages[stage].get("status") == "RUNNING":
                 stages[stage]["status"] = "RETRYABLE"
+            results = cycle["results"]
+            _record_cycle_failure(results, "CancelledError")
             _update_cycle(cycle_id, status="RETRYABLE", stages=stages,
-                          results=cycle["results"], error_type="CancelledError")
+                          results=results, error_type="CancelledError")
         raise
     except Exception as exc:
         logger.error("vike_cycle_worker_crashed cycle_id=%s error_type=%s",
@@ -664,7 +683,10 @@ async def _run_cycle(cycle_id):
         try:
             cycle = _get_cycle(cycle_id)
             if cycle and cycle["status"] != "COMPLETED":
-                _update_cycle(cycle_id, status="RETRYABLE", error_type=type(exc).__name__)
+                results = cycle["results"]
+                _record_cycle_failure(results, type(exc).__name__)
+                _update_cycle(cycle_id, status="RETRYABLE", results=results,
+                              error_type=type(exc).__name__)
         except Exception:
             logger.error("vike_cycle_checkpoint_write_failed cycle_id=%s", cycle_id)
 
@@ -825,14 +847,20 @@ def monitoring():
             break
 
     latest = cycles[0] if cycles else None
+    latest_attempt_failures = 0
     latest_outcome = None
     if latest:
         results = latest["results"]
-        latest_outcome = (
-            results.get("cycle_outcome")
-            or (results.get("acceptance") or {}).get("verdict")
-            or ("FAILED" if latest["status"] == "RETRYABLE" else None)
+        latest_attempt_failures = int(
+            (results.get("_monitoring") or {}).get("consecutive_failures", 0)
         )
+        latest_outcome = (
+            "FAILED" if latest["status"] == "RETRYABLE"
+            else results.get("cycle_outcome")
+            or (results.get("acceptance") or {}).get("verdict")
+        )
+    if latest and latest["status"] == "RETRYABLE":
+        failure_streak = max(failure_streak, latest_attempt_failures)
 
     last_collection_ms = None
     for item in cycles:
