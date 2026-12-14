@@ -136,3 +136,13 @@ def test_repeated_retry_of_same_durable_cycle_triggers_failure_alert(monkeypatch
     report = vike_api.monitoring()
     assert report["cycle_monitor"]["failure_streak"] == 2
     assert any(item["code"] == "TWO_CONSECUTIVE_CYCLE_FAILURES" for item in report["alerts"])
+
+    # The alert remains visible while the durable cycle is retrying; only
+    # successful completion clears the consecutive-failure counter.
+    vike_api._update_cycle(cycle_id, status="RUNNING")
+    retrying_report = vike_api.monitoring()
+    assert retrying_report["cycle_monitor"]["failure_streak"] == 2
+    assert any(
+        item["code"] == "TWO_CONSECUTIVE_CYCLE_FAILURES"
+        for item in retrying_report["alerts"]
+    )
