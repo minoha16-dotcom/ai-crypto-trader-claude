@@ -32,7 +32,7 @@ a{color:inherit}
 .topbar-connection:before{content:"";display:inline-block;width:7px;height:7px;margin-right:7px;border-radius:50%;background:var(--green);box-shadow:0 0 10px rgba(43,212,154,.55)}
 .status{display:inline-flex;align-items:center;gap:7px;padding:8px 12px;border:1px solid rgba(43,212,154,.28);border-radius:999px;background:rgba(43,212,154,.075);color:#72e5bc;font-size:9px;font-weight:900;letter-spacing:.13em;white-space:nowrap}
 .page-content{max-width:1800px;margin:auto;padding:22px clamp(16px,2.4vw,36px) 50px}
-.warning{display:flex;align-items:flex-start;gap:10px;margin:0 0 17px;padding:11px 14px;border:1px solid rgba(211,157,73,.34);border-radius:10px;background:rgba(211,157,73,.065);color:#d7b47b;font-size:10px;line-height:1.55}
+.warning[hidden]{display:none}\n.warning{display:flex;align-items:flex-start;gap:10px;margin:0 0 17px;padding:11px 14px;border:1px solid rgba(211,157,73,.34);border-radius:10px;background:rgba(211,157,73,.065);color:#d7b47b;font-size:10px;line-height:1.55}
 .warning strong{color:#f0cb8b}
 .overview-head{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:0 0 10px}
 .section-kicker{color:#94a9c4;font-size:10px;font-weight:850;letter-spacing:.12em;text-transform:uppercase}
@@ -145,6 +145,7 @@ canvas#chart{width:100%;height:150px}
   <article class="system-status-card" id="system-card-research"><small>Research Engine</small><b id="system-research-value">CHECKING</b><p id="system-research-detail">Research API availability</p></article>
   <article class="system-status-card" id="system-card-model"><small>Vike Model</small><b id="system-model-value">SHADOW</b><p id="system-model-detail">Diagnostic only · no trade control</p></article>
  </section>
+ <div class="warning" id="runtime-monitor-alert" role="status" hidden></div>
  <section class="overview-grid">
   <div class="metric"><small>Paper equity</small><b id="equity">$10,000</b></div>
   <div class="metric"><small>Realized P&amp;L</small><b id="pnl">$0</b></div>
@@ -365,22 +366,41 @@ async function refreshSystemStatus(){
    setSystemCard('scanner','bad','UNAVAILABLE',
     error.name==='AbortError'?'Readiness API timed out':'Readiness API error · '+(error.message||'request failed'));
   }),
-  statusApi('/api/vike/research/status').then(data=>{
-   const research=data||{},latest=research.latest_market_monitor_run||{},counts=research.counts||{};
-   const runTime=statusTimestamp(latest.finished_at_ms||latest.started_at_ms||latest.finished_at||latest.started_at||latest.created_at);
-   const ageMinutes=runTime>0?(Date.now()-runTime)/60000:Infinity;
-   const runStatus=String(latest.status||'NO DATA').toUpperCase();
-   const fresh=runStatus==='OK'&&ageMinutes>=0&&ageMinutes<=10;
-   const marketState=fresh?'good':(['PARTIAL','FAILED','ERROR'].includes(runStatus)?'bad':'warn');
-   const marketValue=fresh?'LIVE':(runStatus==='OK'?'STALE':runStatus);
-   const marketDetail=runTime>0?'Last cycle '+Math.max(0,Math.round(ageMinutes))+' min ago · '+Number(latest.errors||0)+' errors':'No completed collection cycle reported';
-   setSystemCard('market',marketState,marketValue,marketDetail);
-   setSystemCard('research','good','AVAILABLE',
-    Number(counts.vike_opportunity_events||0)+' events · '+Number(counts.vike_matured_labels||0)+' matured labels · on-demand');
+  Promise.all([
+   statusApi('/api/vike/research/status'),
+   statusApi('/api/vike/research/monitoring')
+  ]).then(([data,monitor])=>{
+   const research=data||{},counts=research.counts||{};
+   const market=monitor.market_data||{},cycle=monitor.cycle_monitor||{};
+   const ageMinutes=market.max_age_ms==null?Infinity:Number(market.max_age_ms)/60000;
+   const fresh=market.stale===false&&Number(market.symbols_fresh||0)===8;
+   const marketDetail=Number(market.symbols_fresh||0)+'/8 symbols fresh · oldest 15m candle '+
+    (Number.isFinite(ageMinutes)?Math.max(0,Math.round(ageMinutes))+' min':'unknown')+' · Bybit Linear';
+   setSystemCard('market',fresh?'good':'bad',fresh?'FRESH':'STALE',marketDetail);
+   const failureStreak=Number(cycle.failure_streak||0);
+   const cycleStatus=String(cycle.latest_status||'NO_CYCLE').toUpperCase();
+   const cycleAlert=failureStreak>=2;
+   const cycleValue=cycleAlert?'ALERT':cycleStatus;
+   const cycleDetail='Last stage '+(cycle.latest_stage||'—')+' · consecutive failures '+failureStreak+
+    ' · outcome '+(cycle.latest_outcome||'—');
+   setSystemCard('research',cycleAlert?'bad':(cycleStatus==='RETRYABLE'?'warn':'good'),cycleValue,cycleDetail);
+   const alertBox=$('runtime-monitor-alert');
+   const activeAlerts=monitor.alerts||[];
+   alertBox.hidden=activeAlerts.length===0;
+   alertBox.innerHTML=activeAlerts.length
+    ?'<strong>VIKE RUNTIME ALERT</strong><span>'+activeAlerts.map(item=>escapeHtml(item.message)).join(' · ')+'</span>'
+    :'';
+   if(!activeAlerts.length&&monitor.status==='HEALTHY'){
+    alertBox.hidden=true;
+   }
+   void counts;
   }).catch(error=>{
-   const detail=error.name==='AbortError'?'Research status timed out':'Research status error · '+(error.message||'request failed');
+   const detail=error.name==='AbortError'?'Research monitoring timed out':'Research monitoring error · '+(error.message||'request failed');
    setSystemCard('market','bad','UNAVAILABLE',detail);
    setSystemCard('research','bad','UNAVAILABLE',detail);
+   const alertBox=$('runtime-monitor-alert');
+   alertBox.hidden=false;
+   alertBox.innerHTML='<strong>MONITORING UNAVAILABLE</strong><span>'+escapeHtml(detail)+'</span>';
   }),
   statusApi('/api/ml-shadow/status').then(model=>{
    model=model||{};
