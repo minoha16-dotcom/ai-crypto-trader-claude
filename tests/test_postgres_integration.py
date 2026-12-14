@@ -479,6 +479,17 @@ def test_postgres_vike_runtime_lifecycle_v3_acceptance_and_legacy_isolation(post
                 "STOP", created_at_ms - 800, 0,
             ),
         )
+        # Capture every persisted column before any V3 processing. Equality
+        # after the complete lifecycle proves the legacy V2 rows were untouched.
+        legacy_simulation_before = dict(db.execute(
+            "SELECT * FROM vike_paper_simulations WHERE event_key=?",
+            (legacy_event_key,),
+        ).fetchone())
+        legacy_label_before = dict(db.execute(
+            "SELECT * FROM vike_matured_labels WHERE event_key=?",
+            (legacy_event_key,),
+        ).fetchone())
+
         db.execute(
             """INSERT INTO vike_market_candles
             (exchange,symbol,timeframe,open_time_ms,close_time_ms,open,high,low,close,volume,collected_at_ms)
@@ -612,14 +623,11 @@ def test_postgres_vike_runtime_lifecycle_v3_acceptance_and_legacy_isolation(post
             (event_key,),
         ).fetchone()
         legacy_after = db.execute(
-            """SELECT entry_reference_price,exit_reference_price,slippage_r,exit_bar,
-                      assumptions_json,gross_r,fees_r,funding_r,net_r
-            FROM vike_paper_simulations WHERE event_key=?""",
+            "SELECT * FROM vike_paper_simulations WHERE event_key=?",
             (legacy_event_key,),
         ).fetchone()
         legacy_label_after = db.execute(
-            """SELECT gross_r,fees_r,slippage_r,funding_r,net_r,training_eligible
-            FROM vike_matured_labels WHERE event_key=?""",
+            "SELECT * FROM vike_matured_labels WHERE event_key=?",
             (legacy_event_key,),
         ).fetchone()
 
@@ -648,6 +656,11 @@ def test_postgres_vike_runtime_lifecycle_v3_acceptance_and_legacy_isolation(post
     assert assumptions["accounting_contract"] == (
         "GROSS_MINUS_FEES_MINUS_SLIPPAGE_MINUS_SIGNED_FUNDING_COST"
     )
+
+    # Full-row equality covers every persisted column, including identifiers,
+    # timestamps, payload/assumptions, accounting fields, and eligibility flags.
+    assert dict(legacy_after) == legacy_simulation_before
+    assert dict(legacy_label_after) == legacy_label_before
 
     # V2 rows retain their NULL reference/slippage fields and contract identity.
     assert legacy_after["entry_reference_price"] is None
