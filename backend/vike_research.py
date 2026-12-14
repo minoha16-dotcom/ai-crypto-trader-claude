@@ -438,6 +438,11 @@ def simulate_pending_events(limit=100):
         raise ValueError("Invalid paper simulation fee/slippage assumptions")
     now_ms = int(time.time() * 1000)
     with connect() as db:
+        activation = db.execute(
+            "SELECT config_value FROM vike_paper_position_config WHERE config_key=?",
+            ("lifecycle_enabled_from_ms",),
+        ).fetchone()
+        position_activation_ms = int(activation["config_value"]) if activation else now_ms
         events = db.execute(
             "SELECT * FROM vike_opportunity_events e WHERE NOT EXISTS "
             "(SELECT 1 FROM vike_paper_simulations s WHERE s.event_key=e.event_key) "
@@ -455,6 +460,41 @@ def simulate_pending_events(limit=100):
             ).fetchall()
         outcome = _evaluate_simulation_bars(e, bars, now_ms)
         if outcome["state"] != "CLOSED":
+            if int(e.get("created_at_ms") or 0) >= position_activation_ms:
+                latest_bar = dict(bars[-1]) if bars else None
+                reason = outcome.get("reason")
+                data_status = ("WAITING_FOR_CLOSED_BAR" if latest_bar is None
+                               else "DATA_GAP" if reason == "DATA_GAP" else "OK")
+                mark_price = float(latest_bar["close"]) if latest_bar is not None else None
+                mark_time_ms = int(latest_bar["close_time_ms"]) if latest_bar is not None else None
+                with connect() as db:
+                    db.execute(
+                        """INSERT INTO vike_paper_positions
+                        (event_key,source_exchange,market_scope,symbol,side,timeframe,signal_time_ms,
+                         opened_at_ms,entry_price,stop_price,target_price,mark_price,mark_time_ms,
+                         bars_observed,data_status,status,created_at_ms,updated_at_ms)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(event_key) DO UPDATE SET
+                          mark_price=CASE
+                            WHEN excluded.mark_time_ms IS NOT NULL
+                             AND (vike_paper_positions.mark_time_ms IS NULL
+                                  OR excluded.mark_time_ms >= vike_paper_positions.mark_time_ms)
+                            THEN excluded.mark_price ELSE vike_paper_positions.mark_price END,
+                          mark_time_ms=CASE
+                            WHEN excluded.mark_time_ms IS NOT NULL
+                             AND (vike_paper_positions.mark_time_ms IS NULL
+                                  OR excluded.mark_time_ms >= vike_paper_positions.mark_time_ms)
+                            THEN excluded.mark_time_ms ELSE vike_paper_positions.mark_time_ms END,
+                          bars_observed=CASE
+                            WHEN excluded.bars_observed > vike_paper_positions.bars_observed
+                            THEN excluded.bars_observed ELSE vike_paper_positions.bars_observed END,
+                          data_status=excluded.data_status,
+                          updated_at_ms=excluded.updated_at_ms
+                        WHERE vike_paper_positions.status='OPEN'""",
+                        (e["event_key"],e["source_exchange"],e["market_scope"],e["symbol"],e["side"],e["timeframe"],
+                         entry_ts,entry_ts,float(e["entry_price"]),float(e["stop_price"]),float(e["target_price"]),
+                         mark_price,mark_time_ms,len(bars),data_status,"OPEN",now_ms,now_ms),
+                    )
             pending += 1
             continue
         side = e["side"]
@@ -514,6 +554,14 @@ def simulate_pending_events(limit=100):
             ).fetchone()
             if inserted is not None:
                 db.execute("UPDATE vike_opportunity_events SET status='SIMULATED' WHERE event_key=?", (e["event_key"],))
+                db.execute(
+                    """UPDATE vike_paper_positions SET status='CLOSED',data_status='CLOSED',
+                       exit_reason=?,exit_price=?,exit_time_ms=?,mark_price=?,mark_time_ms=?,
+                       bars_observed=?,updated_at_ms=?
+                       WHERE event_key=? AND status='OPEN'""",
+                    (exit_reason,float(exit_price),int(exit_ts),float(exit_price),int(exit_ts),
+                     int(bars_held),int(time.time()*1000),e["event_key"]),
+                )
                 completed += 1
     return {
         "completed": completed,
