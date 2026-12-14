@@ -859,7 +859,7 @@ def monitoring():
             else results.get("cycle_outcome")
             or (results.get("acceptance") or {}).get("verdict")
         )
-    if latest and latest["status"] == "RETRYABLE":
+    if latest and latest["status"] != "COMPLETED":
         failure_streak = max(failure_streak, latest_attempt_failures)
 
     last_collection_ms = None
