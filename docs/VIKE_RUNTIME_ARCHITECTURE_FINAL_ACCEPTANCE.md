@@ -24,7 +24,7 @@ This acceptance suite verifies the persisted Paper runtime lifecycle and the V3 
   - OPEN mark and bar-count progression
   - CLOSED transition and event-key linkage
   - V3 fees, slippage, funding, reference-price, exit-bar, and net-R verification
-  - V2 historical-row immutability and exclusion from the V3-scoped acceptance report
+  - Full-row V2 simulation and matured-label snapshots compared before/after V3 processing (all persisted columns), plus exclusion from the V3-scoped acceptance report
 
 ## Execution
 
