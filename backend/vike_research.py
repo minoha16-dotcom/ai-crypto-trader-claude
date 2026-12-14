@@ -72,14 +72,14 @@ def ensure_research_schema():
         )""")
         db.execute(f"""CREATE TABLE IF NOT EXISTS vike_paper_positions (
             event_key TEXT PRIMARY KEY REFERENCES vike_opportunity_events(event_key), source_exchange TEXT NOT NULL,
-            market_scope TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL,
+            market_scope TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL CHECK (side IN ('LONG','SHORT')),
             timeframe TEXT NOT NULL, signal_time_ms BIGINT NOT NULL,
             opened_at_ms BIGINT NOT NULL, entry_price DOUBLE PRECISION NOT NULL,
             stop_price DOUBLE PRECISION NOT NULL, target_price DOUBLE PRECISION NOT NULL,
             mark_price DOUBLE PRECISION, mark_time_ms BIGINT,
             bars_observed INTEGER NOT NULL DEFAULT 0,
             data_status TEXT NOT NULL DEFAULT 'WAITING_FOR_CLOSED_BAR',
-            status TEXT NOT NULL DEFAULT 'OPEN',
+            status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN','CLOSED')),
             exit_reason TEXT, exit_price DOUBLE PRECISION, exit_time_ms BIGINT,
             created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL
         )""")
