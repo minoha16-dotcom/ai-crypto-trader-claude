@@ -71,7 +71,7 @@ def ensure_research_schema():
             training_eligible INTEGER NOT NULL DEFAULT 0
         )""")
         db.execute(f"""CREATE TABLE IF NOT EXISTS vike_paper_positions (
-            event_key TEXT PRIMARY KEY, source_exchange TEXT NOT NULL,
+            event_key TEXT PRIMARY KEY REFERENCES vike_opportunity_events(event_key), source_exchange TEXT NOT NULL,
             market_scope TEXT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL,
             timeframe TEXT NOT NULL, signal_time_ms BIGINT NOT NULL,
             opened_at_ms BIGINT NOT NULL, entry_price DOUBLE PRECISION NOT NULL,
