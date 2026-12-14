@@ -1,0 +1,103 @@
+import json
+import time
+import threading
+
+from backend import database, vike_api, vike_market_monitor
+
+
+def _setup_monitor_db(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        database.settings, "database_url",
+        f"sqlite:///{tmp_path / 'vike-monitoring.sqlite'}",
+    )
+    monkeypatch.setattr(vike_api, "connect", database.connect)
+    monkeypatch.setattr(vike_api, "_is_postgres", lambda: False)
+    vike_api.ensure_cycle_schema()
+    with database.connect() as db:
+        db.execute("""CREATE TABLE vike_market_candles (
+            exchange TEXT, symbol TEXT, timeframe TEXT,
+            open_time_ms BIGINT, close_time_ms BIGINT,
+            UNIQUE(exchange,symbol,timeframe,open_time_ms)
+        )""")
+
+
+def _insert_cycle(cycle_id, status, created_at_ms, *, stages=None, results=None):
+    with database.connect() as db:
+        db.execute(
+            """INSERT INTO vike_research_cycles
+            (cycle_id,request_key,status,current_stage,source_exchange,market_scope,
+             stage_state_json,result_json,error_type,created_at_ms,updated_at_ms,
+             started_at_ms,finished_at_ms)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                cycle_id, "request-" + cycle_id, status, "complete",
+                "bybit_linear", "BYBIT_LINEAR_PERPETUAL",
+                json.dumps(stages or {}), json.dumps(results or {}),
+                None, created_at_ms, created_at_ms, created_at_ms, created_at_ms,
+            ),
+        )
+
+
+def _insert_fresh_market(now_ms, *, stale_symbol=None):
+    with database.connect() as db:
+        for symbol in vike_market_monitor.SYMBOLS:
+            close_ms = now_ms - (31 * 60_000 if symbol == stale_symbol else 2 * 60_000)
+            db.execute(
+                "INSERT INTO vike_market_candles VALUES(?,?,?,?,?)",
+                ("bybit_linear", symbol, "15m", close_ms - 899_999, close_ms),
+            )
+
+
+def test_monitoring_alerts_after_two_consecutive_failed_cycles_and_stale_market(
+    monkeypatch, tmp_path
+):
+    _setup_monitor_db(monkeypatch, tmp_path)
+    now_ms = int(time.time() * 1000)
+    _insert_cycle("failed-newest", "RETRYABLE", now_ms - 1000)
+    _insert_cycle("failed-previous", "RETRYABLE", now_ms - 2000)
+    _insert_fresh_market(now_ms, stale_symbol=vike_market_monitor.SYMBOLS[-1])
+
+    report = vike_api.monitoring()
+
+    assert report["cycle_monitor"]["failure_streak"] == 2
+    assert report["market_data"]["stale"] is True
+    assert report["market_data"]["symbols_fresh"] == 7
+    assert {item["code"] for item in report["alerts"]} == {
+        "TWO_CONSECUTIVE_CYCLE_FAILURES", "MARKET_DATA_STALE",
+    }
+    assert report["live_orders_enabled"] is False
+
+
+def test_clean_no_signal_cycle_is_not_a_failure_and_fresh_market_is_healthy(
+    monkeypatch, tmp_path
+):
+    _setup_monitor_db(monkeypatch, tmp_path)
+    now_ms = int(time.time() * 1000)
+    _insert_cycle(
+        "clean-no-signal", "COMPLETED", now_ms,
+        stages={"market_collection": {"status": "COMPLETED", "finished_at_ms": now_ms - 1000}},
+        results={"cycle_outcome": "NO_SIGNAL", "no_signal_reason": "NO_FRESH_DONCHIAN_20_EVENT"},
+    )
+    _insert_fresh_market(now_ms)
+
+    report = vike_api.monitoring()
+
+    assert report["cycle_monitor"]["failure_streak"] == 0
+    assert report["cycle_monitor"]["latest_outcome"] == "NO_SIGNAL"
+    assert report["cycle_monitor"]["last_successful_collection_ms"] == now_ms - 1000
+    assert report["market_data"]["stale"] is False
+    assert report["market_data"]["symbols_fresh"] == 8
+    assert report["alerts"] == []
+    assert report["status"] == "HEALTHY"
+
+
+def test_one_retryable_cycle_does_not_trigger_two_failure_alert(monkeypatch, tmp_path):
+    _setup_monitor_db(monkeypatch, tmp_path)
+    now_ms = int(time.time() * 1000)
+    _insert_cycle("failed-one", "RETRYABLE", now_ms)
+    _insert_fresh_market(now_ms)
+
+    report = vike_api.monitoring()
+
+    assert report["cycle_monitor"]["failure_streak"] == 1
+    assert all(item["code"] != "TWO_CONSECUTIVE_CYCLE_FAILURES" for item in report["alerts"])
