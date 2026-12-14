@@ -605,6 +605,72 @@ def mature_labels(limit=500):
 
 
 
+def list_open_paper_positions(limit=100):
+    """Read persisted Vike lifecycle positions; marks use the latest closed 15m candle."""
+    ensure_research_schema()
+    now_ms = int(time.time() * 1000)
+    bounded_limit = max(1, min(int(limit), 200))
+    with connect() as db:
+        total = int(db.execute(
+            "SELECT COUNT(*) AS n FROM vike_paper_positions WHERE status='OPEN'"
+        ).fetchone()["n"])
+        rows = db.execute(
+            """SELECT event_key,source_exchange,market_scope,symbol,side,timeframe,
+                      signal_time_ms,opened_at_ms,entry_price,stop_price,target_price,
+                      mark_price,mark_time_ms,bars_observed,data_status,status
+               FROM vike_paper_positions WHERE status='OPEN'
+               ORDER BY signal_time_ms DESC LIMIT ?""",
+            (bounded_limit,),
+        ).fetchall()
+    items = []
+    for raw in rows:
+        item = dict(raw)
+        risk = abs(float(item["entry_price"]) - float(item["stop_price"]))
+        mark = item.get("mark_price")
+        item["unrealized_r"] = (
+            ((float(mark) - float(item["entry_price"])) *
+             (1.0 if item["side"] == "LONG" else -1.0) / risk)
+            if mark is not None and risk > 0 else None
+        )
+        item["mark_age_seconds"] = (
+            max(0.0, (now_ms - int(item["mark_time_ms"])) / 1000.0)
+            if item.get("mark_time_ms") is not None else None
+        )
+        items.append(item)
+    return {
+        "items": items, "total": total, "as_of_ms": now_ms,
+        "mark_source": "LAST_CLOSED_15M_CANDLE",
+        "mode": "PAPER_ONLY", "live_orders_enabled": False,
+    }
+
+
+def list_closed_paper_positions(limit=100):
+    """Read immutable closed simulation records, including legacy rows without rewriting them."""
+    ensure_research_schema()
+    bounded_limit = max(1, min(int(limit), 200))
+    with connect() as db:
+        total = int(db.execute(
+            "SELECT COUNT(*) AS n FROM vike_paper_simulations WHERE status='CLOSED'"
+        ).fetchone()["n"])
+        rows = db.execute(
+            """SELECT s.event_key,s.source_exchange,s.market_scope,s.symbol,s.side,
+                      e.timeframe,s.entry_time_ms,s.exit_time_ms,s.entry_price,s.exit_price,
+                      s.stop_price,s.target_price,s.exit_reason,s.bars_held,s.gross_r,
+                      s.fees_r,s.slippage_r,s.funding_r,s.net_r,s.status,
+                      l.matured_at_ms,l.training_eligible
+               FROM vike_paper_simulations s
+               LEFT JOIN vike_opportunity_events e ON e.event_key=s.event_key
+               LEFT JOIN vike_matured_labels l ON l.event_key=s.event_key
+               WHERE s.status='CLOSED'
+               ORDER BY COALESCE(s.exit_time_ms,s.created_at_ms) DESC LIMIT ?""",
+            (bounded_limit,),
+        ).fetchall()
+    return {
+        "items": [dict(row) for row in rows], "total": total,
+        "mode": "PAPER_ONLY", "live_orders_enabled": False,
+    }
+
+
 def acceptance_report():
     """Audit referential integrity and causal/simulation contracts across the Vike pipeline."""
     ensure_research_schema()
