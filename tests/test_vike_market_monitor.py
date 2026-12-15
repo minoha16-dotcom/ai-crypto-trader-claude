@@ -79,6 +79,7 @@ def test_only_fully_closed_candles_are_persisted(monkeypatch):
     monkeypatch.setattr(monitor, "_persist_candle", record_candle)
     monkeypatch.setattr(monitor, "_persist_funding", lambda *args, **kwargs: 1)
     monkeypatch.setattr(monitor, "connect", lambda: _FakeConnection())
+    monkeypatch.setattr(monitor, "_load_rate_limit_cooldown", lambda exchange_id: None)
     fake = FakeExchange(now)
 
     report = asyncio.run(monitor.collect_once(
@@ -135,6 +136,7 @@ def test_collect_once_rejects_stale_funding_even_if_adapter_ignores_since(monkey
         lambda symbol, funding, *args, **kwargs: persisted_funding.append(funding) or 1,
     )
     monkeypatch.setattr(monitor, "connect", lambda: _FakeConnection())
+    monkeypatch.setattr(monitor, "_load_rate_limit_cooldown", lambda exchange_id: None)
     fake = StaleFundingExchange(now)
 
     report = asyncio.run(monitor.collect_once(
