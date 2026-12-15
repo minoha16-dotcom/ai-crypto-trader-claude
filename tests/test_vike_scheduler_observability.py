@@ -77,6 +77,11 @@ class VikeSchedulerWorkflowContractTests(unittest.TestCase):
         self.assertNotIn('echo "- Trigger source: `', self.workflow)
         self.assertNotIn('echo "- Workflow run: `', self.workflow)
 
+    def test_summary_lines_use_printf_without_shell_backticks(self):
+        self.assertIn("printf '%s\\n' \"- Trigger source: $GITHUB_EVENT_NAME\"", self.workflow)
+        self.assertIn("printf '%s\\n' \"- Workflow run: $GITHUB_RUN_ID", self.workflow)
+        self.assertNotIn("printf '%s\\n' \"- Trigger source: `", self.workflow)
+
     def test_cycle_evidence_is_uploaded_even_after_failure(self):
         self.assertIn("if: always()", self.workflow)
         self.assertIn("actions/upload-artifact@v4", self.workflow)

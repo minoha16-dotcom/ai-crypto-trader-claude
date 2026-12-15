@@ -64,10 +64,10 @@ jobs:
           {
             echo "## Vike cycle monitor"
             echo
-            printf '%s\n' "- Trigger source: `$GITHUB_EVENT_NAME`"
-            printf '%s\n' "- Workflow run: `$GITHUB_RUN_ID` (attempt `$GITHUB_RUN_ATTEMPT`)"
-            printf '%s\n' "- Workflow ref: `$GITHUB_WORKFLOW_REF`"
-            printf '%s\n' "- Commit: `$GITHUB_SHA`"
+            printf '%s\n' "- Trigger source: $GITHUB_EVENT_NAME"
+            printf '%s\n' "- Workflow run: $GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT)"
+            printf '%s\n' "- Workflow ref: $GITHUB_WORKFLOW_REF"
+            printf '%s\n' "- Commit: $GITHUB_SHA"
           } >> "$GITHUB_STEP_SUMMARY"
 
           curl --fail-with-body --silent --show-error \
