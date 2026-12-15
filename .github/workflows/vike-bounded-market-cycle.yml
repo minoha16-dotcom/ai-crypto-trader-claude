@@ -68,17 +68,6 @@ jobs:
               json.dump(metadata, f, indent=2)
           PY
           {
-            "event_name": "$GITHUB_EVENT_NAME",
-            "run_id": "$GITHUB_RUN_ID",
-            "run_attempt": "$GITHUB_RUN_ATTEMPT",
-            "workflow": "$GITHUB_WORKFLOW",
-            "workflow_ref": "$GITHUB_WORKFLOW_REF",
-            "workflow_sha": "$GITHUB_SHA",
-            "actor": "$GITHUB_ACTOR",
-            "started_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          }
-          EOF
-          {
             echo "## Vike cycle monitor"
             echo
             printf '%s\n' "- Trigger source: $GITHUB_EVENT_NAME"
