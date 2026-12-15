@@ -6,6 +6,7 @@ from scripts.vike_cycle_status import classify_cycle_status
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "vike-bounded-market-cycle.yml"
+KEEPALIVE_WORKFLOW = ROOT / ".github" / "workflows" / "render-free-keepalive.yml"
 
 
 class TestVikeCycleStatus(unittest.TestCase):
@@ -90,6 +91,37 @@ class TestVikeSchedulerWorkflowContract(unittest.TestCase):
         self.assertIn("printf '\\n- Cycle ID:", self.workflow)
         self.assertNotIn("printf '\\\\n- Cycle ID:", self.workflow)
 
+    def test_schedule_has_distinct_quarter_hour_offset(self):
+        self.assertIn('cron: "9,24,39,54 * * * *"', self.workflow)
+
+
+class TestRenderKeepaliveWorkflowContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = KEEPALIVE_WORKFLOW.read_text(encoding="utf-8")
+
+    def test_schedule_and_manual_dispatch_are_available(self):
+        self.assertIn("schedule:", self.workflow)
+        self.assertIn('cron: "5,15,25,35,45,55 * * * *"', self.workflow)
+        self.assertIn("workflow_dispatch:", self.workflow)
+
+    def test_liveness_and_readiness_are_checked_with_get_only_requests(self):
+        self.assertIn("probe health /api/health", self.workflow)
+        self.assertIn("probe ready /api/ready", self.workflow)
+        self.assertIn("curl --fail-with-body", self.workflow)
+        self.assertNotIn("--request POST", self.workflow)
+
+    def test_health_must_remain_paper_only_and_database_ready(self):
+        self.assertIn(".status == \\"ok\\" and .mode == \\"paper-only\\"", self.workflow)
+        self.assertIn(".status == \\"ready\\" and .database == \\"ok\\"", self.workflow)
+
+    def test_retries_are_bounded_and_responses_are_preserved(self):
+        self.assertIn("--retry 3 --retry-all-errors", self.workflow)
+        self.assertIn("timeout-minutes: 6", self.workflow)
+        self.assertIn("actions/upload-artifact@v4", self.workflow)
+
+
+class TestVikeSchedulerWorkflowContract(unittest.TestCase):
     def test_cycle_evidence_is_uploaded_even_after_failure(self):
         self.assertIn("if: always()", self.workflow)
         self.assertIn("actions/upload-artifact@v4", self.workflow)
