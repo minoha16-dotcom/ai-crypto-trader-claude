@@ -8,6 +8,7 @@ start a background task.
 from __future__ import annotations
 
 import argparse
+from email.utils import parsedate_to_datetime
 import asyncio
 import logging
 import json
@@ -128,6 +129,61 @@ def _rate_limit_status(exc):
     return None
 
 
+def _ensure_cooldown_storage(db):
+    """Create the additive provider cooldown ledger on SQLite or PostgreSQL."""
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS vike_market_data_cooldowns (
+            exchange TEXT PRIMARY KEY,
+            retry_after_ms BIGINT NOT NULL,
+            reason TEXT NOT NULL,
+            status_code INTEGER,
+            updated_at_ms BIGINT NOT NULL
+        )"""
+    )
+
+
+def _persist_rate_limit_cooldown(exchange_id, retry_after_ms, reason, status_code):
+    """Persist the maximum provider deadline; fail closed if storage is unavailable."""
+    now_ms = _now_ms()
+    with connect() as db:
+        _ensure_cooldown_storage(db)
+        db.execute(
+            """INSERT INTO vike_market_data_cooldowns
+               (exchange,retry_after_ms,reason,status_code,updated_at_ms)
+               VALUES(?,?,?,?,?)
+               ON CONFLICT(exchange) DO UPDATE SET
+                 retry_after_ms=CASE
+                   WHEN excluded.retry_after_ms > vike_market_data_cooldowns.retry_after_ms
+                   THEN excluded.retry_after_ms
+                   ELSE vike_market_data_cooldowns.retry_after_ms END,
+                 reason=CASE
+                   WHEN excluded.retry_after_ms >= vike_market_data_cooldowns.retry_after_ms
+                   THEN excluded.reason ELSE vike_market_data_cooldowns.reason END,
+                 status_code=CASE
+                   WHEN excluded.retry_after_ms >= vike_market_data_cooldowns.retry_after_ms
+                   THEN excluded.status_code ELSE vike_market_data_cooldowns.status_code END,
+                 updated_at_ms=excluded.updated_at_ms""",
+            (exchange_id, int(retry_after_ms), str(reason), status_code, now_ms),
+        )
+        row = db.execute(
+            "SELECT retry_after_ms,reason FROM vike_market_data_cooldowns WHERE exchange=?",
+            (exchange_id,),
+        ).fetchone()
+    if not row:
+        raise RuntimeError("Could not verify persisted market-data cooldown")
+    return int(row["retry_after_ms"]), str(row["reason"])
+
+
+def _load_rate_limit_cooldown(exchange_id):
+    with connect() as db:
+        _ensure_cooldown_storage(db)
+        row = db.execute(
+            "SELECT retry_after_ms,reason FROM vike_market_data_cooldowns WHERE exchange=?",
+            (exchange_id,),
+        ).fetchone()
+    return row
+
+
 def _activate_rate_limit_cooldown(client, exc, exchange_id="binance_usdm"):
     status = _rate_limit_status(exc)
     if status is None:
@@ -140,7 +196,11 @@ def _activate_rate_limit_cooldown(client, exc, exchange_id="binance_usdm"):
                 try:
                     delay = max(delay, int(float(value)))
                 except (TypeError, ValueError, OverflowError):
-                    pass
+                    try:
+                        retry_at = parsedate_to_datetime(str(value)).timestamp()
+                        delay = max(delay, int(math.ceil(retry_at - time.time())))
+                    except (TypeError, ValueError, OverflowError, IndexError):
+                        pass
     response_text = " ".join((
         str(exc), str(getattr(client, "last_http_response", "") or "")
     ))
@@ -154,16 +214,37 @@ def _activate_rate_limit_cooldown(client, exc, exchange_id="binance_usdm"):
             ban_until //= 1000
         delay = max(delay, int(ban_until - time.time()))
     reason = f"{type(exc).__name__} HTTP {status}"
-    until = max(
-        _RATE_LIMIT_COOLDOWNS.get(exchange_id, (0.0, ""))[0],
-        time.monotonic() + max(1, delay),
+    now_ms = _now_ms()
+    retry_after_ms = now_ms + max(1, delay) * 1000
+    retry_after_ms, reason = _persist_rate_limit_cooldown(
+        exchange_id, retry_after_ms, reason, status
     )
-    _RATE_LIMIT_COOLDOWNS[exchange_id] = (until, reason)
-    remaining = max(1, int(until - time.monotonic() + 0.999))
+    remaining = max(1, int((retry_after_ms - _now_ms() + 999) / 1000))
+    _RATE_LIMIT_COOLDOWNS[exchange_id] = (
+        time.monotonic() + remaining, reason
+    )
     return MarketDataCooldown(exchange_id, remaining, reason)
 
 
 def _ensure_rate_limit_cooldown(exchange_id):
+    # The database deadline is authoritative across worker/process restarts.
+    row = _load_rate_limit_cooldown(exchange_id)
+    if row:
+        retry_after_ms = int(row["retry_after_ms"])
+        reason = str(row["reason"] or "rate limit")
+        remaining_ms = retry_after_ms - _now_ms()
+        if remaining_ms > 0:
+            remaining = max(1, int((remaining_ms + 999) / 1000))
+            _RATE_LIMIT_COOLDOWNS[exchange_id] = (
+                time.monotonic() + remaining, reason
+            )
+            raise MarketDataCooldown(exchange_id, remaining, reason)
+        with connect() as db:
+            _ensure_cooldown_storage(db)
+            db.execute(
+                "DELETE FROM vike_market_data_cooldowns WHERE exchange=? AND retry_after_ms<=?",
+                (exchange_id, _now_ms()),
+            )
     until, reason = _RATE_LIMIT_COOLDOWNS.get(exchange_id, (0.0, ""))
     remaining = until - time.monotonic()
     if remaining > 0:
@@ -175,6 +256,15 @@ def ensure_market_monitor_schema():
     """Create additive research tables; safe on SQLite and PostgreSQL."""
     identity = "BIGSERIAL PRIMARY KEY" if _is_postgres() else "INTEGER PRIMARY KEY AUTOINCREMENT"
     with connect() as db:
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS vike_market_data_cooldowns (
+                exchange TEXT PRIMARY KEY,
+                retry_after_ms BIGINT NOT NULL,
+                reason TEXT NOT NULL,
+                status_code INTEGER,
+                updated_at_ms BIGINT NOT NULL
+            )"""
+        )
         db.execute(
             f"""CREATE TABLE IF NOT EXISTS vike_market_candles (
                 id {identity},

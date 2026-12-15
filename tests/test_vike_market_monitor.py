@@ -1,9 +1,32 @@
 import asyncio
+import sqlite3
 import threading
+from contextlib import contextmanager
 
 import pytest
 
 from backend import vike_market_monitor as monitor
+
+
+
+
+def _use_cooldown_database(monkeypatch, tmp_path):
+    database_path = tmp_path / "cooldown.sqlite3"
+
+    @contextmanager
+    def connect_test_database():
+        db = sqlite3.connect(database_path)
+        db.row_factory = sqlite3.Row
+        try:
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    monkeypatch.setattr(monitor, "connect", connect_test_database)
 
 
 class FakeExchange:
@@ -56,6 +79,7 @@ def test_only_fully_closed_candles_are_persisted(monkeypatch):
     monkeypatch.setattr(monitor, "_persist_candle", record_candle)
     monkeypatch.setattr(monitor, "_persist_funding", lambda *args, **kwargs: 1)
     monkeypatch.setattr(monitor, "connect", lambda: _FakeConnection())
+    monkeypatch.setattr(monitor, "_load_rate_limit_cooldown", lambda exchange_id: None)
     fake = FakeExchange(now)
 
     report = asyncio.run(monitor.collect_once(
@@ -112,6 +136,7 @@ def test_collect_once_rejects_stale_funding_even_if_adapter_ignores_since(monkey
         lambda symbol, funding, *args, **kwargs: persisted_funding.append(funding) or 1,
     )
     monkeypatch.setattr(monitor, "connect", lambda: _FakeConnection())
+    monkeypatch.setattr(monitor, "_load_rate_limit_cooldown", lambda exchange_id: None)
     fake = StaleFundingExchange(now)
 
     report = asyncio.run(monitor.collect_once(
@@ -172,7 +197,7 @@ def test_collector_rejects_conflicting_duplicate_and_missing_intervals():
         monitor._normalize_ohlcv_batch([first, gap], "15m")
 
 
-def test_ddos_protection_stops_collection_immediately_and_sets_process_cooldown(monkeypatch):
+def test_ddos_protection_stops_collection_immediately_and_sets_process_cooldown(monkeypatch, tmp_path):
     class DDoSProtection(Exception):
         pass
 
@@ -192,6 +217,7 @@ def test_ddos_protection_stops_collection_immediately_and_sets_process_cooldown(
 
     async def run():
         now = 1_800_000_000_000
+        _use_cooldown_database(monkeypatch, tmp_path)
         monkeypatch.setattr(monitor, "_RATE_LIMIT_COOLDOWNS", {})
         fake = LimitedExchange(now)
         with pytest.raises(monitor.BinanceMarketDataCooldown):
@@ -210,13 +236,14 @@ def test_ddos_protection_stops_collection_immediately_and_sets_process_cooldown(
     asyncio.run(run())
 
 
-def test_http_429_retry_after_is_respected(monkeypatch):
+def test_http_429_retry_after_is_respected(monkeypatch, tmp_path):
     class TooManyRequests(Exception):
         status_code = 429
 
     class Client:
         last_response_headers = {"Retry-After": "125"}
 
+    _use_cooldown_database(monkeypatch, tmp_path)
     monkeypatch.setattr(monitor, "_RATE_LIMIT_COOLDOWNS", {})
     cooldown = monitor._activate_rate_limit_cooldown(Client(), TooManyRequests("429"))
     assert cooldown.retry_after_seconds >= 124
@@ -231,7 +258,7 @@ def test_non_rate_limit_errors_do_not_activate_provider_cooldown():
     assert monitor._activate_rate_limit_cooldown(object(), NetworkError("timeout")) is None
 
 
-def test_binance_ip_ban_timestamp_extends_local_cooldown(monkeypatch):
+def test_binance_ip_ban_timestamp_extends_local_cooldown(monkeypatch, tmp_path):
     class DDoSProtection(Exception):
         pass
 
@@ -239,19 +266,21 @@ def test_binance_ip_ban_timestamp_extends_local_cooldown(monkeypatch):
         last_response_headers = {}
         last_http_response = '{"code":-1003,"msg":"IP banned until 2000000000000"}'
 
+    _use_cooldown_database(monkeypatch, tmp_path)
     monkeypatch.setattr(monitor, "_RATE_LIMIT_COOLDOWNS", {})
     monkeypatch.setattr(monitor.time, "time", lambda: 1000.0)
     cooldown = monitor._activate_rate_limit_cooldown(Client(), DDoSProtection("banned"), "binance_usdm")
     assert cooldown.retry_after_seconds >= 999
 
 
-def test_provider_cooldowns_are_isolated():
+def test_provider_cooldowns_are_isolated(monkeypatch, tmp_path):
     class TooManyRequests(Exception):
         status_code = 429
 
     class Client:
         last_response_headers = {}
 
+    _use_cooldown_database(monkeypatch, tmp_path)
     monitor._RATE_LIMIT_COOLDOWNS.clear()
     cooldown = monitor._activate_rate_limit_cooldown(Client(), TooManyRequests("429"), "bybit_linear")
     assert cooldown.exchange_id == "bybit_linear"
@@ -603,3 +632,66 @@ def test_batch_isolates_historical_candle_conflict_and_persists_fresh_rows(monke
     mismatch = json.loads(audit["mismatch_values_json"])
     assert mismatch == [{"field":"volume","stored":393.49,"incoming":394.25}]
     db.close()
+
+
+
+def test_persisted_cooldown_survives_process_restart_and_expires(monkeypatch, tmp_path):
+    _use_cooldown_database(monkeypatch, tmp_path)
+    now = [1_800_000_000_000]
+    monkeypatch.setattr(monitor, "_now_ms", lambda: now[0])
+    monkeypatch.setattr(monitor, "_RATE_LIMIT_COOLDOWNS", {})
+
+    class TooManyRequests(Exception):
+        status_code = 429
+
+    class Client:
+        last_response_headers = {"Retry-After": "90"}
+
+    cooldown = monitor._activate_rate_limit_cooldown(Client(), TooManyRequests("429"), "bybit_linear")
+    assert cooldown.retry_after_seconds >= 90
+    monitor._RATE_LIMIT_COOLDOWNS.clear()  # simulate worker restart
+    with pytest.raises(monitor.MarketDataCooldown) as caught:
+        monitor._ensure_rate_limit_cooldown("bybit_linear")
+    assert caught.value.retry_after_seconds >= 89
+
+    now[0] += 91_000
+    monitor._RATE_LIMIT_COOLDOWNS.clear()
+    monitor._ensure_rate_limit_cooldown("bybit_linear")
+    with monitor.connect() as db:
+        row = db.execute("SELECT retry_after_ms FROM vike_market_data_cooldowns WHERE exchange=?", ("bybit_linear",)).fetchone()
+    assert row is None
+
+
+def test_cooldown_storage_failure_fails_closed(monkeypatch):
+    class TooManyRequests(Exception):
+        status_code = 429
+
+    class Client:
+        last_response_headers = {}
+
+    @contextmanager
+    def broken_database():
+        raise OSError("database unavailable")
+        yield
+
+    monkeypatch.setattr(monitor, "connect", broken_database)
+    with pytest.raises(OSError, match="database unavailable"):
+        monitor._activate_rate_limit_cooldown(Client(), TooManyRequests("429"), "bybit_linear")
+
+
+
+def test_http_date_retry_after_is_respected(monkeypatch, tmp_path):
+    _use_cooldown_database(monkeypatch, tmp_path)
+    monkeypatch.setattr(monitor.time, "time", lambda: 1_000.0)
+    monkeypatch.setattr(monitor, "_RATE_LIMIT_COOLDOWNS", {})
+
+    class TooManyRequests(Exception):
+        status_code = 429
+
+    class Client:
+        last_response_headers = {"Retry-After": "Thu, 01 Jan 1970 00:20:00 GMT"}
+
+    cooldown = monitor._activate_rate_limit_cooldown(
+        Client(), TooManyRequests("429"), "bybit_linear"
+    )
+    assert cooldown.retry_after_seconds >= 199
