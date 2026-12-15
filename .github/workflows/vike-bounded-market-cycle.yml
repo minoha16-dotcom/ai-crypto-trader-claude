@@ -1,11 +1,11 @@
 name: Vike bounded market-data cycle
-run-name: Vike cycle / ${{ github.event_name }} / ${{ github.run_id }}-${{ github.run_attempt }}
+run-name: Vike scheduled cycle / ${{ github.event_name }} / ${{ github.run_id }}-${{ github.run_attempt }}
 
 on:
   schedule:
-    # Re-registered schedule; offset from common quarter-hour boundaries.
+    # Re-registered on the default branch; offset from common quarter-hour boundaries.
     # Delivery remains best-effort; durable PostgreSQL checkpoints survive runner exits.
-    - cron: "8,23,38,53 * * * *"
+    - cron: "9,24,39,54 * * * *"
   workflow_dispatch:
 
 permissions:
