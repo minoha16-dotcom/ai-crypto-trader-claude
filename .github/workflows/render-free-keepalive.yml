@@ -2,9 +2,8 @@ name: Render Free web-service keep-alive
 
 on:
   schedule:
-    # Keep inbound traffic below Render Free's 15-minute idle spin-down window.
-    # GitHub schedule delivery is best-effort and does not guarantee 24/7 uptime.
-    - cron: "*/10 * * * *"
+    # Offset from common boundaries; best-effort scheduling is not a 24/7 uptime guarantee.
+    - cron: "3,13,23,33,43,53 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -17,7 +16,7 @@ concurrency:
 jobs:
   health-ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 4
     steps:
       - name: Validate Render base URL
         env:
@@ -30,16 +29,19 @@ jobs:
             *) echo "VIKE_BASE_URL must use HTTPS" >&2; exit 1 ;;
           esac
 
-      - name: Send lightweight public liveness request
+      - name: Send lightweight public liveness request with bounded retries
         env:
           VIKE_BASE_URL: ${{ secrets.VIKE_BASE_URL }}
         run: |
           set -euo pipefail
-          response="$(curl --fail-with-body --silent --show-error \
-            --connect-timeout 10 --max-time 25 \
+          response_file="$(mktemp)"
+          trap 'rm -f "$response_file"' EXIT
+          curl --fail-with-body --silent --show-error \
+            --retry 3 --retry-all-errors --retry-delay 5 --retry-max-time 150 \
+            --connect-timeout 10 --max-time 40 \
             --header "Accept: application/json" \
-            "${VIKE_BASE_URL%/}/api/health")"
-          printf '%s\n' "$response" | jq -e '
-            .status == "ok" and .mode == "paper-only"
-          ' >/dev/null
+            --output "$response_file" \
+            --write-out "HTTP %{http_code}; total=%{time_total}s; connect=%{time_connect}s\n" \
+            "${VIKE_BASE_URL%/}/api/health"
+          jq -e '.status == "ok" and .mode == "paper-only"' "$response_file" >/dev/null
           echo "Render liveness check passed (paper-only)."
