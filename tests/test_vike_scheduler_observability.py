@@ -94,6 +94,20 @@ class TestVikeSchedulerWorkflowContract(unittest.TestCase):
     def test_schedule_has_distinct_quarter_hour_offset(self):
         self.assertIn('cron: "9,24,39,54 * * * *"', self.workflow)
 
+    def test_metadata_is_serialized_without_shell_heredoc_interpolation(self):
+        self.assertIn("python - <<'PY'", self.workflow)
+        self.assertIn('os.environ["GITHUB_WORKFLOW_REF"]', self.workflow)
+        self.assertNotIn("cat > artifacts/vike-cycle-metadata.json <<EOF", self.workflow)
+
+    def test_nonterminal_checkpoint_is_not_reported_as_cycle_failure(self):
+        self.assertIn("Cycle remains **${terminal_status}** after the bounded monitor window", self.workflow)
+        self.assertIn("Cycle status: **RETRYABLE**", self.workflow)
+        self.assertIn("a later scheduled invocation will resume it", self.workflow)
+        self.assertNotIn("Last observed status: **RETRYABLE**", self.workflow)
+
+    def test_scheduler_success_is_distinct_from_research_acceptance(self):
+        self.assertIn("does not mean research acceptance", self.workflow)
+
 
 class TestRenderKeepaliveWorkflowContract(unittest.TestCase):
     @classmethod
