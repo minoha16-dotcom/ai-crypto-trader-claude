@@ -392,3 +392,38 @@ def test_postgres_vike_incremental_paper_simulation_and_acceptance(postgres_db, 
                 "AND open_time_ms>=? AND open_time_ms<?",
                 (symbol, entry_time - 3 * research.BAR_MS, entry_time + 50 * research.BAR_MS),
             )
+
+
+
+def test_postgres_vike_market_cooldown_survives_worker_restart(postgres_db, monkeypatch):
+    from backend import vike_market_monitor as monitor
+
+    monitor.ensure_market_monitor_schema()
+    now = [1_800_000_000_000]
+    monkeypatch.setattr(monitor, "_now_ms", lambda: now[0])
+    monkeypatch.setattr(monitor, "_RATE_LIMIT_COOLDOWNS", {})
+
+    class TooManyRequests(Exception):
+        status_code = 429
+
+    class Client:
+        last_response_headers = {"Retry-After": "75"}
+
+    cooldown = monitor._activate_rate_limit_cooldown(
+        Client(), TooManyRequests("429"), "bybit_linear"
+    )
+    assert cooldown.retry_after_seconds >= 75
+
+    # Clear process-local state to model a Render worker restart.
+    monitor._RATE_LIMIT_COOLDOWNS.clear()
+    with pytest.raises(monitor.MarketDataCooldown):
+        monitor._ensure_rate_limit_cooldown("bybit_linear")
+
+    with connect() as db:
+        row = db.execute(
+            "SELECT retry_after_ms,reason,status_code FROM vike_market_data_cooldowns WHERE exchange=?",
+            ("bybit_linear",),
+        ).fetchone()
+    assert row["retry_after_ms"] == now[0] + 75_000
+    assert row["status_code"] == 429
+    assert "429" in row["reason"]
