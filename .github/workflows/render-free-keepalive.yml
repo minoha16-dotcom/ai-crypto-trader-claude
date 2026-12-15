@@ -2,8 +2,8 @@ name: Render Free web-service keep-alive
 
 on:
   schedule:
-    # Offset from common boundaries; best-effort scheduling is not a 24/7 uptime guarantee.
-    - cron: "3,13,23,33,43,53 * * * *"
+    # Re-registered schedule; offset from common boundaries; best-effort only.
+    - cron: "4,14,24,34,44,54 * * * *"
   workflow_dispatch:
 
 permissions:

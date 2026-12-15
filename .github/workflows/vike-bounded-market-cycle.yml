@@ -2,9 +2,9 @@ name: Vike bounded market-data cycle
 
 on:
   schedule:
-    # Offset from common quarter-hour boundaries to reduce GitHub Actions queue contention.
+    # Re-registered schedule; offset from common quarter-hour boundaries.
     # Delivery remains best-effort; durable PostgreSQL checkpoints survive runner exits.
-    - cron: "7,22,37,52 * * * *"
+    - cron: "8,23,38,53 * * * *"
   workflow_dispatch:
 
 permissions:
