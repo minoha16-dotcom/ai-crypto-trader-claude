@@ -45,10 +45,16 @@ class VikeSchedulerWorkflowContractTests(unittest.TestCase):
         self.assertIn("cancel-in-progress: false", self.workflow)
 
     def test_each_invocation_has_a_distinct_request_key(self):
-        self.assertIn('X-Vike-Request-Key: ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}', self.workflow)
+        self.assertIn(
+            'X-Vike-Request-Key: ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}',
+            self.workflow,
+        )
 
     def test_resume_path_uses_the_cycle_id_returned_by_the_start_endpoint(self):
-        self.assertIn('cycle_id="$(jq -er '.cycle_id' artifacts/vike-cycle-start.json)"', self.workflow)
+        self.assertIn(
+            "cycle_id=\"$(jq -er '.cycle_id' artifacts/vike-cycle-start.json)\"",
+            self.workflow,
+        )
         self.assertIn("/api/vike/research/cycle/${cycle_id}", self.workflow)
         self.assertIn("subsequent scheduled invocations", self.workflow)
         self.assertEqual(self.workflow.count("--request POST"), 1)
