@@ -675,3 +675,21 @@ def test_cooldown_storage_failure_fails_closed(monkeypatch):
     monkeypatch.setattr(monitor, "connect", broken_database)
     with pytest.raises(OSError, match="database unavailable"):
         monitor._activate_rate_limit_cooldown(Client(), TooManyRequests("429"), "bybit_linear")
+
+
+
+def test_http_date_retry_after_is_respected(monkeypatch, tmp_path):
+    _use_cooldown_database(monkeypatch, tmp_path)
+    monkeypatch.setattr(monitor.time, "time", lambda: 1_000.0)
+    monkeypatch.setattr(monitor, "_RATE_LIMIT_COOLDOWNS", {})
+
+    class TooManyRequests(Exception):
+        status_code = 429
+
+    class Client:
+        last_response_headers = {"Retry-After": "Thu, 01 Jan 1970 00:20:00 GMT"}
+
+    cooldown = monitor._activate_rate_limit_cooldown(
+        Client(), TooManyRequests("429"), "bybit_linear"
+    )
+    assert cooldown.retry_after_seconds >= 199
