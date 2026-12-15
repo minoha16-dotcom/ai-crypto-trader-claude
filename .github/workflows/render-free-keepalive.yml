@@ -44,7 +44,7 @@ jobs:
             --connect-timeout 10 --max-time 40 \
             --header "Accept: application/json" \
             --output "$health_file" \
-            --write-out "health: HTTP %{http_code}; total=%{time_total}s; connect=%{time_connect}s\\n" \
+            --write-out "health: HTTP %{http_code}; total=%{time_total}s; connect=%{time_connect}s\n" \
             "${VIKE_BASE_URL%/}/api/health"
           jq -e '.status == "ok" and .mode == "paper-only"' "$health_file" >/dev/null
 
@@ -54,7 +54,7 @@ jobs:
             --connect-timeout 10 --max-time 40 \
             --header "Accept: application/json" \
             --output "$ready_file" \
-            --write-out "ready: HTTP %{http_code}; total=%{time_total}s; connect=%{time_connect}s\\n" \
+            --write-out "ready: HTTP %{http_code}; total=%{time_total}s; connect=%{time_connect}s\n" \
             "${VIKE_BASE_URL%/}/api/ready"
           jq -e '.status == "ready" and .database == "ok"' "$ready_file" >/dev/null
 
