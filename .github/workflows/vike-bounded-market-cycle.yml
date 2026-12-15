@@ -74,6 +74,7 @@ jobs:
             printf '%s\n' "- Workflow run: $GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT)"
             printf '%s\n' "- Workflow ref: $GITHUB_WORKFLOW_REF"
             printf '%s\n' "- Commit: $GITHUB_SHA"
+            echo "- Run success means the scheduler request was accepted and monitored; it does not mean research acceptance."
           } >> "$GITHUB_STEP_SUMMARY"
 
           curl --fail-with-body --silent --show-error \
