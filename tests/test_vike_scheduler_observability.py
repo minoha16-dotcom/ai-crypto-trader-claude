@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "vike-bounded-market-cycle.yml"
 
 
-class VikeCycleStatusTests(unittest.TestCase):
+class TestVikeCycleStatus(unittest.TestCase):
     def test_only_completed_is_success(self):
         self.assertEqual(classify_cycle_status("COMPLETED"), "success")
 
@@ -30,7 +30,7 @@ class VikeCycleStatusTests(unittest.TestCase):
         self.assertEqual(classify_cycle_status("future-state"), "unknown")
 
 
-class VikeSchedulerWorkflowContractTests(unittest.TestCase):
+class TestVikeSchedulerWorkflowContract(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.workflow = WORKFLOW.read_text(encoding="utf-8")
