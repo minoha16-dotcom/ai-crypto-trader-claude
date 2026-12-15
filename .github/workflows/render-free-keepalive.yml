@@ -61,8 +61,8 @@ jobs:
           {
             echo "## Render keep-alive (read-only)"
             echo
-            echo "- Liveness: **PASS** (`/api/health`, paper-only)"
-            echo "- Database readiness: **PASS** (`/api/ready`, database ok)"
+            echo "- Liveness: **PASS** (/api/health, paper-only)"
+            echo "- Database readiness: **PASS** (/api/ready, database ok)"
             echo "- No market collection or research-cycle endpoint was called."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "Render liveness and readiness checks passed."
