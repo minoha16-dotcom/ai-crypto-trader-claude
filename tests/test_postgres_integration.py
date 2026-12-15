@@ -392,3 +392,314 @@ def test_postgres_vike_incremental_paper_simulation_and_acceptance(postgres_db, 
                 "AND open_time_ms>=? AND open_time_ms<?",
                 (symbol, entry_time - 3 * research.BAR_MS, entry_time + 50 * research.BAR_MS),
             )
+
+
+def test_postgres_vike_runtime_lifecycle_v3_acceptance_and_legacy_isolation(postgres_db, monkeypatch):
+    """Exercise OPEN marks, CLOSED linkage, V3 costs, and immutable V2 separation on PostgreSQL."""
+    import json
+
+    from backend import vike_research as research
+    from backend.vike_acceptance_readonly import acceptance_report_read_only
+
+    monkeypatch.setattr(settings, "taker_fee_rate", 0.0005)
+    monkeypatch.setattr(settings, "slippage_bps", 2.0)
+    research.ensure_research_schema()
+
+    now_ms = int(time.time() * 1000)
+    with connect() as db:
+        activation = db.execute(
+            "SELECT config_value FROM vike_paper_position_config WHERE config_key=?",
+            ("lifecycle_enabled_from_ms",),
+        ).fetchone()
+    activation_ms = int(activation["config_value"])
+    created_at_ms = max(now_ms, activation_ms + 1)
+
+    symbol = "VIKEACCEPTUSDT"
+    ccxt_symbol = research._ccxt_symbol(symbol)
+    source_exchange = "binance_usdm"
+    market_scope = "BINANCE_USDM_PERPETUAL"
+    side = "LONG"
+    signal_time_ms = (now_ms // research.BAR_MS - 60) * research.BAR_MS - 1
+    event_key = (
+        f"v2|{source_exchange}|{market_scope}|{symbol}|{side}|15m|{signal_time_ms}"
+    )
+    legacy_signal_ms = signal_time_ms - 20 * research.BAR_MS
+    legacy_event_key = (
+        f"v2|{source_exchange}|{market_scope}|{symbol}|{side}|15m|{legacy_signal_ms}"
+    )
+    source_open_ms = signal_time_ms - research.BAR_MS + 1
+    h1_close_ms = (signal_time_ms // 3_600_000) * 3_600_000 - 1
+    h4_close_ms = (signal_time_ms // 14_400_000) * 14_400_000 - 1
+
+    with connect() as db:
+        # A pre-existing V2 chain is deliberately outside this test's acceptance
+        # window. Its NULL slippage/reference fields must remain historical facts.
+        db.execute(
+            """INSERT INTO vike_opportunity_events
+            (event_key,source_exchange,market_scope,symbol,side,timeframe,signal_time_ms,
+             feature_available_time_ms,htf_1h_close_time_ms,htf_4h_close_time_ms,
+             entry_price,atr,stop_price,target_price,feature_json,source_candle_key,
+             status,created_at_ms)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                legacy_event_key, source_exchange, market_scope, symbol, side, "15m",
+                legacy_signal_ms, legacy_signal_ms, legacy_signal_ms - 1, legacy_signal_ms - 1,
+                100.0, 1.0, 98.5, 103.0, "{}", "legacy-v2-source",
+                "SIMULATED", created_at_ms - 1_000,
+            ),
+        )
+        legacy_assumptions = json.dumps({
+            "simulation_contract_version": 2,
+            "horizon_bars": 48,
+            "horizon_minutes": 720,
+        }, sort_keys=True)
+        db.execute(
+            """INSERT INTO vike_paper_simulations
+            (event_key,source_exchange,market_scope,symbol,side,entry_time_ms,exit_time_ms,
+             entry_price,exit_price,entry_reference_price,exit_reference_price,
+             stop_price,target_price,exit_reason,gross_r,fees_r,funding_r,net_r,
+             bars_held,exit_bar,slippage_r,status,assumptions_json,created_at_ms)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                legacy_event_key, source_exchange, market_scope, symbol, side,
+                legacy_signal_ms, legacy_signal_ms + 10 * research.BAR_MS,
+                100.0, 99.0, None, None, 98.5, 103.0, "STOP",
+                -1.0, 0.1, 0.0, -1.1, 10, None, None, "CLOSED",
+                legacy_assumptions, created_at_ms - 900,
+            ),
+        )
+        db.execute(
+            """INSERT INTO vike_matured_labels
+            (event_key,source_exchange,market_scope,symbol,side,signal_time_ms,feature_json,
+             gross_r,fees_r,funding_r,net_r,slippage_r,label,exit_reason,matured_at_ms,training_eligible)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                legacy_event_key, source_exchange, market_scope, symbol, side,
+                legacy_signal_ms, "{}", -1.0, 0.1, 0.0, -1.1, 0.0, 0,
+                "STOP", created_at_ms - 800, 0,
+            ),
+        )
+        # Capture every persisted column before any V3 processing. Equality
+        # after the complete lifecycle proves the legacy V2 rows were untouched.
+        legacy_simulation_before = dict(db.execute(
+            "SELECT * FROM vike_paper_simulations WHERE event_key=?",
+            (legacy_event_key,),
+        ).fetchone())
+        legacy_label_before = dict(db.execute(
+            "SELECT * FROM vike_matured_labels WHERE event_key=?",
+            (legacy_event_key,),
+        ).fetchone())
+
+        db.execute(
+            """INSERT INTO vike_market_candles
+            (exchange,symbol,timeframe,open_time_ms,close_time_ms,open,high,low,close,volume,collected_at_ms)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                source_exchange, ccxt_symbol, "15m", source_open_ms, signal_time_ms,
+                100.0, 101.0, 99.0, 100.0, 10.0, now_ms,
+            ),
+        )
+        db.execute(
+            """INSERT INTO vike_opportunity_events
+            (event_key,source_exchange,market_scope,symbol,side,timeframe,signal_time_ms,
+             feature_available_time_ms,htf_1h_close_time_ms,htf_4h_close_time_ms,
+             entry_price,atr,stop_price,target_price,feature_json,source_candle_key,
+             status,created_at_ms)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                event_key, source_exchange, market_scope, symbol, side, "15m",
+                signal_time_ms, signal_time_ms, h1_close_ms, h4_close_ms,
+                100.0, 1.0, 98.5, 103.0, '{"fixture":"runtime-acceptance"}',
+                f"{source_exchange}|{ccxt_symbol}|15m|{source_open_ms}",
+                "PENDING", created_at_ms,
+            ),
+        )
+        db.execute(
+            """INSERT INTO vike_shadow_observations
+            (event_key,symbol,side,timeframe,signal_time_ms,technical_score,features_sha256,
+             model_probability,model_version,artifact_sha256,observation_status,outcome_status,payload)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                event_key, symbol, side, "15m", signal_time_ms, 75.0, "a" * 64,
+                None, None, None, "OBSERVED", "PENDING", "{}",
+            ),
+        )
+
+        # First five closed bars create an OPEN lifecycle row and its first mark.
+        for index in range(5):
+            open_ms = signal_time_ms + 1 + index * research.BAR_MS
+            close_ms = open_ms + research.BAR_MS - 1
+            close_price = 100.1 + index * 0.1
+            db.execute(
+                """INSERT INTO vike_market_candles
+                (exchange,symbol,timeframe,open_time_ms,close_time_ms,open,high,low,close,volume,collected_at_ms)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    source_exchange, ccxt_symbol, "15m", open_ms, close_ms,
+                    100.0, 101.0, 99.0, close_price, 10.0, now_ms,
+                ),
+            )
+
+    # Opportunities are real, so an empty-scope NO_SIGNAL exception cannot
+    # soften the V3 acceptance gate before a V3 simulation exists.
+    pre_simulation = acceptance_report_read_only(since_ms=created_at_ms)
+    assert pre_simulation["verdict"] == "REJECTED"
+    assert "v3_simulations_present" in pre_simulation["blockers"]
+
+    first = research.simulate_pending_events(limit=100)
+    assert first["completed"] == 0
+    assert first["pending_maturity"] == 1
+    first_open = research.list_open_paper_positions(limit=50)
+    assert first_open["total"] == 1
+    first_position = first_open["items"][0]
+    assert first_position["event_key"] == event_key
+    assert first_position["status"] == "OPEN"
+    assert first_position["bars_observed"] == 5
+    assert first_position["mark_price"] == pytest.approx(100.5)
+    first_mark_time = first_position["mark_time_ms"]
+
+    # Add four more bars without touching either barrier. The same OPEN row
+    # must advance its mark and observed-bar count rather than being skipped.
+    with connect() as db:
+        for index in range(5, 9):
+            open_ms = signal_time_ms + 1 + index * research.BAR_MS
+            close_ms = open_ms + research.BAR_MS - 1
+            close_price = 100.1 + index * 0.1
+            db.execute(
+                """INSERT INTO vike_market_candles
+                (exchange,symbol,timeframe,open_time_ms,close_time_ms,open,high,low,close,volume,collected_at_ms)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    source_exchange, ccxt_symbol, "15m", open_ms, close_ms,
+                    100.0, 101.0, 99.0, close_price, 10.0, now_ms,
+                ),
+            )
+
+    second = research.simulate_pending_events(limit=100)
+    assert second["completed"] == 0
+    assert second["pending_maturity"] == 1
+    second_open = research.list_open_paper_positions(limit=50)
+    assert second_open["total"] == 1
+    second_position = second_open["items"][0]
+    assert second_position["status"] == "OPEN"
+    assert second_position["bars_observed"] == 9
+    assert second_position["mark_price"] == pytest.approx(100.9)
+    assert second_position["mark_time_ms"] > first_mark_time
+
+    # A non-zero funding observation falls inside the eventual holding period.
+    with connect() as db:
+        funding_time_ms = signal_time_ms + 5 * research.BAR_MS
+        db.execute(
+            """INSERT INTO vike_funding_observations
+            (exchange,symbol,funding_time_ms,funding_rate,mark_price,collected_at_ms)
+            VALUES(?,?,?,?,?,?)""",
+            (source_exchange, ccxt_symbol, funding_time_ms, 0.0001, 100.0, now_ms),
+        )
+        open_ms = signal_time_ms + 1 + 9 * research.BAR_MS
+        close_ms = open_ms + research.BAR_MS - 1
+        db.execute(
+            """INSERT INTO vike_market_candles
+            (exchange,symbol,timeframe,open_time_ms,close_time_ms,open,high,low,close,volume,collected_at_ms)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                source_exchange, ccxt_symbol, "15m", open_ms, close_ms,
+                100.0, 101.0, 98.0, 98.2, 10.0, now_ms,
+            ),
+        )
+
+    third = research.simulate_pending_events(limit=100)
+    assert third["completed"] == 1
+    assert third["pending_maturity"] == 0
+    assert research.list_open_paper_positions(limit=50)["total"] == 0
+
+    with connect() as db:
+        lifecycle = db.execute(
+            """SELECT status,exit_reason,exit_price,mark_price,bars_observed
+            FROM vike_paper_positions WHERE event_key=?""",
+            (event_key,),
+        ).fetchone()
+        simulation = db.execute(
+            """SELECT * FROM vike_paper_simulations WHERE event_key=?""",
+            (event_key,),
+        ).fetchone()
+        legacy_after = db.execute(
+            "SELECT * FROM vike_paper_simulations WHERE event_key=?",
+            (legacy_event_key,),
+        ).fetchone()
+        legacy_label_after = db.execute(
+            "SELECT * FROM vike_matured_labels WHERE event_key=?",
+            (legacy_event_key,),
+        ).fetchone()
+
+    assert lifecycle["status"] == "CLOSED"
+    assert lifecycle["exit_reason"] == "STOP"
+    assert lifecycle["bars_observed"] == 10
+    assert lifecycle["exit_price"] == pytest.approx(98.5)
+    assert simulation["status"] == "CLOSED"
+    assert simulation["exit_reason"] == "STOP"
+    assert simulation["bars_held"] == simulation["exit_bar"] == 10
+    assert simulation["entry_reference_price"] == pytest.approx(100.0)
+    assert simulation["exit_reference_price"] == pytest.approx(98.5)
+    assert simulation["fees_r"] > 0
+    assert simulation["slippage_r"] > 0
+    assert simulation["funding_r"] > 0
+    assert simulation["net_r"] == pytest.approx(
+        simulation["gross_r"]
+        - simulation["fees_r"]
+        - simulation["slippage_r"]
+        - simulation["funding_r"]
+    )
+    assumptions = json.loads(simulation["assumptions_json"])
+    assert assumptions["simulation_contract_version"] == 3
+    assert assumptions["horizon_bars"] == 48
+    assert assumptions["horizon_minutes"] == 720
+    assert assumptions["accounting_contract"] == (
+        "GROSS_MINUS_FEES_MINUS_SLIPPAGE_MINUS_SIGNED_FUNDING_COST"
+    )
+
+    # Full-row equality covers every persisted column, including identifiers,
+    # timestamps, payload/assumptions, accounting fields, and eligibility flags.
+    assert dict(legacy_after) == legacy_simulation_before
+    assert dict(legacy_label_after) == legacy_label_before
+
+    # V2 rows retain their NULL reference/slippage fields and contract identity.
+    assert legacy_after["entry_reference_price"] is None
+    assert legacy_after["exit_reference_price"] is None
+    assert legacy_after["slippage_r"] is None
+    assert legacy_after["exit_bar"] is None
+    assert json.loads(legacy_after["assumptions_json"])["simulation_contract_version"] == 2
+    assert legacy_after["gross_r"] == pytest.approx(-1.0)
+    assert legacy_after["fees_r"] == pytest.approx(0.1)
+    assert legacy_after["net_r"] == pytest.approx(-1.1)
+    assert legacy_label_after["slippage_r"] == pytest.approx(0.0)
+    assert legacy_label_after["training_eligible"] == 0
+
+    labels = research.mature_labels(limit=100)
+    assert labels["labels_created"] == 1
+    assert labels["training_eligible"] == 0
+    with connect() as db:
+        linked = db.execute(
+            """SELECT s.event_key AS simulation_event_key,l.event_key AS label_event_key,
+                      l.slippage_r,l.net_r,l.training_eligible
+            FROM vike_paper_simulations s
+            JOIN vike_matured_labels l USING(event_key)
+            WHERE s.event_key=?""",
+            (event_key,),
+        ).fetchone()
+    assert linked["simulation_event_key"] == event_key
+    assert linked["label_event_key"] == event_key
+    assert linked["slippage_r"] == pytest.approx(simulation["slippage_r"])
+    assert linked["net_r"] == pytest.approx(simulation["net_r"])
+    assert linked["training_eligible"] == 0
+
+    acceptance = acceptance_report_read_only(since_ms=created_at_ms)
+    assert acceptance["verdict"] == "ACCEPTED"
+    assert acceptance["mode"] == "READ_ONLY_AUDIT"
+    assert acceptance["live_orders_enabled"] is False
+    assert acceptance["horizon_bars"] == 48
+    assert acceptance["counts"]["opportunities"] == 1
+    assert acceptance["counts"]["v3_simulations"] == 1
+    assert acceptance["counts"]["v3_matured_labels"] == 1
+    assert acceptance["counts"]["legacy_matured_labels"] == 0
+    assert acceptance["counts"]["training_eligible_labels"] == 0
+    assert all(acceptance["checks"].values())
