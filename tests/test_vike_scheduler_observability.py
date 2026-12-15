@@ -71,6 +71,12 @@ class VikeSchedulerWorkflowContractTests(unittest.TestCase):
         self.assertIn("GITHUB_STEP_SUMMARY", self.workflow)
         self.assertIn("vike-cycle-metadata.json", self.workflow)
 
+    def test_summary_uses_printf_and_escapes_markdown_code_ticks(self):
+        self.assertIn("printf '%s\\n' \"- Trigger source:", self.workflow)
+        self.assertIn("printf '%s\\n' \"- Workflow run:", self.workflow)
+        self.assertNotIn('echo "- Trigger source: `', self.workflow)
+        self.assertNotIn('echo "- Workflow run: `', self.workflow)
+
     def test_cycle_evidence_is_uploaded_even_after_failure(self):
         self.assertIn("if: always()", self.workflow)
         self.assertIn("actions/upload-artifact@v4", self.workflow)
