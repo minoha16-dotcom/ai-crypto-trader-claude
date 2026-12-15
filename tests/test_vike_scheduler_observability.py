@@ -82,6 +82,14 @@ class TestVikeSchedulerWorkflowContract(unittest.TestCase):
         self.assertIn("printf '%s\\n' \"- Workflow run: $GITHUB_RUN_ID", self.workflow)
         self.assertNotIn("printf '%s\\n' \"- Trigger source: `", self.workflow)
 
+    def test_status_history_uses_real_newlines_not_literal_backslash_n(self):
+        self.assertIn("printf '%s attempt=%s status=%s\\n'", self.workflow)
+        self.assertIn("printf '%s attempt=%s status=POLL_ERROR\\n'", self.workflow)
+        self.assertNotIn("status=%s\\\\n'", self.workflow)
+        self.assertNotIn("status=POLL_ERROR\\\\n'", self.workflow)
+        self.assertIn("printf '\\n- Cycle ID:", self.workflow)
+        self.assertNotIn("printf '\\\\n- Cycle ID:", self.workflow)
+
     def test_cycle_evidence_is_uploaded_even_after_failure(self):
         self.assertIn("if: always()", self.workflow)
         self.assertIn("actions/upload-artifact@v4", self.workflow)
