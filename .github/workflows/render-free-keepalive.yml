@@ -41,12 +41,12 @@ jobs:
             local path="$2"
             local output="artifacts/${name}.json"
             local metrics
-            metrics="$(curl --fail-with-body --silent --show-error \\
-              --retry 3 --retry-all-errors --retry-delay 5 --retry-max-time 150 \\
-              --connect-timeout 10 --max-time 40 \\
-              --header "Accept: application/json" \\
-              --output "$output" \\
-              --write-out "HTTP %{http_code}; total=%{time_total}s; connect=%{time_connect}s" \\
+            metrics="$(curl --fail-with-body --silent --show-error \
+              --retry 3 --retry-all-errors --retry-delay 5 --retry-max-time 150 \
+              --connect-timeout 10 --max-time 40 \
+              --header "Accept: application/json" \
+              --output "$output" \
+              --write-out "HTTP %{http_code}; total=%{time_total}s; connect=%{time_connect}s" \
               "${VIKE_BASE_URL%/}${path}")"
             echo "$metrics"
             case "$name" in
