@@ -1,4 +1,5 @@
 name: Vike bounded market-data cycle
+run-name: Vike cycle / ${{ github.event_name }} / ${{ github.run_id }}-${{ github.run_attempt }}
 
 on:
   schedule:
@@ -57,6 +58,7 @@ jobs:
           printf '%s' "$cycle_id" > artifacts/vike-cycle-id.txt
           terminal_status="UNKNOWN"
           status_seen="false"
+          printf '## Vike cycle monitor\n\n- Cycle ID: `%s`\n- Workflow run: `%s` (attempt `%s`)\n' "$cycle_id" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
 
           # The API owns the durable task; later scheduled runs resume the same
           # QUEUED/RUNNING/RETRYABLE cycle from PostgreSQL.
@@ -71,15 +73,23 @@ jobs:
               status_seen="true"
               terminal_status="$(jq -r '.status // "UNKNOWN"' artifacts/vike-cycle-status.json)"
               echo "Vike cycle ${cycle_id}: ${terminal_status}"
+              printf '%s attempt=%s status=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$attempt" "$terminal_status" | tee -a artifacts/vike-cycle-status-history.log
               case "$terminal_status" in
                 COMPLETED) exit 0 ;;
                 RETRYABLE)
                   echo "Vike cycle checkpoint is retryable; next scheduled run will resume it." >&2
+                  echo "- Last observed status: **RETRYABLE**. This run is not a completed cycle." >> "$GITHUB_STEP_SUMMARY"
+                  exit 1
+                  ;;
+                FAILED|CANCELLED|ERROR|REJECTED)
+                  echo "Vike cycle reached failure status: $terminal_status" >&2
+                  echo "- Last observed status: **$terminal_status**." >> "$GITHUB_STEP_SUMMARY"
                   exit 1
                   ;;
                 QUEUED|RUNNING) ;;
                 *)
                   echo "Unexpected Vike cycle status: $terminal_status" >&2
+                  echo "- Unexpected status: **$terminal_status**." >> "$GITHUB_STEP_SUMMARY"
                   exit 1
                   ;;
               esac
@@ -93,8 +103,9 @@ jobs:
             echo "Unable to read a Vike cycle checkpoint during this runner window." >&2
             exit 1
           fi
-          echo "Vike cycle remains ${terminal_status}; durable server-side work is not cancelled. The next scheduled run will resume/check this cycle."
-          exit 0
+          echo "Vike cycle remains ${terminal_status}; durable server-side work is not cancelled. The next scheduled run can resume/check this cycle." >&2
+          echo "- Last observed status: **${terminal_status}**. Cycle is still non-terminal; a later run must resume/check it." >> "$GITHUB_STEP_SUMMARY"
+          exit 1
 
       - name: Preserve durable cycle checkpoints
         if: always()
