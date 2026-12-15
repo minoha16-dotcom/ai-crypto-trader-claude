@@ -8,6 +8,7 @@ start a background task.
 from __future__ import annotations
 
 import argparse
+from email.utils import parsedate_to_datetime
 import asyncio
 import logging
 import json
@@ -195,7 +196,11 @@ def _activate_rate_limit_cooldown(client, exc, exchange_id="binance_usdm"):
                 try:
                     delay = max(delay, int(float(value)))
                 except (TypeError, ValueError, OverflowError):
-                    pass
+                    try:
+                        retry_at = parsedate_to_datetime(str(value)).timestamp()
+                        delay = max(delay, int(math.ceil(retry_at - time.time())))
+                    except (TypeError, ValueError, OverflowError, IndexError):
+                        pass
     response_text = " ".join((
         str(exc), str(getattr(client, "last_http_response", "") or "")
     ))
