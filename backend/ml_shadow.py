@@ -145,6 +145,23 @@ def load_artifact(path: str | Path | None = None) -> tuple[dict, str]:
         raise ShadowModelError("artifact is not explicitly marked SHADOW_ONLY")
     if artifact.get("model_type") != "logistic_regression":
         raise ShadowModelError("only the reviewed logistic regression artifact is supported")
+    if artifact.get("approval") != "NOT_APPROVED_RESEARCH_SHADOW_ONLY":
+        raise ShadowModelError("artifact approval marker is missing or unsupported")
+    gate_summary = artifact.get("quality_gate_summary")
+    if not isinstance(gate_summary, dict) or gate_summary.get("status") != "PASSED":
+        raise ShadowModelError("artifact quality_gate_summary is missing or has not passed")
+    for key in ("walk_forward_folds", "minimum_group_examples"):
+        value = gate_summary.get(key)
+        minimum = 3 if key == "walk_forward_folds" else 200
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            raise ShadowModelError(f"artifact quality gate {key} is invalid")
+    for key in ("top_tercile_vs_all_oos_uplift_r", "selected_net_expectancy_r", "uplift_ci_95_lower_r"):
+        value = gate_summary.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) <= 0:
+            raise ShadowModelError(f"artifact quality gate {key} must be finite and positive")
+    for key in ("double_costs_pass", "funding_provenance_verified", "holdout_excluded"):
+        if gate_summary.get(key) is not True:
+            raise ShadowModelError(f"artifact quality gate {key} must be true")
     if artifact.get("feature_names") != list(FEATURE_NAMES):
         raise ShadowModelError("artifact feature order does not match runtime schema")
     if artifact.get("market_scope") != "BINANCE_USDM_PERPETUAL" or artifact.get("timeframe") != "15m":
