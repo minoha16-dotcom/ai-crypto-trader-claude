@@ -8,6 +8,8 @@ from __future__ import annotations
 import argparse, hashlib, json
 from datetime import datetime, timezone
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import joblib
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
