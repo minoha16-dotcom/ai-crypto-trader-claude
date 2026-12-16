@@ -39,7 +39,8 @@ def test_dashboard_api_helper_handles_empty_and_invalid_json_without_unhandled_p
     from pathlib import Path
 
     dashboard = Path("backend/dashboard.html").read_text(encoding="utf-8")
-    assert "const raw=await response.text()" in dashboard
+    assert "let response,raw='';" in dashboard
+    assert "raw=await response.text();" in dashboard
     assert "if(!raw.trim())" in dashboard
     assert "JSON.parse(raw)" in dashboard
     assert "X-Request-ID" in dashboard

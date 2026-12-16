@@ -36,5 +36,5 @@ def test_live_status_bootstrap_and_read_only_api_calls_remain_enabled():
         "/api/ml-shadow/status",
     ):
         assert path in source
-    assert "refreshSystemStatus();setInterval(refreshSystemStatus,30000);" in source
-    assert "refreshVikeResearch();setInterval(refreshVikeResearch,30000);" in source
+    assert "refreshSystemStatus();setInterval(refreshSystemStatus,60000);" in source
+    assert "refreshVikeResearch();setInterval(refreshVikeResearch,60000);" in source
