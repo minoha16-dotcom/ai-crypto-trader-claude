@@ -300,6 +300,7 @@ class MLShadowPredictionRequest(BaseModel):
     htf_1h_close_time_ms: int = Field(strict=True)
     htf_4h_close_time_ms: int = Field(strict=True)
     raw_features: dict[str, float]
+    event_key: str = Field(min_length=16, max_length=128)
 
     @model_validator(mode="after")
     def validate_shadow_request(self):
@@ -380,7 +381,7 @@ def ml_shadow_predictions(limit: int = 100, offset: int = 0):
         raise HTTPException(400, "limit must be 1..500 and offset must be non-negative")
     with connect() as db:
         rows = db.execute(
-            "SELECT id,created_at,model_version,artifact_sha256,symbol,side,timeframe,"
+            "SELECT id,created_at,event_key,model_version,artifact_sha256,symbol,side,timeframe,"
             "signal_time_ms,probability,features_sha256,payload "
             "FROM ml_shadow_predictions ORDER BY id DESC LIMIT ? OFFSET ?",
             (limit, offset),
@@ -410,18 +411,55 @@ def ml_shadow_predict(body: MLShadowPredictionRequest):
         message = str(exc)
         status_code = 503 if ("missing" in message or "not configured" in message) else 422
         raise HTTPException(status_code=status_code, detail=message)
+    # A direct API prediction must be attached to an existing, identity-matching
+    # Opportunity. It may not create orphan predictions or infer an event identity.
+    from .vike_research import ensure_research_schema
+    ensure_research_schema()
+    candidate_identity = {
+        "symbol": result["symbol"],
+        "side": result["side"],
+        "timeframe": result["timeframe"],
+        "signal_time_ms": result["signal_time_ms"],
+        "source_exchange": "binance_usdm",
+        "market_scope": body.market_scope,
+    }
+    expected_event_key = vike_event_key(candidate_identity)
+    if not hmac.compare_digest(body.event_key, expected_event_key):
+        raise HTTPException(422, "event_key does not match the prediction identity.")
     features_json = json.dumps(result["features"], sort_keys=True, separators=(",", ":"), allow_nan=False)
     features_sha256 = hashlib.sha256(features_json.encode("utf-8")).hexdigest()
+    result["event_key"] = body.event_key
     audit_payload = json.dumps(result, sort_keys=True, separators=(",", ":"), allow_nan=False)
     with connect() as db:
+        parent = db.execute(
+            "SELECT event_key,symbol,side,timeframe,signal_time_ms,source_exchange,market_scope "
+            "FROM vike_opportunity_events WHERE event_key=?",
+            (body.event_key,),
+        ).fetchone()
+        if parent is None:
+            raise HTTPException(409, "event_key has no persisted Vike Opportunity parent.")
+        parent = dict(parent)
+        if any((
+            parent["symbol"] != result["symbol"],
+            parent["side"] != result["side"],
+            parent["timeframe"] != result["timeframe"],
+            int(parent["signal_time_ms"]) != int(result["signal_time_ms"]),
+            str(parent["source_exchange"]).lower() != "binance_usdm",
+            str(parent["market_scope"]).upper() != body.market_scope,
+        )):
+            raise HTTPException(409, "event_key parent identity or market scope does not match prediction.")
         cursor = db.execute(
             "INSERT INTO ml_shadow_predictions(model_version,artifact_sha256,symbol,side,timeframe,"
-            "signal_time_ms,probability,features_sha256,payload) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id",
+            "signal_time_ms,probability,features_sha256,payload,event_key) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id",
             (result["model_version"], result["artifact_sha256"], result["symbol"], result["side"],
              result["timeframe"], result["signal_time_ms"], result["probability"],
-             features_sha256, audit_payload),
+             features_sha256, audit_payload, body.event_key),
         )
-        prediction_id = cursor.fetchone()["id"]
+        inserted = cursor.fetchone()
+        if inserted is None:
+            raise HTTPException(409, "A prediction for this event and model already exists.")
+        prediction_id = inserted["id"]
     return {**result, "prediction_id": prediction_id, "features_sha256": features_sha256}
 
 
