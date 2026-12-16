@@ -82,3 +82,43 @@ def test_shadow_prediction_records_audit_row_without_creating_trade(monkeypatch,
     with sqlite3.connect(db_path) as db:
         assert db.execute("SELECT COUNT(*) FROM ml_shadow_predictions").fetchone()[0] == 1
         assert db.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 0
+
+
+def test_shadow_status_exposes_disabled_reason_and_requested_bybit_scope(monkeypatch):
+    monkeypatch.setattr(settings, "ml_shadow_mode_enabled", False)
+    monkeypatch.setattr(settings, "ml_shadow_model_path", "")
+    with TestClient(app) as client:
+        response = client.get("/api/ml-shadow/status", headers=auth_headers())
+    assert response.status_code == 200
+    body = response.json()
+    assert body["inference_state"] == "DISABLED"
+    assert body["reason_code"] == "INFERENCE_DISABLED"
+    assert body["requested_market_scope"] == "BYBIT_LINEAR_PERPETUAL"
+    assert body["trade_decision_changed"] is False
+
+
+def test_bybit_prediction_is_rejected_with_explicit_scope_mismatch(monkeypatch, tmp_path):
+    artifact = {
+        "schema_version": 1, "artifact_status": "SHADOW_ONLY",
+        "model_type": "logistic_regression", "model_version": "binance-only-test",
+        "feature_names": list(FEATURE_NAMES), "market_scope": "BINANCE_USDM_PERPETUAL",
+        "timeframe": "15m", "training_cutoff_utc": "2026-05-01T00:00:00Z",
+        "dataset_sha256": "a" * 64, "research_report_sha256": "b" * 64,
+        "standard_scaler": {"mean": [0.0] * 14, "scale": [1.0] * 14},
+        "logistic_regression": {"coef": [0.0] * 14, "intercept": 0.0},
+    }
+    artifact_path = tmp_path / "binance-only.json"
+    artifact_path.write_text(json.dumps(artifact), encoding="utf-8")
+    monkeypatch.setattr(settings, "ml_shadow_mode_enabled", True)
+    monkeypatch.setattr(settings, "ml_shadow_model_path", str(artifact_path))
+    payload = shadow_payload()
+    payload["market_scope"] = "BYBIT_LINEAR_PERPETUAL"
+    with TestClient(app) as client:
+        status = client.get("/api/ml-shadow/status?market_scope=BYBIT_LINEAR_PERPETUAL",
+                            headers=auth_headers())
+        response = client.post("/api/ml-shadow/predict", json=payload, headers=auth_headers())
+    assert status.status_code == 200
+    assert status.json()["inference_state"] == "SCOPE_MISMATCH"
+    assert status.json()["artifact_market_scope"] == "BINANCE_USDM_PERPETUAL"
+    assert response.status_code == 422
+    assert any("SCOPE_MISMATCH" in item.get("msg", "") for item in response.json()["detail"])

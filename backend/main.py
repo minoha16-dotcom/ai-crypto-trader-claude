@@ -308,7 +308,10 @@ class MLShadowPredictionRequest(BaseModel):
         if self.timeframe != "15m":
             raise ValueError("Vike shadow model requires 15m events")
         if self.market_scope != "BINANCE_USDM_PERPETUAL":
-            raise ValueError("Vike shadow model requires Binance USD-M perpetual scope")
+            raise ValueError(
+                "SCOPE_MISMATCH: this reviewed Logistic Regression artifact is "
+                "Binance USD-M only; Bybit requires an independently trained and validated artifact."
+            )
         if not self.raw_features:
             raise ValueError("raw_features are required")
         return self
@@ -337,27 +340,34 @@ def readiness():
 
 
 @app.get("/api/ml-shadow/status")
-def ml_shadow_status():
-    """Status only; this route never enables inference or changes trade decisions."""
-    # The artifact may be supplied as a mounted file or as a base64
-    # environment variable on ephemeral hosts such as Render.
+def ml_shadow_status(market_scope: str = "BYBIT_LINEAR_PERPETUAL"):
+    """Read-only diagnostic status; never enables inference or changes trade decisions."""
+    from .ml_shadow_diagnostics import diagnose_shadow_readiness
+
     artifact_path = settings.ml_shadow_model_path or None
     base64_artifact = os.getenv("ML_SHADOW_MODEL_JSON_BASE64", "").strip()
     configured = bool(artifact_path or base64_artifact)
-    artifact_valid = False
-    model_version = None
-    if settings.ml_shadow_mode_enabled and configured:
+    artifact = None
+    artifact_error = None
+    if configured:
         try:
             artifact, _ = load_artifact(artifact_path)
-            artifact_valid = True
-            model_version = artifact["model_version"]
-        except ShadowModelError:
-            artifact_valid = False
+        except ShadowModelError as exc:
+            artifact_error = str(exc)
+
+    diagnostic = diagnose_shadow_readiness(
+        enabled=bool(settings.ml_shadow_mode_enabled),
+        artifact_configured=configured,
+        artifact=artifact,
+        artifact_error=artifact_error,
+        requested_market_scope=market_scope,
+    )
     return {
+        **diagnostic,
         "enabled": bool(settings.ml_shadow_mode_enabled),
         "artifact_configured": configured,
-        "artifact_valid": artifact_valid,
-        "model_version": model_version,
+        "artifact_valid": artifact is not None,
+        "model_version": artifact.get("model_version") if artifact else None,
         "mode": "diagnostic_only",
         "trade_decision_changed": False,
     }
