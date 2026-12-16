@@ -301,22 +301,44 @@ class ApiResponseError extends Error{
 function apiRequestId(){
  try{return crypto.randomUUID()}catch(_){return 'ui-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10)}
 }
+const API_MAX_IN_FLIGHT=3;
+let apiActiveRequests=0;
+const apiWaitQueue=[];
+async function acquireApiSlot(){
+ if(apiActiveRequests<API_MAX_IN_FLIGHT){apiActiveRequests++;return;}
+ await new Promise(resolve=>apiWaitQueue.push(resolve));
+ apiActiveRequests++;
+}
+function releaseApiSlot(){
+ apiActiveRequests=Math.max(0,apiActiveRequests-1);
+ const next=apiWaitQueue.shift();
+ if(next)next();
+}
 async function api(path,opts={}){
  const requestId=apiRequestId();
- let response;
+ let response,raw='';
+ await acquireApiSlot();
  try{
   response=await fetch(path,{headers:{'Content-Type':'application/json','X-Request-ID':requestId,...(opts.headers||{})},...opts});
+  raw=await response.text();
  }catch(error){
   console.error('[API network failure]',{path,requestId,error:error?.message||String(error)});
   throw new ApiResponseError('Network failure calling '+path+' · request '+requestId,{path,requestId,cause:error});
+ }finally{
+  releaseApiSlot();
  }
  const contentType=response.headers.get('content-type')||'';
- const raw=await response.text();
  let data=null,parseError=null;
  if(raw.trim()){
   try{data=JSON.parse(raw)}catch(error){parseError=error}
  }
  const meta={path,requestId,status:response.status,contentType,bodyLength:raw.length};
+ if(!response.ok){
+  const detail=data&&typeof data==='object'?(data.detail||data.message):null;
+  const message=typeof detail==='string'?detail:'HTTP '+response.status+' from '+path;
+  console.error('[API HTTP error]',{...meta,detail:message,nonJson:!!parseError});
+  throw new ApiResponseError(message+' · request '+requestId,{...meta,serverRequestId:data?.request_id||null});
+ }
  if(parseError){
   console.error('[API invalid JSON response]',{...meta,error:parseError.message});
   throw new ApiResponseError('Invalid JSON from '+path+' · HTTP '+response.status+' · '+(contentType||'unknown content type')+' · '+raw.length+' response chars · request '+requestId,meta);
@@ -324,12 +346,6 @@ async function api(path,opts={}){
  if(!raw.trim()){
   console.error('[API empty response]',meta);
   throw new ApiResponseError('Empty response from '+path+' · HTTP '+response.status+' · request '+requestId,meta);
- }
- if(!response.ok){
-  const detail=data&&typeof data==='object'?(data.detail||data.message):null;
-  const message=typeof detail==='string'?detail:'HTTP '+response.status+' from '+path;
-  console.error('[API HTTP error]',{...meta,detail:message});
-  throw new ApiResponseError(message+' · request '+(data.request_id||requestId),{...meta,serverRequestId:data.request_id||null});
  }
  return data;
 }
@@ -355,7 +371,10 @@ function statusTimestamp(value){
  const parsed=Date.parse(String(value));
  return Number.isFinite(parsed)?parsed:0;
 }
+let systemStatusBusy=false;
 async function refreshSystemStatus(){
+ if(systemStatusBusy)return;
+ systemStatusBusy=true;
  const stamp=$('system-status-updated');
  stamp.textContent='Refreshing live components…';
  const tasks=[
@@ -416,8 +435,8 @@ async function refreshSystemStatus(){
     error.name==='AbortError'?'Model status timed out':'Model status error · '+(error.message||'request failed'));
   })
  ];
- await Promise.all(tasks);
- stamp.textContent='Updated '+new Date().toLocaleTimeString();
+ try{await Promise.all(tasks);stamp.textContent='Updated '+new Date().toLocaleTimeString();}
+ finally{systemStatusBusy=false;}
 }
 let watchRefreshBusy=false;
 function marketNumber(value){
@@ -561,7 +580,10 @@ $('chart-exchange').addEventListener('change',loadMarketChart);
 $('chart-market').addEventListener('change',loadMarketChart);
 $('chart-symbol').addEventListener('change',loadMarketChart);
 
+let dashboardRefreshBusy=false;
 async function refresh(){
+ if(dashboardRefreshBusy)return;
+ dashboardRefreshBusy=true;
  const names=['account','journal','signals','positions','opportunities','risk'];
   const results=await Promise.allSettled([
    api('/api/account'),api('/api/journal?limit=100&offset='+journalOffset),api('/api/signals?limit=100'),
@@ -608,13 +630,15 @@ async function refresh(){
  }else{
   $('refresh-status').textContent='All dashboard sections updated at '+new Date().toLocaleTimeString()+'.';
  }
+ dashboardRefreshBusy=false;
 }
 function renderPositions(rows){const body=$('positions'),alerts=$('position-alerts');if(!rows.length){body.innerHTML='<tr><td colspan="13">No open paper positions.</td></tr>';alerts.innerHTML='';$('positions-updated').textContent='No open positions';return}const messages=rows.filter(p=>p.alert).map(p=>({p,text:p.alert==='LIQUIDATION_REACHED'?'Estimated liquidation threshold reached':p.alert==='STOP_REACHED'?'Stop loss level reached':p.alert==='TARGET_REACHED'?'Target level reached':p.alert==='NEAR_STOP'?'Approaching stop loss':'Approaching target'}));alerts.innerHTML=messages.length?messages.map(x=>'<p style="padding:11px 14px;border-radius:9px;background:'+((x.p.alert.includes('LIQUIDATION')||x.p.alert.includes('STOP'))?'rgba(255,113,136,.13)':'rgba(53,214,160,.12)')+';border:1px solid '+((x.p.alert.includes('LIQUIDATION')||x.p.alert.includes('STOP'))?'rgba(255,113,136,.35)':'rgba(53,214,160,.3)')+'">'+escapeHtml(x.p.symbol)+' '+escapeHtml(x.p.side)+': <strong>'+escapeHtml(x.text)+'</strong> · Live '+Number(x.p.live_price).toLocaleString()+'</p>').join(''):'';body.innerHTML=rows.map(p=>{const live=p.live_price==null?'Unavailable':Number(p.live_price).toLocaleString(undefined,{maximumFractionDigits:8});const pnl=p.unrealized_pnl==null?escapeHtml(p.price_error||'Price unavailable'):money(p.unrealized_pnl);const pct=p.unrealized_pnl_pct==null?'—':Number(p.unrealized_pnl_pct).toFixed(3)+'%';const stopGap=p.stop_distance==null?'—':Number(p.stop_distance).toPrecision(5)+' ('+Number(p.stop_distance_pct).toFixed(2)+'%)';const targetGap=p.target_distance==null?'—':Number(p.target_distance).toPrecision(5)+' ('+Number(p.target_distance_pct).toFixed(2)+'%)';const futuresMeta=p.market_type==='futures'&&p.contract_type!=='legacy_base'?' · '+Number(p.leverage||1)+'x · liq '+(p.liquidation_price==null?'—':Number(p.liquidation_price).toLocaleString(undefined,{maximumFractionDigits:4}))+' · funding '+money(p.funding_paid||0):'';return '<tr><td>'+escapeHtml(p.symbol)+'</td><td>'+escapeHtml(p.market_type)+'</td><td class="'+escapeHtml(p.side)+'">'+escapeHtml(p.side)+'</td><td>'+Number(p.entry).toLocaleString()+'</td><td>'+(p.live_price==null?'<span class="muted">'+live+'</span>':'<strong>'+live+'</strong>')+'</td><td>'+Number(p.stop).toLocaleString()+'</td><td>'+stopGap+'</td><td>'+(p.target==null?'—':Number(p.target).toLocaleString())+'</td><td>'+targetGap+'</td><td>'+formatQuantity(p.quantity)+(p.market_type==='futures'?(p.contract_type==='legacy_base'?' base units':' contracts · ×'+Number(p.contract_size||1).toLocaleString()+futuresMeta):'')+'</td><td class="'+(Number(p.unrealized_pnl)>=0?'LONG':'SHORT')+'">'+pnl+'</td><td>'+pct+'</td><td><button type="button" class="danger position-close" data-close-trade="'+Number(p.id)+'" data-exit-price="'+(p.live_price==null?'':Number(p.live_price))+'">Close</button></td></tr>'}).join('');$('positions-updated').textContent='Updated '+new Date().toLocaleTimeString()+' · refreshes every 15s'}
 function renderOpportunities(rows){const body=$('opportunities');if(!rows.length){body.innerHTML='<tr><td colspan="8">No scan results yet. Run Scan markets first.</td></tr>';$('opportunities-updated').textContent='Waiting for scan';return}body.innerHTML=rows.map(p=>'<tr><td>'+escapeHtml(p.symbol)+'</td><td>'+escapeHtml(p.exchange)+'</td><td>'+escapeHtml(p.market_type)+'</td><td class="'+escapeHtml(p.signal)+'">'+escapeHtml(p.signal)+'</td><td class="'+escapeHtml(p.trend)+'">'+escapeHtml(p.trend)+'</td><td>'+(p.live_price==null?'<span class="muted">Unavailable</span>':'<strong>'+Number(p.live_price).toLocaleString(undefined,{maximumFractionDigits:8})+'</strong>')+'</td><td>'+Number(p.score).toLocaleString(undefined,{maximumFractionDigits:0})+'</td><td>'+escapeHtml(p.timeframe)+'</td></tr>').join('');$('opportunities-updated').textContent='Live prices updated '+new Date().toLocaleTimeString()}
 function renderStats(trades){const closed=trades.filter(t=>t.status==='CLOSED'),wins=closed.filter(t=>Number(t.pnl)>0).length,losses=closed.filter(t=>Number(t.pnl)<0).length;$('wins').textContent=wins;$('losses').textContent=losses;$('closed-count').textContent=closed.length;$('winrate').textContent=closed.length?(wins/closed.length*100).toFixed(1)+'%':'—'}
 function setupButton(x){return '<button class="secondary" data-ticket-symbol="'+escapeHtml(x.symbol)+'" data-ticket-price="'+Number(x.price)+'" data-ticket-distance="'+Number(x.stop_distance)+'" data-ticket-signal="'+escapeHtml(x.signal)+'" data-ticket-id="'+Number(x.signal_id||0)+'" data-ticket-exchange="'+escapeHtml(x.exchange||$('exchange').value)+'" data-ticket-market="'+escapeHtml(x.market_type||$('market').value)+'" data-ticket-timeframe="'+escapeHtml(x.timeframe||$('timeframe').value)+'">Review setup</button>'}
 function scanRow(x){if(x.status==='DATA_UNAVAILABLE'||x.error)return '<tr><td>'+escapeHtml(x.symbol)+'</td><td colspan="8">Data unavailable · '+escapeHtml(x.error||'No market data')+'</td></tr>';if(x.status==='NO_FRESH_DONCHIAN_EVENT')return '<tr><td>'+escapeHtml(x.symbol)+'</td><td colspan="8" class="muted">No fresh closed-candle Donchian-20 event</td></tr>';const probability=Number(x.model_probability);const probabilityText=Number.isFinite(probability)?(probability*100).toFixed(1)+'%':'Not available';const atrPct=Number(x.raw_features?.atr_pct)*100;const widthPct=Number(x.raw_features?.donchian_width_pct)*100;return '<tr><td class="pair-cell">'+escapeHtml(x.symbol)+'</td><td class="'+escapeHtml(x.side)+'">'+escapeHtml(x.side)+'</td><td><strong>'+Number(x.technical_score||0).toFixed(1)+'</strong></td><td>'+probabilityText+'</td><td>'+Number(x.price).toLocaleString(undefined,{maximumFractionDigits:8})+'</td><td>'+(Number.isFinite(atrPct)?atrPct.toFixed(3)+'%':'—')+'</td><td>'+(Number.isFinite(widthPct)?widthPct.toFixed(3)+'%':'—')+'</td><td>'+(x.rank||'—')+'</td><td>'+escapeHtml(x.shadow_status||'OBSERVED')+'</td></tr>'}
-async function loadVikeShadowObservations(){try{const data=await api('/api/vike/observations?limit=12');const items=data.items||[];$('vike-shadow-count').textContent=String(data.total||0)+' unique observations';if(!items.length){$('vike-shadow-rows').innerHTML='<tr><td colspan="8">No Vike shadow observations recorded yet.</td></tr>';return}$('vike-shadow-rows').innerHTML=items.map(x=>'<tr><td>'+escapeHtml(new Date(Number(x.signal_time_ms)).toLocaleString())+'</td><td class="pair-cell">'+escapeHtml(x.symbol)+'</td><td class="'+escapeHtml(x.side)+'">'+escapeHtml(x.side)+'</td><td>'+Number(x.technical_score||0).toFixed(1)+'</td><td>'+(x.model_probability==null?'—':(Number(x.model_probability)*100).toFixed(1)+'%')+'</td><td>'+escapeHtml(x.model_version||'No model')+'</td><td>'+escapeHtml(x.observation_status)+'</td><td>'+escapeHtml(x.outcome_status)+'</td></tr>').join('');$('vike-shadow-note').textContent=data.outcome_note+' New scans add only previously unseen signal events.'}catch(error){$('vike-shadow-note').textContent='Shadow observation journal unavailable: '+error.message}}
+let shadowObservationsBusy=false;
+async function loadVikeShadowObservations(){if(shadowObservationsBusy)return;shadowObservationsBusy=true;try{const data=await api('/api/vike/observations?limit=12');const items=data.items||[];$('vike-shadow-count').textContent=String(data.total||0)+' unique observations';if(!items.length){$('vike-shadow-rows').innerHTML='<tr><td colspan="8">No Vike shadow observations recorded yet.</td></tr>';return}$('vike-shadow-rows').innerHTML=items.map(x=>'<tr><td>'+escapeHtml(new Date(Number(x.signal_time_ms)).toLocaleString())+'</td><td class="pair-cell">'+escapeHtml(x.symbol)+'</td><td class="'+escapeHtml(x.side)+'">'+escapeHtml(x.side)+'</td><td>'+Number(x.technical_score||0).toFixed(1)+'</td><td>'+(x.model_probability==null?'—':(Number(x.model_probability)*100).toFixed(1)+'%')+'</td><td>'+escapeHtml(x.model_version||'No model')+'</td><td>'+escapeHtml(x.observation_status)+'</td><td>'+escapeHtml(x.outcome_status)+'</td></tr>').join('');$('vike-shadow-note').textContent=data.outcome_note+' New scans add only previously unseen signal events.'}catch(error){$('vike-shadow-note').textContent='Shadow observation journal unavailable: '+error.message}finally{shadowObservationsBusy=false;}}
 async function scan(){setSystemCard('scanner','warn','SCANNING','Reading persisted closed Binance USD-M candles');let msg=$('scanmsg');msg.textContent='Reading persisted closed Binance USD-M candles and calculating Vike technical ranks…';$('scanrows').innerHTML='<tr><td colspan="9">Scanning the frozen eight-symbol universe and validating closed 1h/4h context…</td></tr>';try{let q=new URLSearchParams({symbols:$('symbols').value.replaceAll('/','')});let d=await api('/api/vike/scan?'+q,{method:'GET'});$('scanrows').innerHTML=d.results.map(scanRow).join('');msg.textContent='Scan complete · '+d.ranked_count+' ranked opportunities · '+d.new_observations+' new observations · optional model: '+d.model_shadow_status+'. '+d.ranking_policy+' No trade action.';setSystemCard('scanner','good','8',d.ranked_count+' ranked opportunities · '+d.new_observations+' new observations · no trade action');await loadVikeShadowObservations()}catch(e){msg.textContent='Opportunity scan unavailable · '+e.message;setSystemCard('scanner','bad','UNAVAILABLE','Latest scan failed · '+e.message);$('scanrows').innerHTML='<tr><td colspan="9">No opportunities returned. Check public Binance USD-M data availability.</td></tr>'}}
 function renderAiAdvisor(data){const rows=$('advisor-rows');if(!data.ranked_opportunities?.length){rows.innerHTML='<tr><td colspan="6">No LONG or SHORT candidates passed the scanner filters.</td></tr>';$('advisor-status').textContent=data.note+' '+data.execution;return}rows.innerHTML=data.ranked_opportunities.map((x,i)=>{const estimate=Number(x.technical_ranking_score||0).toFixed(1)+' technical points';const reason=x.ai_reason||'No AI rationale supplied';return '<tr><td>'+(i+1)+'</td><td>'+escapeHtml(x.symbol)+'</td><td class="'+escapeHtml(x.signal)+'">'+escapeHtml(x.signal)+'</td><td>'+estimate+'</td><td>'+escapeHtml(reason)+'</td><td>'+setupButton(x)+'</td></tr>'}).join('');$('advisor-status').textContent=data.note+' Model: '+escapeHtml(data.model||'NVIDIA NIM')+'. AI rationale is qualitative, not a calibrated profit probability. '+data.execution;}
 async function loadAiProviderOptions(){try{const data=await api('/api/ai/providers');const select=$('ai-provider');const available=data.available_providers||[];const planned=data.planned_providers||[];select.innerHTML=available.map(x=>'<option value="'+escapeHtml(x.id)+'" '+(x.available?'':'disabled')+'>'+escapeHtml(x.name)+' · '+(x.available?'Ready':'API key required')+'</option>').join('')+planned.map(x=>'<option value="'+escapeHtml(x.id)+'" disabled>'+escapeHtml(x.name)+' · Planned</option>').join('');select.value=data.selected_provider||'nvidia_nim';const active=available.find(x=>x.id===select.value);$('ai-provider-status').textContent=active?(active.available?active.name+' · Ready · Advisory only':active.name+' · Add NVIDIA_NIM_API_KEY in service environment'):'Provider configuration unavailable';}catch(error){$('ai-provider-status').textContent='NVIDIA NIM provider status unavailable · configuration required';}}
@@ -787,7 +811,7 @@ async function initializeDefaultExchange(){
  refreshWatchlist();
  loadMarketChart();
 }
-loadAiProviderOptions();syncFuturesControls();refreshSystemStatus();setInterval(refreshSystemStatus,30000);refresh();initializeDefaultExchange();loadVikeShadowObservations();setInterval(()=>{refresh();refreshWatchlist()},15000);setInterval(loadMarketChart,60000);setInterval(loadVikeShadowObservations,60000);
+loadAiProviderOptions();syncFuturesControls();refreshSystemStatus();setInterval(refreshSystemStatus,60000);refresh();initializeDefaultExchange();loadVikeShadowObservations();setInterval(refresh,30000);setInterval(refreshWatchlist,60000);setInterval(loadMarketChart,120000);setInterval(loadVikeShadowObservations,120000);
 
 async function refreshVikeResearch(){
  try{
@@ -847,7 +871,10 @@ async function matureVikeLabels(){
  catch(e){alert('Vike label job failed: '+e.message);}
 }
 
-refreshVikeResearch();setInterval(refreshVikeResearch,30000);
+let vikeResearchBusy=false;
+const refreshVikeResearchOnce=refreshVikeResearch;
+refreshVikeResearch=async function(){if(vikeResearchBusy)return;vikeResearchBusy=true;try{return await refreshVikeResearchOnce()}finally{vikeResearchBusy=false;}};
+refreshVikeResearch();setInterval(refreshVikeResearch,60000);
 </script>
 </body></html>
 
