@@ -5,8 +5,8 @@ from scripts.vike_cycle_status import classify_cycle_status
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKFLOW = ROOT / ".github" / "workflows" / "vike-bounded-market-cycle.yml"
-KEEPALIVE_WORKFLOW = ROOT / ".github" / "workflows" / "render-free-keepalive.yml"
+WORKFLOW = ROOT / ".github" / "workflows" / "vike-market-cycle-cron.yml"
+KEEPALIVE_WORKFLOW = ROOT / ".github" / "workflows" / "render-keepalive-cron.yml"
 
 
 class TestVikeCycleStatus(unittest.TestCase):
