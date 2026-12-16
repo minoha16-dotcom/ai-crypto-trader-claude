@@ -426,9 +426,11 @@ async function refreshSystemStatus(){
   }),
   statusApi('/api/ml-shadow/status').then(model=>{
    model=model||{};
-   const state=model.enabled?(model.artifact_valid?'good':'warn'):'warn';
-   const value=model.enabled?'SHADOW':'DISABLED';
-   const detail=model.enabled?(model.artifact_valid?'Diagnostic model valid · '+(model.model_version||'version unknown'):'Enabled, but model artifact is not valid/configured'):'Diagnostic inference disabled · trade decisions unchanged';
+   const value=model.inference_state|| (model.enabled?'SHADOW':'DISABLED');
+   const state=value==='READY'?'good':'warn';
+   const scope=model.requested_market_scope||'current market';
+   const artifactScope=model.artifact_market_scope||'none';
+   const detail=(model.reason||'No diagnostic detail')+' · requested '+scope+' · artifact '+artifactScope+' · '+(model.scope_compatibility||'scope unchecked')+' · trade decisions unchanged';
    setSystemCard('model',state,value,detail);
   }).catch(error=>{
    setSystemCard('model','bad','UNAVAILABLE',
