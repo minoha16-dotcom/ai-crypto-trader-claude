@@ -4,7 +4,7 @@ run-name: Render Keep-Alive / ${{ github.event_name }} / ${{ github.run_id }}-${
 on:
   schedule:
     # Re-registered on the default branch; every ten minutes, offset from Vike.
-    - cron: "5,15,25,35,45,55 * * * *"
+    - cron: "6,16,26,36,46,56 * * * *"
   workflow_dispatch:
 
 permissions:
