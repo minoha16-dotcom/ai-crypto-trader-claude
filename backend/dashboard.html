@@ -625,7 +625,8 @@ $('positions').addEventListener('click',event=>{
  const id=Number(button.dataset.closeTrade);
  if(Number.isInteger(id)&&id>0)closeTrade(id,button.dataset.exitPrice);
 });
-$('market').addEventListener('change',syncFuturesControls);
+const marketSelect=$('market');
+if(marketSelect)marketSelect.addEventListener('change',syncFuturesControls);
  ['futures-leverage','futures-funding-rate','futures-funding-interval'].forEach(id=>{
   $(id).addEventListener('input',()=>{futuresSettingsTouched=true});
   $(id).addEventListener('change',()=>{futuresSettingsTouched=true});
@@ -720,7 +721,7 @@ async function ticket(pair,signalPrice,dist,signal,signalId,exchange,market,time
   alert('Could not refresh this setup. No trade was opened. '+error.message);
  }
 }
-function syncFuturesControls(){const visible=$('market').value==='futures';$('futures-controls').classList.toggle('is-visible',visible);$('futures-controls').setAttribute('aria-hidden',visible?'false':'true')}
+function syncFuturesControls(){const marketSelect=$('market');const futuresControls=$('futures-controls');if(!marketSelect||!futuresControls)return;const visible=marketSelect.value==='futures';futuresControls.classList.toggle('is-visible',visible);futuresControls.setAttribute('aria-hidden',visible?'false':'true')}
 async function openTrade(){
  try{
   let body={
