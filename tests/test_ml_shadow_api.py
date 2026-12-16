@@ -121,4 +121,4 @@ def test_bybit_prediction_is_rejected_with_explicit_scope_mismatch(monkeypatch, 
     assert status.json()["inference_state"] == "SCOPE_MISMATCH"
     assert status.json()["artifact_market_scope"] == "BINANCE_USDM_PERPETUAL"
     assert response.status_code == 422
-    assert "SCOPE_MISMATCH" in response.json()["detail"]
+    assert any("SCOPE_MISMATCH" in item.get("msg", "") for item in response.json()["detail"])
