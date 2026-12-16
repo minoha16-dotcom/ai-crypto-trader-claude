@@ -95,8 +95,10 @@ def test_shadow_prediction_records_audit_row_without_creating_trade(monkeypatch,
     monkeypatch.setattr("backend.main.open_trade", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("trade function called")))
     with TestClient(app) as client:
         response = client.post("/api/ml-shadow/predict", json=shadow_payload(), headers=auth_headers())
+        duplicate = client.post("/api/ml-shadow/predict", json=shadow_payload(), headers=auth_headers())
         audit = client.get("/api/ml-shadow/predictions", headers=auth_headers())
     assert response.status_code == 200
+    assert duplicate.status_code == 409
     assert audit.status_code == 200
     assert len(audit.json()["items"]) == 1
     body = response.json()
@@ -150,3 +152,27 @@ def test_bybit_prediction_is_rejected_with_explicit_scope_mismatch(monkeypatch, 
     assert status.json()["artifact_market_scope"] == "BINANCE_USDM_PERPETUAL"
     assert response.status_code == 422
     assert any("SCOPE_MISMATCH" in item.get("msg", "") for item in response.json()["detail"])
+
+
+
+def test_direct_prediction_requires_existing_opportunity_parent(monkeypatch, tmp_path):
+    artifact = {
+        "schema_version": 1, "artifact_status": "SHADOW_ONLY",
+        "model_type": "logistic_regression", "model_version": "unit-test-no-parent",
+        "feature_names": list(FEATURE_NAMES), "market_scope": "BINANCE_USDM_PERPETUAL",
+        "timeframe": "15m", "training_cutoff_utc": "2026-05-01T00:00:00Z",
+        "dataset_sha256": "a" * 64, "research_report_sha256": "b" * 64,
+        "approval": "NOT_APPROVED_RESEARCH_SHADOW_ONLY",
+        "quality_gate_summary": {"status": "PASSED", "walk_forward_folds": 3, "minimum_group_examples": 200, "top_tercile_vs_all_oos_uplift_r": 0.01, "selected_net_expectancy_r": 0.02, "uplift_ci_95_lower_r": 0.001, "double_costs_pass": True, "funding_provenance_verified": True, "holdout_excluded": True},
+        "standard_scaler": {"mean": [0.0] * 14, "scale": [1.0] * 14},
+        "logistic_regression": {"coef": [0.0] * 14, "intercept": 0.0},
+    }
+    artifact_path = tmp_path / "shadow-no-parent.json"
+    artifact_path.write_text(json.dumps(artifact), encoding="utf-8")
+    monkeypatch.setattr(settings, "database_url", f"sqlite:///{tmp_path / 'no-parent.db'}")
+    monkeypatch.setattr(settings, "ml_shadow_mode_enabled", True)
+    monkeypatch.setattr(settings, "ml_shadow_model_path", str(artifact_path))
+    with TestClient(app) as client:
+        response = client.post("/api/ml-shadow/predict", json=shadow_payload(), headers=auth_headers())
+    assert response.status_code == 409
+    assert "no persisted Vike Opportunity parent" in response.json()["detail"]
