@@ -6,6 +6,9 @@ from fastapi.testclient import TestClient
 from backend.config import settings
 from backend.ml_shadow import FEATURE_NAMES, RAW_FEATURE_NAMES
 from backend.main import app
+from backend.database import connect
+from backend.vike_live import vike_event_key
+from backend.vike_research import ensure_research_schema
 
 
 def auth_headers():
@@ -24,13 +27,33 @@ def shadow_payload():
         four_hour_close -= 14_400_000
     raw = {name: 0.0 for name in RAW_FEATURE_NAMES}
     raw.update({"atr_pct": 0.01, "donchian_width_pct": 0.02, "rsi14": 0.5})
-    return {
+    payload = {
         "symbol": "BTCUSDT", "side": "LONG", "timeframe": "15m",
         "market_scope": "BINANCE_USDM_PERPETUAL",
         "signal_time_ms": signal, "feature_available_time_ms": signal,
         "htf_1h_close_time_ms": hour_close, "htf_4h_close_time_ms": four_hour_close,
         "raw_features": raw,
+        "source_exchange": "binance_usdm",
     }
+    payload["event_key"] = vike_event_key(payload)
+    return payload
+
+
+def seed_opportunity(payload):
+    ensure_research_schema()
+    with connect() as db:
+        db.execute(
+            "INSERT INTO vike_opportunity_events(event_key,source_exchange,market_scope,symbol,side,timeframe,"
+            "signal_time_ms,feature_available_time_ms,htf_1h_close_time_ms,htf_4h_close_time_ms,"
+            "entry_price,atr,stop_price,target_price,feature_json,source_candle_key,status,created_at_ms) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (payload["event_key"], "binance_usdm", payload["market_scope"], payload["symbol"],
+             payload["side"], payload["timeframe"], payload["signal_time_ms"],
+             payload["feature_available_time_ms"], payload["htf_1h_close_time_ms"],
+             payload["htf_4h_close_time_ms"], 100.0, 1.0, 99.0, 102.0,
+             json.dumps(payload["raw_features"]), "binance_usdm|BTCUSDT|15m|test",
+             "PENDING", payload["signal_time_ms"]),
+        )
 
 
 def test_shadow_prediction_endpoint_is_disabled_by_default_and_does_not_open_trade(monkeypatch, tmp_path):
@@ -66,6 +89,7 @@ def test_shadow_prediction_records_audit_row_without_creating_trade(monkeypatch,
     monkeypatch.setattr(settings, "database_url", f"sqlite:///{db_path}")
     monkeypatch.setattr(settings, "ml_shadow_mode_enabled", True)
     monkeypatch.setattr(settings, "ml_shadow_model_path", str(artifact_path))
+    seed_opportunity(shadow_payload())
     monkeypatch.setattr("backend.main.open_trade", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("trade function called")))
     with TestClient(app) as client:
         response = client.post("/api/ml-shadow/predict", json=shadow_payload(), headers=auth_headers())
