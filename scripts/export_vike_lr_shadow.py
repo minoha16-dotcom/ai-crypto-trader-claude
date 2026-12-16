@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Export a fitted sklearn StandardScaler + LogisticRegression pipeline to reviewed JSON.
-
-Run only against a trusted local model file. joblib/pickle loading can execute code.
-This script intentionally exports parameters; it does not approve the model.
-"""
+"""Export a fitted sklearn pipeline only after evidence-derived research gates pass."""
 from __future__ import annotations
 import argparse, hashlib, json
 from datetime import datetime, timezone
@@ -14,7 +10,7 @@ import joblib
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
-from backend.vike_artifact_quality import QualityGateError, validate_export_quality_gates
+from backend.vike_artifact_quality import QualityGateError, derive_export_quality_gates
 
 FEATURES = (
  "dir_ret_1","dir_ret_4","dir_ret_16","log_atr_pct","log_donchian_width_pct",
@@ -32,28 +28,27 @@ def main():
     p.add_argument("--model",required=True,type=Path)
     p.add_argument("--dataset",required=True,type=Path)
     p.add_argument("--research-report",required=True,type=Path)
+    p.add_argument("--independent-evidence",required=True,type=Path,
+      help="JSON containing independently generated double_cost and funding_provenance evidence")
     p.add_argument("--model-version",required=True)
     p.add_argument("--output",required=True,type=Path)
     p.add_argument("--training-cutoff-utc",required=True)
-    p.add_argument("--confirm-training-feature-order",required=True,
-      help="Must exactly equal the research feature order; prevents exporting a mismatched estimator.")
+    p.add_argument("--confirm-training-feature-order",required=True)
     args=p.parse_args()
     if args.confirm_training_feature_order != ",".join(FEATURES):
         p.error("confirmed feature order does not exactly match the frozen Direction-Aligned order")
     try:
         report=json.loads(args.research_report.read_text(encoding="utf-8"))
+        evidence=json.loads(args.independent_evidence.read_text(encoding="utf-8"))
     except (OSError,json.JSONDecodeError) as exc:
-        p.error(f"research report is unreadable: {exc}")
-    if report.get("feature_names") != list(FEATURES):
-        p.error("research report feature_names do not match the frozen runtime schema")
-    if report.get("verdict") != "RESEARCH_DIAGNOSTICS_ONLY_NOT_MODEL_APPROVAL":
-        p.error("unexpected research report verdict; export refused")
+        p.error(f"research/evidence report is unreadable: {exc}")
     try:
-        quality_gate_summary = validate_export_quality_gates(report)
+        quality_gate_summary=derive_export_quality_gates(
+            report,dataset_path=args.dataset,independent_evidence=evidence)
     except QualityGateError as exc:
-        p.error(f"research quality gates failed; artifact export refused: {exc}")
-    if not args.model.is_file() or not args.dataset.is_file() or not args.research_report.is_file():
-        p.error("model, dataset and research report must exist")
+        p.error(f"evidence-derived research quality gates failed; export refused: {exc}")
+    if not args.model.is_file():
+        p.error("model file must exist")
     # WARNING: only load a model artifact you created and trust.
     fitted=joblib.load(args.model)
     if not isinstance(fitted,Pipeline):
@@ -76,6 +71,7 @@ def main():
       "market_scope":"BINANCE_USDM_PERPETUAL","timeframe":"15m",
       "training_cutoff_utc":args.training_cutoff_utc,
       "dataset_sha256":sha(args.dataset),"research_report_sha256":sha(args.research_report),
+      "independent_evidence_sha256":sha(args.independent_evidence),
       "exported_at_utc":datetime.now(timezone.utc).isoformat(),
       "standard_scaler":{"mean":[float(x) for x in scaler.mean_],"scale":[float(x) for x in scaler.scale_]},
       "logistic_regression":{"coef":[float(x) for x in model.coef_[0]],"intercept":float(model.intercept_[0])},
