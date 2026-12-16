@@ -80,6 +80,24 @@ def test_artifact_loader_requires_shadow_status_and_exact_schema(tmp_path):
     with pytest.raises(ShadowModelError, match="feature order"):
         load_artifact(path)
 
+def test_artifact_loader_rejects_legacy_artifact_without_quality_gate_summary(tmp_path):
+    artifact = valid_artifact()
+    artifact.pop("quality_gate_summary")
+    path = tmp_path / "legacy-model.json"
+    path.write_text(json.dumps(artifact), encoding="utf-8")
+    with pytest.raises(ShadowModelError, match="quality_gate_summary"):
+        load_artifact(path)
+
+
+def test_artifact_loader_rejects_failed_quality_gate_summary(tmp_path):
+    artifact = valid_artifact()
+    artifact["quality_gate_summary"]["uplift_ci_95_lower_r"] = -0.01
+    path = tmp_path / "failed-gate-model.json"
+    path.write_text(json.dumps(artifact), encoding="utf-8")
+    with pytest.raises(ShadowModelError, match="uplift_ci_95_lower_r"):
+        load_artifact(path)
+
+
 def test_logistic_probability_with_zero_parameters_is_half():
     assert predict_probability(valid_artifact(), {name: 1.0 for name in FEATURE_NAMES}) == pytest.approx(0.5)
 
