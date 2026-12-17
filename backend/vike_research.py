@@ -396,19 +396,30 @@ def _has_complete_horizon(bars, entry_time_ms, now_ms):
 
 
 def _evaluate_simulation_bars(event, bars, now_ms):
-    """Return an early barrier exit or a 48-bar TIME exit; never bridge gaps."""
+    """Evaluate only the contiguous closed prefix; never mark across a gap."""
     expected_open = int(event["signal_time_ms"]) + 1
     side = event["side"]
+    contiguous = []
     for index, bar in enumerate(bars, 1):
         open_time = int(bar["open_time_ms"])
         close_time = int(bar["close_time_ms"])
         if open_time != expected_open or close_time != open_time + BAR_MS - 1:
-            return {"state": "PENDING", "reason": "DATA_GAP"}
+            return {
+                "state": "PENDING", "reason": "DATA_GAP",
+                "observed_bars": len(contiguous),
+                "last_contiguous_bar": contiguous[-1] if contiguous else None,
+            }
         if close_time >= int(now_ms):
-            return {"state": "PENDING", "reason": "BAR_NOT_CLOSED"}
+            return {
+                "state": "PENDING", "reason": "BAR_NOT_CLOSED",
+                "observed_bars": len(contiguous),
+                "last_contiguous_bar": contiguous[-1] if contiguous else None,
+            }
+        contiguous.append(bar)
         high, low = float(bar["high"]), float(bar["low"])
         stop_hit = low <= float(event["stop_price"]) if side == "LONG" else high >= float(event["stop_price"])
         target_hit = high >= float(event["target_price"]) if side == "LONG" else low <= float(event["target_price"])
+        # A STOP/TARGET is a valid early maturity exit; otherwise wait for all 48 bars.
         # Conservative tie-break: if both barriers are touched in one OHLC bar, STOP wins.
         if stop_hit or target_hit:
             return {
@@ -417,16 +428,37 @@ def _evaluate_simulation_bars(event, bars, now_ms):
                 "exit_reason": "STOP" if stop_hit else "TARGET",
                 "exit_time_ms": close_time,
                 "bars_held": index,
+                "observed_bars": index,
+                "last_contiguous_bar": bar,
             }
         expected_open += BAR_MS
-    if len(bars) == HORIZON_BARS:
-        last = bars[-1]
+    if len(contiguous) == HORIZON_BARS:
+        last = contiguous[-1]
         return {
             "state": "CLOSED", "exit_price": float(last["close"]),
             "exit_reason": "TIME", "exit_time_ms": int(last["close_time_ms"]),
-            "bars_held": HORIZON_BARS,
+            "bars_held": HORIZON_BARS, "observed_bars": HORIZON_BARS,
+            "last_contiguous_bar": last,
         }
-    return {"state": "PENDING", "reason": "HORIZON_INCOMPLETE"}
+    return {
+        "state": "PENDING", "reason": "HORIZON_INCOMPLETE",
+        "observed_bars": len(contiguous),
+        "last_contiguous_bar": contiguous[-1] if contiguous else None,
+    }
+
+
+def _simulation_exit_is_mature(exit_reason, bars_held, exit_bar):
+    """A TIME exit requires exactly 48 eligible bars; barriers may mature earlier."""
+    try:
+        held = int(bars_held)
+        bar = int(exit_bar)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if held < 1 or held > HORIZON_BARS or bar != held:
+        return False
+    if exit_reason == "TIME":
+        return held == HORIZON_BARS
+    return exit_reason in ("STOP", "TARGET")
 
 
 def simulate_pending_events(limit=100):
@@ -461,7 +493,7 @@ def simulate_pending_events(limit=100):
         outcome = _evaluate_simulation_bars(e, bars, now_ms)
         if outcome["state"] != "CLOSED":
             if int(e.get("created_at_ms") or 0) >= position_activation_ms:
-                latest_bar = dict(bars[-1]) if bars else None
+                latest_bar = outcome.get("last_contiguous_bar")
                 reason = outcome.get("reason")
                 data_status = ("WAITING_FOR_CLOSED_BAR" if latest_bar is None
                                else "DATA_GAP" if reason == "DATA_GAP" else "OK")
@@ -493,7 +525,7 @@ def simulate_pending_events(limit=100):
                         WHERE vike_paper_positions.status='OPEN'""",
                         (e["event_key"],e["source_exchange"],e["market_scope"],e["symbol"],e["side"],e["timeframe"],
                          entry_ts,entry_ts,float(e["entry_price"]),float(e["stop_price"]),float(e["target_price"]),
-                         mark_price,mark_time_ms,len(bars),data_status,"OPEN",now_ms,now_ms),
+                         mark_price,mark_time_ms,int(outcome.get("observed_bars", 0)),data_status,"OPEN",now_ms,now_ms),
                     )
             pending += 1
             continue
@@ -578,7 +610,7 @@ def mature_labels(limit=500):
     now = int(time.time() * 1000)
     with connect() as db:
         rows = db.execute(
-            """SELECT e.*,s.gross_r,s.fees_r,s.funding_r,COALESCE(s.slippage_r,0) AS slippage_r,s.net_r,s.exit_reason,s.exit_time_ms
+            """SELECT e.*,s.gross_r,s.fees_r,s.funding_r,COALESCE(s.slippage_r,0) AS slippage_r,s.net_r,s.exit_reason,s.exit_time_ms,s.bars_held,s.exit_bar
             FROM vike_opportunity_events e JOIN vike_paper_simulations s USING(event_key)
             WHERE s.status='CLOSED' AND s.exit_time_ms<=?
             AND NOT EXISTS (SELECT 1 FROM vike_matured_labels l WHERE l.event_key=e.event_key)
@@ -588,6 +620,8 @@ def mature_labels(limit=500):
     created = 0
     for row in rows:
         r = dict(row)
+        if not _simulation_exit_is_mature(r.get("exit_reason"), r.get("bars_held"), r.get("exit_bar")):
+            continue
         # Strict eligibility is restricted to pre-holdout development timestamps.
         eligible = int(int(r["signal_time_ms"]) < LOCKED_START_MS)
         with connect() as db:
