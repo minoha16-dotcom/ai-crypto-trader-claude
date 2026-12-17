@@ -422,10 +422,13 @@ def test_incremental_simulation_closes_on_early_barrier_without_waiting_for_48()
         })
     bars[-1]["low"] = 98.0
     result = research._evaluate_simulation_bars(event, bars, bars[-1]["close_time_ms"] + 1)
-    assert result == {
-        "state": "CLOSED", "exit_price": 98.5, "exit_reason": "STOP",
-        "exit_time_ms": bars[-1]["close_time_ms"], "bars_held": 10,
-    }
+    assert result["state"] == "CLOSED"
+    assert result["exit_price"] == 98.5
+    assert result["exit_reason"] == "STOP"
+    assert result["exit_time_ms"] == bars[-1]["close_time_ms"]
+    assert result["bars_held"] == 10
+    assert result["observed_bars"] == 10
+    assert result["last_contiguous_bar"] == bars[-1]
 
 
 def test_incremental_simulation_keeps_47_bars_pending_and_does_not_bridge_gaps():
@@ -444,9 +447,11 @@ def test_incremental_simulation_keeps_47_bars_pending_and_does_not_bridge_gaps()
     gap = [dict(bar) for bar in bars]
     gap[12]["open_time_ms"] += research.BAR_MS
     gap[12]["close_time_ms"] += research.BAR_MS
-    assert research._evaluate_simulation_bars(event, gap, now) == {
-        "state": "PENDING", "reason": "DATA_GAP",
-    }
+    gap_result = research._evaluate_simulation_bars(event, gap, now)
+    assert gap_result["state"] == "PENDING"
+    assert gap_result["reason"] == "DATA_GAP"
+    assert gap_result["observed_bars"] == 12
+    assert gap_result["last_contiguous_bar"] == bars[11]
 
 
 def test_incremental_simulation_uses_time_exit_only_at_bar_48():
