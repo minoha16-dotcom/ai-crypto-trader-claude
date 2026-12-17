@@ -134,3 +134,21 @@ def test_read_only_v3_gate_accepts_only_valid_pending_positions(monkeypatch):
     assert rejected["verdict"] == "REJECTED"
     assert not rejected["checks"]["v3_pending_positions_valid"]
     assert rejected["counts"]["unaccounted_pending_opportunities"] == 1
+
+    # A position at the 48-bar boundary must already have a closed simulation.
+    position["data_status"] = "OK"
+    position["bars_observed"] = 48
+    rejected_at_horizon = audit.acceptance_report_read_only()
+    assert rejected_at_horizon["verdict"] == "REJECTED"
+    assert rejected_at_horizon["counts"]["unaccounted_pending_opportunities"] == 1
+
+    # Malformed lifecycle counters fail closed instead of crashing the audit.
+    position["bars_observed"] = "not-an-integer"
+    rejected_malformed = audit.acceptance_report_read_only()
+    assert rejected_malformed["verdict"] == "REJECTED"
+    assert rejected_malformed["counts"]["unaccounted_pending_opportunities"] == 1
+
+    # An OPEN position must remain below the horizon to qualify as pending.
+    position["bars_observed"] = 47
+    accepted_near_horizon = audit.acceptance_report_read_only()
+    assert accepted_near_horizon["verdict"] == "ACCEPTED"
