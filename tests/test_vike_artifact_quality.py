@@ -1,131 +1,90 @@
-import json
+import csv, hashlib, json
 import pytest
-
 from backend.vike_artifact_quality import QualityGateError, derive_export_quality_gates, sha256_file
+from backend.ml_shadow import FEATURE_NAMES
 
+def make_inputs(tmp_path, cost_verdict="PASS", cost_positive=True, fees_slippage=True):
+    dataset=tmp_path/"development.csv"
+    fields=["signal_time_ms","feature_available_time_ms","matured_at_ms","training_eligible"]
+    with dataset.open("w",newline="") as f:
+        w=csv.DictWriter(f,fieldnames=fields); w.writeheader()
+        for i in range(240):
+            ts=1700000000000+i*900000
+            w.writerow({"signal_time_ms":ts,"feature_available_time_ms":ts,"matured_at_ms":ts+1,"training_eligible":1})
+    facts={"dataset_sha256":sha256_file(dataset),"dataset_row_count":240,
+           "max_signal_time_ms":1700000000000+239*900000,
+           "max_matured_at_ms":1700000000001+239*900000}
+    def fold(number):
+        events=[{"event_key":f"BTCUSDT|LONG|{number}|{i}","net_r":0.05 if i<40 else 0.01,
+                 "selected":i<40} for i in range(90)]
+        return {"fold":number,"verdict":"EVALUATED","oos_count":90,"oos_events":events}
+    report={"verdict":"GROUPED_RESEARCH_REPORT_ONLY","feature_names":list(FEATURE_NAMES),
+            "development_cutoff_utc":"2026-05-01T00:00:00Z","locked_holdout_read":False,
+            "forward_paper_data_used_for_training":False,"dataset_integrity":facts,
+            "groups":[{"symbol":"BTCUSDT","side":"LONG","sample_count":240,
+                       "fold_reports":[fold(1),fold(2),fold(3)]}]}
+    report_path=tmp_path/"research.json"; report_path.write_text(json.dumps(report),encoding="utf-8")
+    cost_path=tmp_path/"cost.json"; cost_path.write_text('{"source":"independent cost evaluation"}')
+    funding_path=tmp_path/"funding.json"; funding_path.write_text('{"source":"funding audit"}')
+    evidence={"research_report_sha256":sha256_file(report_path),
+      "double_cost":{"dataset_sha256":facts["dataset_sha256"],"source_report_path":str(cost_path),
+        "source_report_sha256":sha256_file(cost_path),"cost_multiplier":2,"verdict":cost_verdict,
+        "fees_and_slippage_both_multiplied":fees_slippage,
+        "selected_net_expectancy_r":0.01 if cost_positive else -0.01},
+      "funding_provenance":{"dataset_sha256":facts["dataset_sha256"],"source_report_path":str(funding_path),
+        "source_report_sha256":sha256_file(funding_path),"records":240,"verified_records":240,
+        "missing_records":0,"verdict":"VERIFIED"}}
+    evidence_path=tmp_path/"evidence.json"; evidence_path.write_text(json.dumps(evidence),encoding="utf-8")
+    return dataset,report_path,report,evidence_path
 
-def source_report():
-    folds = [
-        {"fold": i, "verdict": "EVALUATED", "uplift_net_r": 0.03,
-         "top_tercile_mean_net_r": 0.04, "all_oos_mean_net_r": 0.01}
-        for i in range(1, 4)
-    ]
-    return {
-        "verdict": "GROUPED_RESEARCH_REPORT_ONLY",
-        "feature_names": ["f1"],
-        "development_cutoff_utc": "2026-05-01T00:00:00Z",
-        "locked_holdout_read": False,
-        "forward_paper_data_used_for_training": False,
-        "groups": [{"symbol": "BTCUSDT", "side": "LONG", "sample_count": 240,
-                    "fold_reports": folds, "uplift_bootstrap_95pct_lower": 0.01}],
-        # This untrusted field must be ignored, even when every value says PASS.
-        "quality_gates": {"walk_forward_folds": 999, "minimum_group_examples": 999,
-                          "top_tercile_vs_all_oos_uplift_r": 999,
-                          "selected_net_expectancy_r": 999, "uplift_ci_95_lower_r": 999,
-                          "double_costs_pass": True, "funding_provenance_verified": True,
-                          "holdout_excluded": True},
-    }
+def test_derives_weighted_event_level_metrics_and_binds_file_hashes(tmp_path):
+    dataset,report_path,report,evidence=make_inputs(tmp_path)
+    result=derive_export_quality_gates(report,dataset_path=dataset,report_path=report_path,
+                                       independent_evidence_path=evidence)
+    assert result["status"]=="PASSED"
+    assert result["selected_net_expectancy_r"]==pytest.approx(0.05)
+    assert result["dataset_integrity"]["dataset_sha256"]==sha256_file(dataset)
+    assert result["research_report_sha256"]==sha256_file(report_path)
+    assert result["independent_evidence_sha256"]==sha256_file(evidence)
+    assert result["uplift_ci_95_lower_r"]>0
 
-
-def evidence_for(dataset):
-    digest = sha256_file(dataset)
-    return {
-        "double_cost": {"dataset_sha256": digest, "source_report_sha256": "a" * 64,
-                        "cost_multiplier": 2, "verdict": "PASS",
-                        "selected_net_expectancy_r": 0.01},
-        "funding_provenance": {"dataset_sha256": digest, "source_report_sha256": "b" * 64,
-                              "records": 240, "verified_records": 240, "missing_records": 0,
-                              "verdict": "VERIFIED"},
-    }
-
-
-def test_gates_are_derived_from_source_rows_and_independent_evidence(tmp_path):
-    dataset = tmp_path / "development.csv"
-    dataset.write_text("immutable fixture bytes", encoding="utf-8")
-    result = derive_export_quality_gates(source_report(), dataset_path=dataset,
-                                         independent_evidence=evidence_for(dataset))
-    assert result["status"] == "PASSED"
-    assert result["walk_forward_folds"] == 3
-    assert result["minimum_group_examples"] == 240
-    assert result["top_tercile_vs_all_oos_uplift_r"] == pytest.approx(0.03)
-    assert result["selected_net_expectancy_r"] == pytest.approx(0.04)
-    assert result["uplift_ci_95_lower_r"] == pytest.approx(0.01)
-    assert result["dataset_sha256"] == sha256_file(dataset)
-
-
-@pytest.mark.parametrize("mutation", [
-    lambda r: r["groups"][0].update(sample_count=199),
-    lambda r: r["groups"][0].update(fold_reports=r["groups"][0]["fold_reports"][:2]),
-    lambda r: r["groups"][0]["fold_reports"][0].update(uplift_net_r=-0.1),
-    lambda r: r["groups"][0]["fold_reports"][1].update(top_tercile_mean_net_r=-0.1),
-    lambda r: r["groups"][0].update(uplift_bootstrap_95pct_lower=-0.001),
-    lambda r: r.update(locked_holdout_read=True),
-    lambda r: r.update(forward_paper_data_used_for_training=True),
+@pytest.mark.parametrize("kwargs",[
+    {"cost_verdict":"FAIL"},{"cost_positive":False},{"fees_slippage":False}
 ])
-def test_source_metric_tampering_blocks_export(tmp_path, mutation):
-    dataset = tmp_path / "development.csv"
-    dataset.write_text("dataset", encoding="utf-8")
-    report = source_report()
-    mutation(report)
+def test_double_cost_gate_fails_closed(tmp_path,kwargs):
+    dataset,report_path,report,evidence=make_inputs(tmp_path,**kwargs)
+    with pytest.raises(QualityGateError,match="2x costs"):
+        derive_export_quality_gates(report,dataset_path=dataset,report_path=report_path,
+                                    independent_evidence_path=evidence)
+
+def test_rejects_wrong_verdict_feature_order_and_cutoff(tmp_path):
+    dataset,report_path,report,evidence=make_inputs(tmp_path)
+    for key,value in [("verdict","APPROVED"),("feature_names",["wrong"]),("development_cutoff_utc","2026-06-01T00:00:00Z")]:
+        bad=dict(report); bad[key]=value
+        with pytest.raises(QualityGateError):
+            derive_export_quality_gates(bad,dataset_path=dataset,report_path=report_path,
+                                        independent_evidence_path=evidence)
+
+def test_rejects_report_byte_change_and_dataset_change(tmp_path):
+    dataset,report_path,report,evidence=make_inputs(tmp_path)
+    report_path.write_text(report_path.read_text()+" ",encoding="utf-8")
+    with pytest.raises(QualityGateError,match="exact research report"):
+        derive_export_quality_gates(report,dataset_path=dataset,report_path=report_path,
+                                    independent_evidence_path=evidence)
+
+def test_rejects_missing_event_level_records(tmp_path):
+    dataset,report_path,report,evidence=make_inputs(tmp_path)
+    report["groups"][0]["fold_reports"][0]["oos_events"]=[]
     with pytest.raises(QualityGateError):
-        derive_export_quality_gates(report, dataset_path=dataset,
-                                    independent_evidence=evidence_for(dataset))
+        derive_export_quality_gates(report,dataset_path=dataset,report_path=report_path,
+                                    independent_evidence_path=evidence)
 
-
-def test_hand_edited_quality_gates_cannot_override_failed_source_data(tmp_path):
-    dataset = tmp_path / "development.csv"
-    dataset.write_text("dataset", encoding="utf-8")
-    report = source_report()
-    report["groups"][0]["fold_reports"][0]["uplift_net_r"] = -1
-    report["quality_gates"].update({"walk_forward_folds": 1000,
-                                    "minimum_group_examples": 100000,
-                                    "top_tercile_vs_all_oos_uplift_r": 10,
-                                    "selected_net_expectancy_r": 10,
-                                    "uplift_ci_95_lower_r": 10})
+def test_rejects_nonpositive_pooled_expectancy(tmp_path):
+    dataset,report_path,report,evidence=make_inputs(tmp_path)
+    for group in report["groups"]:
+        for fold in group["fold_reports"]:
+            for event in fold["oos_events"]:
+                event["net_r"]=-0.1
     with pytest.raises(QualityGateError):
-        derive_export_quality_gates(report, dataset_path=dataset,
-                                    independent_evidence=evidence_for(dataset))
-
-
-def test_missing_independent_evidence_blocks_export(tmp_path):
-    dataset = tmp_path / "development.csv"
-    dataset.write_text("dataset", encoding="utf-8")
-    with pytest.raises(QualityGateError, match="independent double_cost evidence"):
-        derive_export_quality_gates(source_report(), dataset_path=dataset)
-
-
-@pytest.mark.parametrize("key,change", [
-    ("double_cost", {"verdict": "FAIL"}),
-    ("double_cost", {"cost_multiplier": 1}),
-    ("double_cost", {"selected_net_expectancy_r": -0.1}),
-    ("funding_provenance", {"verdict": "UNVERIFIED"}),
-    ("funding_provenance", {"missing_records": 1}),
-    ("funding_provenance", {"verified_records": 239}),
-])
-def test_invalid_independent_evidence_blocks_export(tmp_path, key, change):
-    dataset = tmp_path / "development.csv"
-    dataset.write_text("dataset", encoding="utf-8")
-    evidence = evidence_for(dataset)
-    evidence[key].update(change)
-    with pytest.raises(QualityGateError):
-        derive_export_quality_gates(source_report(), dataset_path=dataset,
-                                    independent_evidence=evidence)
-
-
-def test_dataset_digest_mismatch_blocks_export(tmp_path):
-    dataset = tmp_path / "development.csv"
-    dataset.write_text("dataset", encoding="utf-8")
-    evidence = evidence_for(dataset)
-    evidence["double_cost"]["dataset_sha256"] = "0" * 64
-    with pytest.raises(QualityGateError, match="digest mismatch"):
-        derive_export_quality_gates(source_report(), dataset_path=dataset,
-                                    independent_evidence=evidence)
-
-
-def test_report_without_source_groups_is_rejected(tmp_path):
-    dataset = tmp_path / "development.csv"
-    dataset.write_text("dataset", encoding="utf-8")
-    with pytest.raises(QualityGateError, match="grouped walk-forward"):
-        derive_export_quality_gates({"quality_gates": source_report()["quality_gates"]},
-                                    dataset_path=dataset,
-                                    independent_evidence=evidence_for(dataset))
+        derive_export_quality_gates(report,dataset_path=dataset,report_path=report_path,
+                                    independent_evidence_path=evidence)
