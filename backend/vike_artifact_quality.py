@@ -73,6 +73,15 @@ def _bootstrap_uplift(events, iterations=5000, seed=17):
         else: draws[i]=float(np.mean(a)-np.mean([e["net_r"] for e in sample]))
     return float(np.quantile(draws[np.isfinite(draws)],0.025))
 
+def _event_level_metrics(events):
+    selected=[e["net_r"] for e in events if e["selected"]]
+    if not selected: raise QualityGateError("no selected Top-Tercile OOS events")
+    expectancy=float(np.mean(selected))
+    uplift=expectancy-float(np.mean([e["net_r"] for e in events]))
+    ci=_bootstrap_uplift(events)
+    return {"selected_net_expectancy_r":expectancy,"top_tercile_vs_all_oos_uplift_r":uplift,
+            "uplift_ci_95_lower_r":ci}
+
 def derive_export_quality_gates(report, *, dataset_path, report_path, independent_evidence_path):
     if not isinstance(report,dict): raise QualityGateError("research report must be a JSON object")
     if report.get("verdict")!="GROUPED_RESEARCH_REPORT_ONLY": raise QualityGateError("unexpected research report verdict")
@@ -113,10 +122,10 @@ def derive_export_quality_gates(report, *, dataset_path, report_path, independen
         uplift=float(np.mean(selected)-np.mean([e["net_r"] for e in group_events]))
         if uplift<=0: raise QualityGateError("every group's pooled event-level OOS uplift must be positive")
         min_examples=min(min_examples,n); min_folds=min(min_folds,len(evaluated)); all_events.extend(group_events)
-    selected_values=[e["net_r"] for e in all_events if e["selected"]]
-    pooled_expectancy=float(np.mean(selected_values))
-    pooled_uplift=pooled_expectancy-float(np.mean([e["net_r"] for e in all_events]))
-    ci=_bootstrap_uplift(all_events)
+    pooled_metrics=_event_level_metrics(all_events)
+    pooled_expectancy=pooled_metrics["selected_net_expectancy_r"]
+    pooled_uplift=pooled_metrics["top_tercile_vs_all_oos_uplift_r"]
+    ci=pooled_metrics["uplift_ci_95_lower_r"]
     if pooled_expectancy<=0 or pooled_uplift<=0 or ci<=0:
         raise QualityGateError("pooled event-level OOS expectancy/uplift/95% CI failed")
     producer_path=Path(__file__).resolve().parents[1]/"scripts"/"vike_oos_double_cost_stress.py"
