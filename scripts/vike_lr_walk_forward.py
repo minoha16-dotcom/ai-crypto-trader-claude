@@ -4,7 +4,7 @@ This evaluator accepts development labels only. Forward Paper observations are
 not development data and must never be exported as training_eligible=1.
 """
 from __future__ import annotations
-import argparse, csv, json, math
+import argparse, csv, json, math, hashlib
 from collections import defaultdict
 from pathlib import Path
 import numpy as np
@@ -16,6 +16,18 @@ from backend.ml_shadow import RAW_FEATURE_NAMES, FEATURE_NAMES, direction_aligne
 
 CUTOFF_MS = 1777593600000
 MIN_GROUP_SAMPLES, MIN_TRAIN_SAMPLES, MIN_OOS_SAMPLES_PER_FOLD, FOLDS = 200, 100, 30, 3
+
+def dataset_integrity(path):
+    h=hashlib.sha256(); count=0; max_signal=-1; max_matured=-1
+    with open(path,"rb") as raw:
+        for chunk in iter(lambda:raw.read(1024*1024),b""): h.update(chunk)
+    with open(path,newline="",encoding="utf-8-sig") as stream:
+        reader=csv.DictReader(stream)
+        for row in reader:
+            count+=1; ts=int(row["signal_time_ms"]); matured=int(row["matured_at_ms"])
+            max_signal=max(max_signal,ts); max_matured=max(max_matured,matured)
+    return {"dataset_sha256":h.hexdigest(),"dataset_row_count":count,
+            "max_signal_time_ms":max_signal,"max_matured_at_ms":max_matured}
 
 def load_rows(path):
     rows=[]
@@ -66,12 +78,16 @@ def evaluate_group(rows,symbol,side):
             fold_reports.append({"fold":fold_number,"verdict":"REJECTED_SINGLE_CLASS_TRAINING","train_count":len(train),"oos_count":len(test)}); continue
         x_test=np.asarray([[r["features"][k] for k in FEATURE_NAMES] for r in test]); y_test=np.asarray([r["label"] for r in test]); net=np.asarray([r["net_r"] for r in test])
         model=make_pipeline(StandardScaler(),LogisticRegression(C=0.001,max_iter=2000,class_weight=None,random_state=17)); model.fit(x_train,y_train)
-        probs=model.predict_proba(x_test)[:,1]; selected=np.argsort(probs)[-max(1,int(math.ceil(len(probs)/3))):]
+        probs=model.predict_proba(x_test)[:,1]; selected_idx=set(np.argsort(probs)[-max(1,int(math.ceil(len(probs)/3))):].tolist())
         all_mean=float(np.mean(net)); selected_mean=float(np.mean(net[selected])); uplift=selected_mean-all_mean; uplifts.append(uplift)
+        oos_events=[{"event_key":r["symbol"]+"|"+r["side"]+"|"+str(r["signal_time_ms"]),
+          "symbol":r["symbol"],"side":r["side"],"signal_time_ms":r["signal_time_ms"],
+          "net_r":float(r["net_r"]),"selected":i in selected_idx} for i,r in enumerate(test)]
         fold_reports.append({"fold":fold_number,"verdict":"EVALUATED","train_count":len(train),"oos_count":len(test),
           "train_max_matured_at_ms":max(r["matured_at_ms"] for r in train),"oos_min_signal_time_ms":start,
           "roc_auc":float(roc_auc_score(y_test,probs)) if len(np.unique(y_test))==2 else None,
-          "all_oos_mean_net_r":all_mean,"top_tercile_mean_net_r":selected_mean,"uplift_net_r":uplift})
+          "all_oos_mean_net_r":all_mean,"top_tercile_mean_net_r":selected_mean,"uplift_net_r":uplift,
+          "oos_events":oos_events})
     evaluated=[f for f in fold_reports if f["verdict"]=="EVALUATED"]; lower_raw=bootstrap_lower_bound(uplifts); lower=lower_raw if math.isfinite(lower_raw) else None
     valid=len(evaluated)==FOLDS; positive=valid and lower is not None and all(f["uplift_net_r"]>0 for f in evaluated) and lower>0
     verdict="RESEARCH_UPLIFT_CANDIDATE_NOT_APPROVED" if positive else "REJECTED_INSUFFICIENT_VALID_FOLDS" if not valid else "NO_ROBUST_POSITIVE_EDGE_DEMONSTRATED"
@@ -82,16 +98,16 @@ def evaluate_group(rows,symbol,side):
       "positive_top_tercile_uplift_every_fold":True,"positive_bootstrap_lower_bound":True,"production_or_trade_authority":False},
       "artifact_created":False,"shadow_only":True}
 
-def evaluate(rows):
+def evaluate(rows, integrity):
     grouped=defaultdict(list)
     for row in rows: grouped[(row["symbol"],row["side"])].append(row)
     groups=[evaluate_group(items,symbol,side) for (symbol,side),items in sorted(grouped.items())]
     return {"verdict":"GROUPED_RESEARCH_REPORT_ONLY","feature_names":list(FEATURE_NAMES),
-      "development_cutoff_utc":"2026-05-01T00:00:00Z","groups_evaluated":len(groups),"groups":groups,
+      "dataset_integrity":integrity,"development_cutoff_utc":"2026-05-01T00:00:00Z","groups_evaluated":len(groups),"groups":groups,
       "locked_holdout_read":False,"forward_paper_data_used_for_training":False,"artifact_created":False,"shadow_only":True}
 
 def main():
     parser=argparse.ArgumentParser(); parser.add_argument("--input",required=True); parser.add_argument("--output",required=True); args=parser.parse_args()
-    report=evaluate(load_rows(args.input)); Path(args.output).write_text(json.dumps(report,indent=2,sort_keys=True,allow_nan=False),encoding="utf-8")
+    report=evaluate(load_rows(args.input),dataset_integrity(args.input)); Path(args.output).write_text(json.dumps(report,indent=2,sort_keys=True,allow_nan=False),encoding="utf-8")
     print(json.dumps(report,indent=2,sort_keys=True,allow_nan=False))
 if __name__=="__main__": main()
