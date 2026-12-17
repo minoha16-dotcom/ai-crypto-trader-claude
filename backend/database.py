@@ -104,7 +104,7 @@ def init_db():
             model_version TEXT NOT NULL, artifact_sha256 TEXT NOT NULL,
             symbol TEXT NOT NULL, side TEXT NOT NULL, timeframe TEXT NOT NULL,
             signal_time_ms BIGINT NOT NULL, probability DOUBLE PRECISION NOT NULL,
-            features_sha256 TEXT NOT NULL, payload TEXT NOT NULL
+            features_sha256 TEXT NOT NULL, payload TEXT NOT NULL, event_key TEXT
         );
         """
     else:
@@ -161,6 +161,13 @@ def init_db():
         db.execute("CREATE INDEX IF NOT EXISTS idx_signals_archived_id ON signals(archived_at, id)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_ml_shadow_created_id ON ml_shadow_predictions(created_at, id)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_ml_shadow_symbol_side_time ON ml_shadow_predictions(symbol, side, signal_time_ms)")
+        if _is_postgres():
+            db.execute("ALTER TABLE ml_shadow_predictions ADD COLUMN IF NOT EXISTS event_key TEXT")
+        else:
+            shadow_columns = {row["name"] for row in db.execute("PRAGMA table_info(ml_shadow_predictions)").fetchall()}
+            if "event_key" not in shadow_columns:
+                db.execute("ALTER TABLE ml_shadow_predictions ADD COLUMN event_key TEXT")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_ml_shadow_event_model_unique ON ml_shadow_predictions(event_key, model_version) WHERE event_key IS NOT NULL")
 
 
 def archive_expired_signals(retention_days=None):

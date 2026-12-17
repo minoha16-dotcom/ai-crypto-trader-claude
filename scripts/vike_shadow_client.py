@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 REQUIRED = {
-    "symbol", "side", "timeframe", "market_scope", "signal_time_ms",
+    "event_key", "symbol", "side", "timeframe", "market_scope", "signal_time_ms",
     "feature_available_time_ms", "htf_1h_close_time_ms",
     "htf_4h_close_time_ms", "raw_features",
 }

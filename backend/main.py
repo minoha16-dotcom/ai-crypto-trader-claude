@@ -193,6 +193,7 @@ class PaperClose(BaseModel):
 
 
 class MLShadowPredictionRequest(BaseModel):
+    event_key: str = Field(min_length=1, max_length=256)
     symbol: str = Field(min_length=6, max_length=12)
     side: str
     timeframe: str
@@ -271,7 +272,7 @@ def ml_shadow_predictions(limit: int = 100, offset: int = 0):
     with connect() as db:
         rows = db.execute(
             "SELECT id,created_at,model_version,artifact_sha256,symbol,side,timeframe,"
-            "signal_time_ms,probability,features_sha256,payload "
+            "signal_time_ms,probability,features_sha256,event_key,payload "
             "FROM ml_shadow_predictions ORDER BY id DESC LIMIT ? OFFSET ?",
             (limit, offset),
         ).fetchall()
@@ -306,10 +307,10 @@ def ml_shadow_predict(body: MLShadowPredictionRequest):
     with connect() as db:
         cursor = db.execute(
             "INSERT INTO ml_shadow_predictions(model_version,artifact_sha256,symbol,side,timeframe,"
-            "signal_time_ms,probability,features_sha256,payload) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id",
+            "signal_time_ms,probability,features_sha256,event_key,payload) VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id",
             (result["model_version"], result["artifact_sha256"], result["symbol"], result["side"],
              result["timeframe"], result["signal_time_ms"], result["probability"],
-             features_sha256, audit_payload),
+             features_sha256, payload["event_key"], audit_payload),
         )
         prediction_id = cursor.fetchone()["id"]
     return {**result, "prediction_id": prediction_id, "features_sha256": features_sha256}

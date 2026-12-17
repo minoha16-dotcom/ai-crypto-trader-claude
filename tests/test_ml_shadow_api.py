@@ -25,6 +25,7 @@ def shadow_payload():
     raw = {name: 0.0 for name in RAW_FEATURE_NAMES}
     raw.update({"atr_pct": 0.01, "donchian_width_pct": 0.02, "rsi14": 0.5})
     return {
+        "event_key": "v2|binance_usdm|BTCUSDT|LONG|15m|1800000000000",
         "symbol": "BTCUSDT", "side": "LONG", "timeframe": "15m",
         "market_scope": "BINANCE_USDM_PERPETUAL",
         "signal_time_ms": signal, "feature_available_time_ms": signal,
@@ -78,6 +79,7 @@ def test_shadow_prediction_records_audit_row_without_creating_trade(monkeypatch,
     assert body["trade_decision_changed"] is False
     assert body["probability"] == 0.5
     assert body["prediction_id"] > 0
+    assert audit.json()["items"][0]["event_key"] == shadow_payload()["event_key"]
     import sqlite3
     with sqlite3.connect(db_path) as db:
         assert db.execute("SELECT COUNT(*) FROM ml_shadow_predictions").fetchone()[0] == 1
