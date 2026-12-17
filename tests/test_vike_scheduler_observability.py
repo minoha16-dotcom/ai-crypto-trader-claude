@@ -38,7 +38,7 @@ class TestVikeSchedulerWorkflowContract(unittest.TestCase):
 
     def test_schedule_and_manual_dispatch_are_both_available(self):
         self.assertIn("schedule:", self.workflow)
-        self.assertIn('cron: "10,25,40,55 * * * *"', self.workflow)
+        self.assertIn('cron: "1,16,31,46 * * * *"', self.workflow)
         self.assertIn("workflow_dispatch:", self.workflow)
 
     def test_runs_are_not_cancelled_by_overlapping_schedule(self):
@@ -92,7 +92,7 @@ class TestVikeSchedulerWorkflowContract(unittest.TestCase):
         self.assertNotIn("printf '\\\\n- Cycle ID:", self.workflow)
 
     def test_schedule_has_distinct_quarter_hour_offset(self):
-        self.assertIn('cron: "10,25,40,55 * * * *"', self.workflow)
+        self.assertIn('cron: "1,16,31,46 * * * *"', self.workflow)
 
     def test_metadata_is_serialized_without_shell_heredoc_interpolation(self):
         self.assertIn("python - <<'PY'", self.workflow)
@@ -116,7 +116,7 @@ class TestRenderKeepaliveWorkflowContract(unittest.TestCase):
 
     def test_schedule_and_manual_dispatch_are_available(self):
         self.assertIn("schedule:", self.workflow)
-        self.assertIn('cron: "6,16,26,36,46,56 * * * *"', self.workflow)
+        self.assertIn('cron: "3,13,23,33,43,53 * * * *"', self.workflow)
         self.assertIn("workflow_dispatch:", self.workflow)
 
     def test_liveness_and_readiness_are_checked_with_get_only_requests(self):

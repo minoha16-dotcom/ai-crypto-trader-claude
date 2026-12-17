@@ -5,7 +5,7 @@ on:
   schedule:
     # Re-registered on the default branch; offset from common quarter-hour boundaries.
     # Delivery remains best-effort; durable PostgreSQL checkpoints survive runner exits.
-    - cron: "10,25,40,55 * * * *"
+    - cron: "1,16,31,46 * * * *"
   workflow_dispatch:
 
 permissions:
