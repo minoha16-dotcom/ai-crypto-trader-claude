@@ -53,8 +53,12 @@ def _evidence_item(evidence,name,dataset_sha,evidence_path):
         raise QualityGateError(f"{name} source_report_path must identify an existing report file")
     if sha256_file(source)!=_digest(item.get("source_report_sha256"),f"{name}.source_report_sha256"):
         raise QualityGateError(f"{name} source report hash does not match file bytes")
-    if item.get("evidence_dataset_path") and Path(item["evidence_dataset_path"]).resolve()!=Path(evidence_path).resolve():
-        raise QualityGateError(f"{name} evidence dataset path mismatch")
+    try: source_doc=json.loads(Path(source).read_text(encoding="utf-8"))
+    except (OSError,json.JSONDecodeError) as exc: raise QualityGateError(f"{name} source report is not valid JSON") from exc
+    fields=("dataset_sha256","cost_multiplier","verdict","fees_and_slippage_both_multiplied","selected_net_expectancy_r") if name=="double_cost" else ("dataset_sha256","records","verified_records","missing_records","verdict")
+    for field in fields:
+        if source_doc.get(field)!=item.get(field):
+            raise QualityGateError(f"{name} evidence field {field} does not match source report contents")
     return item
 
 def _bootstrap_uplift(events, iterations=5000, seed=17):
