@@ -307,13 +307,47 @@ def ml_shadow_predict(body: MLShadowPredictionRequest):
     with connect() as db:
         cursor = db.execute(
             "INSERT INTO ml_shadow_predictions(model_version,artifact_sha256,symbol,side,timeframe,"
-            "signal_time_ms,probability,features_sha256,event_key,payload) VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id",
+            "signal_time_ms,probability,features_sha256,event_key,payload) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(event_key, model_version) WHERE event_key IS NOT NULL "
+            "DO NOTHING RETURNING id",
             (result["model_version"], result["artifact_sha256"], result["symbol"], result["side"],
              result["timeframe"], result["signal_time_ms"], result["probability"],
              features_sha256, payload["event_key"], audit_payload),
         )
-        prediction_id = cursor.fetchone()["id"]
-    return {**result, "prediction_id": prediction_id, "features_sha256": features_sha256}
+        inserted = cursor.fetchone()
+        if inserted is not None:
+            prediction_id = inserted["id"]
+            idempotent_replay = False
+        else:
+            existing = db.execute(
+                "SELECT id,artifact_sha256,symbol,side,timeframe,signal_time_ms,features_sha256 "
+                "FROM ml_shadow_predictions WHERE event_key=? AND model_version=?",
+                (payload["event_key"], result["model_version"]),
+            ).fetchone()
+            if existing is None:
+                raise HTTPException(409, "Shadow prediction conflict could not be resolved.")
+            expected = (
+                result["artifact_sha256"], result["symbol"], result["side"],
+                result["timeframe"], result["signal_time_ms"], features_sha256,
+            )
+            actual = (
+                existing["artifact_sha256"], existing["symbol"], existing["side"],
+                existing["timeframe"], existing["signal_time_ms"], existing["features_sha256"],
+            )
+            if actual != expected:
+                raise HTTPException(
+                    409,
+                    "event_key already exists for this model_version with different prediction inputs.",
+                )
+            prediction_id = existing["id"]
+            idempotent_replay = True
+    return {
+        **result,
+        "prediction_id": prediction_id,
+        "features_sha256": features_sha256,
+        "idempotent_replay": idempotent_replay,
+    }
 
 
 @app.get("/api/exchanges")

@@ -51,6 +51,41 @@ def test_shadow_prediction_endpoint_is_disabled_by_default_and_does_not_open_tra
     assert audit.json()["items"] == []
 
 
+def test_shadow_prediction_replay_is_idempotent_and_conflicting_replay_is_rejected(monkeypatch, tmp_path):
+    artifact = {
+        "schema_version": 1, "artifact_status": "SHADOW_ONLY",
+        "model_type": "logistic_regression", "model_version": "unit-test-only",
+        "feature_names": list(FEATURE_NAMES), "market_scope": "BINANCE_USDM_PERPETUAL",
+        "timeframe": "15m", "training_cutoff_utc": "2026-05-01T00:00:00Z",
+        "dataset_sha256": "a" * 64, "research_report_sha256": "b" * 64,
+        "standard_scaler": {"mean": [0.0] * 14, "scale": [1.0] * 14},
+        "logistic_regression": {"coef": [0.0] * 14, "intercept": 0.0},
+    }
+    artifact_path = tmp_path / "shadow-model.json"
+    artifact_path.write_text(json.dumps(artifact), encoding="utf-8")
+    db_path = tmp_path / "shadow-idempotent.db"
+    monkeypatch.setattr(settings, "database_url", f"sqlite:///{db_path}")
+    monkeypatch.setattr(settings, "ml_shadow_mode_enabled", True)
+    monkeypatch.setattr(settings, "ml_shadow_model_path", str(artifact_path))
+    with TestClient(app) as client:
+        first = client.post("/api/ml-shadow/predict", json=shadow_payload(), headers=auth_headers())
+        replay = client.post("/api/ml-shadow/predict", json=shadow_payload(), headers=auth_headers())
+        changed = shadow_payload()
+        changed["raw_features"]["atr_pct"] = 0.025
+        conflict = client.post("/api/ml-shadow/predict", json=changed, headers=auth_headers())
+        audit = client.get("/api/ml-shadow/predictions", headers=auth_headers())
+    assert first.status_code == 200
+    assert replay.status_code == 200
+    assert replay.json()["prediction_id"] == first.json()["prediction_id"]
+    assert replay.json()["idempotent_replay"] is True
+    assert first.json()["idempotent_replay"] is False
+    assert conflict.status_code == 409
+    assert len(audit.json()["items"]) == 1
+    import sqlite3
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM ml_shadow_predictions").fetchone()[0] == 1
+
+
 def test_shadow_prediction_records_audit_row_without_creating_trade(monkeypatch, tmp_path):
     artifact = {
         "schema_version": 1, "artifact_status": "SHADOW_ONLY",
