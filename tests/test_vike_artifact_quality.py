@@ -60,7 +60,7 @@ def test_derives_weighted_event_level_metrics_and_binds_file_hashes(tmp_path):
 ])
 def test_double_cost_gate_fails_closed(tmp_path,kwargs):
     dataset,report_path,report,evidence=make_inputs(tmp_path,**kwargs)
-    with pytest.raises(QualityGateError,match="2x costs"):
+    with pytest.raises(QualityGateError,match="2x-cost"):
         derive_export_quality_gates(report,dataset_path=dataset,report_path=report_path,
                                     independent_evidence_path=evidence)
 
