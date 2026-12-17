@@ -422,10 +422,13 @@ def test_incremental_simulation_closes_on_early_barrier_without_waiting_for_48()
         })
     bars[-1]["low"] = 98.0
     result = research._evaluate_simulation_bars(event, bars, bars[-1]["close_time_ms"] + 1)
-    assert result == {
-        "state": "CLOSED", "exit_price": 98.5, "exit_reason": "STOP",
-        "exit_time_ms": bars[-1]["close_time_ms"], "bars_held": 10,
-    }
+    assert result["state"] == "CLOSED"
+    assert result["exit_price"] == 98.5
+    assert result["exit_reason"] == "STOP"
+    assert result["exit_time_ms"] == bars[-1]["close_time_ms"]
+    assert result["bars_held"] == 10
+    assert result["observed_bars"] == 10
+    assert result["last_contiguous_bar"] == bars[-1]
 
 
 def test_incremental_simulation_keeps_47_bars_pending_and_does_not_bridge_gaps():
@@ -444,9 +447,11 @@ def test_incremental_simulation_keeps_47_bars_pending_and_does_not_bridge_gaps()
     gap = [dict(bar) for bar in bars]
     gap[12]["open_time_ms"] += research.BAR_MS
     gap[12]["close_time_ms"] += research.BAR_MS
-    assert research._evaluate_simulation_bars(event, gap, now) == {
-        "state": "PENDING", "reason": "DATA_GAP",
-    }
+    gap_result = research._evaluate_simulation_bars(event, gap, now)
+    assert gap_result["state"] == "PENDING"
+    assert gap_result["reason"] == "DATA_GAP"
+    assert gap_result["observed_bars"] == 12
+    assert gap_result["last_contiguous_bar"] == bars[11]
 
 
 def test_incremental_simulation_uses_time_exit_only_at_bar_48():
@@ -465,3 +470,68 @@ def test_incremental_simulation_uses_time_exit_only_at_bar_48():
     assert result["exit_reason"] == "TIME"
     assert result["bars_held"] == 48
     assert result["exit_time_ms"] == bars[-1]["close_time_ms"]
+
+
+@pytest.mark.parametrize(
+    ("reason", "bars_held", "exit_bar", "expected"),
+    [
+        ("TIME", 47, 47, False),
+        ("TIME", 48, 48, True),
+        ("STOP", 3, 3, True),
+        ("TARGET", 12, 12, True),
+        ("TARGET", 48, 47, False),
+        ("OTHER", 48, 48, False),
+        ("TIME", 49, 49, False),
+    ],
+)
+def test_simulation_exit_maturity_guard(reason, bars_held, exit_bar, expected):
+    assert research._simulation_exit_is_mature(reason, bars_held, exit_bar) is expected
+
+
+def test_simulation_waits_for_48_bars_without_barrier_exit_and_tracks_only_contiguous_prefix():
+    entry = 1_800_000_000_000
+    event = {"signal_time_ms": entry, "side": "LONG", "stop_price": 98.5, "target_price": 103.0}
+    bars = []
+    for index in range(35):
+        opened = entry + 1 + index * research.BAR_MS
+        bars.append({
+            "open_time_ms": opened, "close_time_ms": opened + research.BAR_MS - 1,
+            "high": 101.0, "low": 99.0, "close": 100.0,
+        })
+    pending = research._evaluate_simulation_bars(event, bars, bars[-1]["close_time_ms"] + 1)
+    assert pending["state"] == "PENDING"
+    assert pending["reason"] == "HORIZON_INCOMPLETE"
+    assert pending["observed_bars"] == 35
+    assert pending["last_contiguous_bar"] == bars[-1]
+
+    # A later row after a missing interval must never advance mark_time or bars_observed.
+    broken = [dict(bar) for bar in bars]
+    broken[10]["open_time_ms"] += research.BAR_MS
+    broken[10]["close_time_ms"] += research.BAR_MS
+    gap = research._evaluate_simulation_bars(event, broken, broken[-1]["close_time_ms"] + 1)
+    assert gap["state"] == "PENDING"
+    assert gap["reason"] == "DATA_GAP"
+    assert gap["observed_bars"] == 10
+    assert gap["last_contiguous_bar"] == bars[9]
+
+
+def test_simulation_only_closes_on_valid_barrier_or_full_48_bar_horizon():
+    entry = 1_800_000_000_000
+    event = {"signal_time_ms": entry, "side": "LONG", "stop_price": 98.5, "target_price": 103.0}
+    bars = []
+    for index in range(47):
+        opened = entry + 1 + index * research.BAR_MS
+        bars.append({
+            "open_time_ms": opened, "close_time_ms": opened + research.BAR_MS - 1,
+            "high": 101.0, "low": 99.0, "close": 100.0,
+        })
+    assert research._evaluate_simulation_bars(event, bars, bars[-1]["close_time_ms"] + 1)["state"] == "PENDING"
+    opened = entry + 1 + 47 * research.BAR_MS
+    bars.append({
+        "open_time_ms": opened, "close_time_ms": opened + research.BAR_MS - 1,
+        "high": 101.0, "low": 99.0, "close": 100.5,
+    })
+    complete = research._evaluate_simulation_bars(event, bars, bars[-1]["close_time_ms"] + 1)
+    assert complete["state"] == "CLOSED"
+    assert complete["exit_reason"] == "TIME"
+    assert complete["bars_held"] == 48
