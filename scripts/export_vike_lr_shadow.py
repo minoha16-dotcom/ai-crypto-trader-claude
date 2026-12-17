@@ -44,7 +44,8 @@ def main():
         p.error(f"research/evidence report is unreadable: {exc}")
     try:
         quality_gate_summary=derive_export_quality_gates(
-            report,dataset_path=args.dataset,independent_evidence=evidence)
+            report,dataset_path=args.dataset,report_path=args.research_report,
+            independent_evidence_path=args.independent_evidence)
     except QualityGateError as exc:
         p.error(f"evidence-derived research quality gates failed; export refused: {exc}")
     if not args.model.is_file():
