@@ -1,0 +1,80 @@
+name: Render Free web-service keep-alive
+run-name: Render Keep-Alive / ${{ github.event_name }} / ${{ github.run_id }}-${{ github.run_attempt }}
+
+on:
+  schedule:
+    # Re-registered on the default branch; every ten minutes, offset from Vike and away from quarter-hour boundaries.
+    - cron: "3,13,23,33,43,53 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-free-web-keepalive
+  cancel-in-progress: false
+
+jobs:
+  health-and-readiness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Validate Render base URL
+        env:
+          VIKE_BASE_URL: ${{ secrets.VIKE_BASE_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$VIKE_BASE_URL"
+          case "$VIKE_BASE_URL" in
+            https://*) ;;
+            *) echo "VIKE_BASE_URL must use HTTPS" >&2; exit 1 ;;
+          esac
+
+      - name: Probe liveness and database readiness with bounded retries
+        env:
+          VIKE_BASE_URL: ${{ secrets.VIKE_BASE_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          probe() {
+            local name="$1"
+            local path="$2"
+            local output="artifacts/${name}.json"
+            local metrics
+            metrics="$(curl --fail-with-body --silent --show-error \
+              --retry 3 --retry-all-errors --retry-delay 5 --retry-max-time 150 \
+              --connect-timeout 10 --max-time 40 \
+              --header "Accept: application/json" \
+              --output "$output" \
+              --write-out "HTTP %{http_code}; total=%{time_total}s; connect=%{time_connect}s" \
+              "${VIKE_BASE_URL%/}${path}")"
+            echo "$metrics"
+            case "$name" in
+              health)
+                jq -e '.status == "ok" and .mode == "paper-only"' "$output" >/dev/null
+                ;;
+              ready)
+                jq -e '.status == "ready" and .database == "ok"' "$output" >/dev/null
+                ;;
+            esac
+            printf '%s: %s\n' "$name" "$metrics" >> "$GITHUB_STEP_SUMMARY"
+          }
+          {
+            echo "## Render Keep-Alive verification"
+            echo "- Trigger: $GITHUB_EVENT_NAME"
+            echo "- Run: $GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT)"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Liveness and readiness are GET-only; no cycle is started."
+          } >> "$GITHUB_STEP_SUMMARY"
+          probe health /api/health
+          probe ready /api/ready
+          echo "Both Render endpoints passed; mode remains paper-only." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Preserve sanitized endpoint responses
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-keepalive-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
