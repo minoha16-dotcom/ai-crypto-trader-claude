@@ -73,8 +73,9 @@ def _artifact_base64():
         "training_cutoff_utc": "2026-05-01T00:00:00Z",
         "dataset_sha256": "a" * 64,
         "research_report_sha256": "b" * 64,
+        "independent_evidence_sha256": "c" * 64,
         "approval": "NOT_APPROVED_RESEARCH_SHADOW_ONLY",
-        "quality_gate_summary": {"status": "PASSED", "walk_forward_folds": 3, "minimum_group_examples": 200, "top_tercile_vs_all_oos_uplift_r": 0.01, "selected_net_expectancy_r": 0.02, "uplift_ci_95_lower_r": 0.001, "double_costs_pass": True, "funding_provenance_verified": True, "holdout_excluded": True},
+        "quality_gate_summary": {"status": "PASSED", "dataset_integrity": {"dataset_sha256": "a" * 64}, "double_cost_source_report_sha256": "d" * 64, "funding_source_report_sha256": "e" * 64, "walk_forward_folds": 3, "minimum_group_examples": 200, "top_tercile_vs_all_oos_uplift_r": 0.01, "selected_net_expectancy_r": 0.02, "uplift_ci_95_lower_r": 0.001, "double_costs_pass": True, "funding_provenance_verified": True, "holdout_excluded": True},
         "standard_scaler": {"mean": [0.0] * 14, "scale": [1.0] * 14},
         "logistic_regression": {
             "coef": [0.05] * 14,
