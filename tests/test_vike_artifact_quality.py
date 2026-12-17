@@ -1,6 +1,6 @@
 import csv, hashlib, json
 import pytest
-from backend.vike_artifact_quality import QualityGateError, derive_export_quality_gates, sha256_file
+from backend.vike_artifact_quality import QualityGateError, derive_export_quality_gates, sha256_file, _event_level_metrics
 from backend.ml_shadow import FEATURE_NAMES
 
 def make_inputs(tmp_path, cost_verdict="PASS", cost_positive=True, fees_slippage=True):
@@ -44,16 +44,19 @@ def make_inputs(tmp_path, cost_verdict="PASS", cost_positive=True, fees_slippage
     evidence_path=tmp_path/"evidence.json"; evidence_path.write_text(json.dumps(evidence),encoding="utf-8")
     return dataset,report_path,report,evidence_path
 
-def test_derives_weighted_event_level_metrics_and_binds_file_hashes(tmp_path):
+def test_pooled_expectancy_uses_individual_selected_oos_events(tmp_path):
+    _,_,report,_=make_inputs(tmp_path)
+    events=[event for fold in report["groups"][0]["fold_reports"] for event in fold["oos_events"]]
+    metrics=_event_level_metrics(events)
+    assert metrics["selected_net_expectancy_r"]==pytest.approx(0.05)
+    assert metrics["top_tercile_vs_all_oos_uplift_r"]>0
+    assert metrics["uplift_ci_95_lower_r"]>0
+
+def test_export_remains_blocked_until_independent_cost_producer_exists(tmp_path):
     dataset,report_path,report,evidence=make_inputs(tmp_path)
-    result=derive_export_quality_gates(report,dataset_path=dataset,report_path=report_path,
-                                       independent_evidence_path=evidence)
-    assert result["status"]=="PASSED"
-    assert result["selected_net_expectancy_r"]==pytest.approx(0.05)
-    assert result["dataset_integrity"]["dataset_sha256"]==sha256_file(dataset)
-    assert result["research_report_sha256"]==sha256_file(report_path)
-    assert result["independent_evidence_sha256"]==sha256_file(evidence)
-    assert result["uplift_ci_95_lower_r"]>0
+    with pytest.raises(QualityGateError,match="independent OOS fees"):
+        derive_export_quality_gates(report,dataset_path=dataset,report_path=report_path,
+                                    independent_evidence_path=evidence)
 
 @pytest.mark.parametrize("kwargs",[
     {"cost_verdict":"FAIL"},{"cost_positive":False},{"fees_slippage":False}
