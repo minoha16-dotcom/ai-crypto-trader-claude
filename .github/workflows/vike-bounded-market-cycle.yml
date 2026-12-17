@@ -3,7 +3,7 @@ name: Vike bounded market-data cycle
 on:
   schedule:
     # One bounded orchestration request per quarter-hour; the API checkpoints work.
-    - cron: "*/15 * * * *"
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 
 permissions:
