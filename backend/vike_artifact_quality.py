@@ -78,10 +78,11 @@ def derive_export_quality_gates(report, *, dataset_path, report_path, independen
         raise QualityGateError("holdout exclusion is not explicitly proven")
     facts=_dataset_facts(dataset_path)
     if report.get("dataset_integrity")!=facts: raise QualityGateError("research report dataset hash/row-count/timestamp facts mismatch")
-    if sha256_file(report_path)!=_digest(report.get("research_report_sha256"),"research_report_sha256"):
-        raise QualityGateError("research report hash does not match report file bytes")
+    report_digest=sha256_file(report_path)
     evidence=json.loads(Path(independent_evidence_path).read_text(encoding="utf-8"))
     if not isinstance(evidence,dict): raise QualityGateError("independent evidence must be a JSON object")
+    if evidence.get("research_report_sha256")!=report_digest:
+        raise QualityGateError("independent evidence is not bound to the exact research report bytes")
     groups=report.get("groups")
     if not isinstance(groups,list) or not groups: raise QualityGateError("grouped walk-forward groups are required")
     all_events=[]; min_examples=10**18; min_folds=10**18
