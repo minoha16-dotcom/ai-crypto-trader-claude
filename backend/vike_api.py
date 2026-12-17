@@ -47,11 +47,7 @@ def _is_clean_no_signal(acceptance, opportunity_result, stages):
     """Recognize a healthy scan with zero fresh events without weakening acceptance."""
     counts = acceptance.get("counts", {})
     blockers = set(acceptance.get("blockers", []))
-    expected_empty_scope_blockers = {
-        "v3_simulations_present",
-        "v3_simulation_accounting_valid",
-        "v3_matured_label_accounting_valid",
-    }
+    expected_empty_scope_blockers = {"v3_simulations_present"}
     return (
         opportunity_result.get("candidate_count") == 0
         and not opportunity_result.get("errors")
@@ -611,7 +607,7 @@ async def _run_cycle(cycle_id):
                 ):
                     retry_stage = "opportunity_shadow"
                 elif (
-                    counts.get("paper_simulations", 0) == 0
+                    counts.get("unaccounted_pending_opportunities", 0) > 0
                     or counts.get("invalid_simulations", 0) > 0
                     or counts.get("orphan_simulations", 0) > 0
                     or counts.get("invalid_v3_simulations", 0) > 0

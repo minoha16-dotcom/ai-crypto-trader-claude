@@ -51,6 +51,8 @@ def test_read_only_v3_gate_accepts_complete_chain_without_schema_writes(monkeypa
                 rows = [simulation]
             elif "FROM vike_matured_labels" in sql:
                 rows = label_rows
+            elif "FROM vike_paper_positions" in sql:
+                rows = []
             else:
                 raise AssertionError(f"Unexpected query: {sql}")
             return type("Cursor", (), {"fetchall": lambda self: rows})()
@@ -76,3 +78,77 @@ def test_read_only_v3_gate_accepts_complete_chain_without_schema_writes(monkeypa
     assert rejected["verdict"] == "REJECTED"
     assert not rejected["checks"]["v3_matured_label_accounting_valid"]
     assert rejected["counts"]["closed_v3_simulations_missing_v3_label"] == 1
+
+
+def test_read_only_v3_gate_accepts_only_valid_pending_positions(monkeypatch):
+    event_key = "v2|bybit_linear|BYBIT_LINEAR_PERPETUAL|ETHUSDT|LONG|15m|1797499799999"
+    event = {
+        "event_key": event_key, "symbol": "ETHUSDT", "side": "LONG",
+        "timeframe": "15m", "signal_time_ms": LIVE_RESEARCH_START_MS,
+        "source_exchange": "bybit_linear", "market_scope": "BYBIT_LINEAR_PERPETUAL",
+        "created_at_ms": LIVE_RESEARCH_START_MS,
+    }
+    shadow = {k: event[k] for k in ("event_key", "symbol", "side", "timeframe", "signal_time_ms")}
+    position = {
+        "event_key": event_key, "status": "OPEN", "bars_observed": 0,
+        "data_status": "WAITING_FOR_CLOSED_BAR",
+    }
+
+    class DB:
+        def execute(self, sql, params=()):
+            if "information_schema.columns" in sql:
+                raise AssertionError("SQLite column path expected")
+            if "FROM vike_opportunity_events" in sql:
+                rows = [event]
+            elif "FROM vike_shadow_observations" in sql:
+                rows = [shadow]
+            elif "FROM vike_paper_simulations" in sql:
+                rows = []
+            elif "FROM vike_matured_labels" in sql:
+                rows = []
+            elif "FROM vike_paper_positions" in sql:
+                rows = [position]
+            else:
+                raise AssertionError(f"Unexpected query: {sql}")
+            return type("Cursor", (), {"fetchall": lambda self: rows})()
+
+    @contextmanager
+    def fake_connect():
+        yield DB()
+
+    monkeypatch.setattr(audit, "connect", fake_connect)
+    monkeypatch.setattr(audit, "_is_postgres", lambda: False)
+    monkeypatch.setattr(audit, "_columns", lambda db, table: audit.REQUIRED_COLUMNS[table])
+
+    accepted = audit.acceptance_report_read_only()
+    assert accepted["verdict"] == "ACCEPTED"
+    assert accepted["checks"]["v3_simulations_present"]
+    assert accepted["checks"]["v3_pending_positions_valid"]
+    assert accepted["checks"]["v3_matured_label_accounting_valid"]
+    assert accepted["counts"]["opportunities_pending_maturity"] == 1
+    assert accepted["counts"]["unaccounted_pending_opportunities"] == 0
+
+    # A DATA_GAP position is not a healthy pending lifecycle and must fail closed.
+    position["data_status"] = "DATA_GAP"
+    rejected = audit.acceptance_report_read_only()
+    assert rejected["verdict"] == "REJECTED"
+    assert not rejected["checks"]["v3_pending_positions_valid"]
+    assert rejected["counts"]["unaccounted_pending_opportunities"] == 1
+
+    # A position at the 48-bar boundary must already have a closed simulation.
+    position["data_status"] = "OK"
+    position["bars_observed"] = 48
+    rejected_at_horizon = audit.acceptance_report_read_only()
+    assert rejected_at_horizon["verdict"] == "REJECTED"
+    assert rejected_at_horizon["counts"]["unaccounted_pending_opportunities"] == 1
+
+    # Malformed lifecycle counters fail closed instead of crashing the audit.
+    position["bars_observed"] = "not-an-integer"
+    rejected_malformed = audit.acceptance_report_read_only()
+    assert rejected_malformed["verdict"] == "REJECTED"
+    assert rejected_malformed["counts"]["unaccounted_pending_opportunities"] == 1
+
+    # An OPEN position must remain below the horizon to qualify as pending.
+    position["bars_observed"] = 47
+    accepted_near_horizon = audit.acceptance_report_read_only()
+    assert accepted_near_horizon["verdict"] == "ACCEPTED"
