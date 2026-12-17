@@ -1,0 +1,154 @@
+name: Vike bounded market-data cycle
+run-name: Vike scheduled cycle / ${{ github.event_name }} / ${{ github.run_id }}-${{ github.run_attempt }}
+
+on:
+  schedule:
+    # Re-registered on the default branch; offset from common quarter-hour boundaries.
+    # Delivery remains best-effort; durable PostgreSQL checkpoints survive runner exits.
+    - cron: "1,16,31,46 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vike-bounded-market-data-cycle
+  cancel-in-progress: false
+
+jobs:
+  collect-once:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout scheduler contract tests
+        uses: actions/checkout@v4
+
+      - name: Validate runtime secrets
+        env:
+          VIKE_BASE_URL: ${{ secrets.VIKE_BASE_URL }}
+          VIKE_DASHBOARD_USERNAME: ${{ secrets.VIKE_DASHBOARD_USERNAME }}
+          VIKE_DASHBOARD_PASSWORD: ${{ secrets.VIKE_DASHBOARD_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$VIKE_BASE_URL"
+          test -n "$VIKE_DASHBOARD_USERNAME"
+          test -n "$VIKE_DASHBOARD_PASSWORD"
+          case "$VIKE_BASE_URL" in
+            https://*) ;;
+            *) echo "VIKE_BASE_URL must use HTTPS" >&2; exit 1 ;;
+          esac
+
+      - name: Test Vike scheduler and resume contract
+        run: python -m unittest discover -s tests -p 'test_vike_scheduler_observability.py' -v
+
+      - name: Queue or resume one durable Vike cycle and monitor its checkpoints
+        env:
+          VIKE_BASE_URL: ${{ secrets.VIKE_BASE_URL }}
+          VIKE_DASHBOARD_USERNAME: ${{ secrets.VIKE_DASHBOARD_USERNAME }}
+          VIKE_DASHBOARD_PASSWORD: ${{ secrets.VIKE_DASHBOARD_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          # Serialize runner provenance without shell heredoc interpolation.
+          python - <<'PY'
+          import json
+          import os
+          from datetime import datetime, timezone
+          metadata = {
+              "event_name": os.environ["GITHUB_EVENT_NAME"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "workflow": os.environ["GITHUB_WORKFLOW"],
+              "workflow_ref": os.environ["GITHUB_WORKFLOW_REF"],
+              "workflow_sha": os.environ["GITHUB_SHA"],
+              "actor": os.environ["GITHUB_ACTOR"],
+              "started_at_utc": datetime.now(timezone.utc).isoformat(),
+          }
+          with open("artifacts/vike-cycle-metadata.json", "w", encoding="utf-8") as f:
+              json.dump(metadata, f, indent=2)
+          PY
+          {
+            echo "## Vike cycle monitor"
+            echo
+            printf '%s\n' "- Trigger source: $GITHUB_EVENT_NAME"
+            printf '%s\n' "- Workflow run: $GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT)"
+            printf '%s\n' "- Workflow ref: $GITHUB_WORKFLOW_REF"
+            printf '%s\n' "- Commit: $GITHUB_SHA"
+            echo "- Run success means the scheduler request was accepted and monitored; it does not mean research acceptance."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          curl --fail-with-body --silent --show-error \
+            --retry 2 --retry-all-errors --retry-delay 3 --retry-max-time 45 \
+            --connect-timeout 10 --max-time 30 \
+            --user "$VIKE_DASHBOARD_USERNAME:$VIKE_DASHBOARD_PASSWORD" \
+            --header "Accept: application/json" \
+            --header "X-Vike-Request-Key: ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --request POST \
+            --output artifacts/vike-cycle-start.json \
+            --write-out "HTTP %{http_code} after %{time_total}s\n" \
+            "${VIKE_BASE_URL%/}/api/vike/research/cycle"
+
+          cycle_id="$(jq -er '.cycle_id' artifacts/vike-cycle-start.json)"
+          printf '%s' "$cycle_id" > artifacts/vike-cycle-id.txt
+          printf '\n- Cycle ID: `%s`\n' "$cycle_id" >> "$GITHUB_STEP_SUMMARY"
+          terminal_status="UNKNOWN"
+          status_seen="false"
+
+          # The API owns the durable task; subsequent scheduled invocations
+          # re-enter this same endpoint and resume/check the persisted cycle.
+          for attempt in $(seq 1 14); do
+            if curl --fail-with-body --silent --show-error \
+              --retry 1 --retry-all-errors --retry-delay 2 --retry-max-time 20 \
+              --connect-timeout 10 --max-time 15 \
+              --user "$VIKE_DASHBOARD_USERNAME:$VIKE_DASHBOARD_PASSWORD" \
+              --header "Accept: application/json" \
+              --output artifacts/vike-cycle-status.json \
+              "${VIKE_BASE_URL%/}/api/vike/research/cycle/${cycle_id}"; then
+              status_seen="true"
+              terminal_status="$(jq -r '.status // "UNKNOWN"' artifacts/vike-cycle-status.json)"
+              echo "Vike cycle ${cycle_id}: ${terminal_status}"
+              printf '%s attempt=%s status=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$attempt" "$terminal_status" | tee -a artifacts/vike-cycle-status-history.log
+              status_action="$(python scripts/vike_cycle_status.py "$terminal_status")"
+              case "$status_action" in
+                success)
+                  echo "- Final cycle status: **COMPLETED**." >> "$GITHUB_STEP_SUMMARY"
+                  exit 0
+                  ;;
+                resume)
+                  echo "- Cycle status: **RETRYABLE**. Durable checkpoint retained; a later scheduled invocation will resume it." >> "$GITHUB_STEP_SUMMARY"
+                  exit 0
+                  ;;
+                failure)
+                  echo "Vike cycle reached failure status: $terminal_status" >&2
+                  echo "- Final cycle status: **$terminal_status**." >> "$GITHUB_STEP_SUMMARY"
+                  exit 1
+                  ;;
+                pending) ;;
+                *)
+                  echo "Unexpected Vike cycle status: $terminal_status" >&2
+                  echo "- Unexpected status: **$terminal_status**." >> "$GITHUB_STEP_SUMMARY"
+                  exit 1
+                  ;;
+              esac
+            else
+              echo "Vike status poll failed transiently; retrying on next poll."
+              printf '%s attempt=%s status=POLL_ERROR\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$attempt" >> artifacts/vike-cycle-status-history.log
+            fi
+            sleep 10
+          done
+
+          if [ "$status_seen" != "true" ]; then
+            echo "- Start request was accepted with cycle ID $cycle_id, but its checkpoint could not be read during this runner window. A later scheduled invocation can resume/check it." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "- Cycle remains **${terminal_status}** after the bounded monitor window. Durable server-side work is not cancelled; a later scheduled invocation can resume/check it." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: Preserve durable cycle checkpoints
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vike-cycle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
