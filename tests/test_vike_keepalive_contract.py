@@ -7,7 +7,7 @@ WORKFLOW = ROOT / ".github" / "workflows" / "render-free-keepalive.yml"
 
 def test_keepalive_checks_liveness_and_database_readiness():
     workflow = WORKFLOW.read_text(encoding="utf-8")
-    assert 'cron: "4,14,24,34,44,54 * * * *"' in workflow
+    assert 'cron: "6,16,26,36,46,56 * * * *"' in workflow
     assert "/api/health" in workflow
     assert "/api/ready" in workflow
     assert "jq -e '.status == \"ok\" and .mode == \"paper-only\"'" in workflow
