@@ -37,6 +37,8 @@ def main():
     args=p.parse_args()
     if args.confirm_training_feature_order != ",".join(FEATURES):
         p.error("confirmed feature order does not exactly match the frozen Direction-Aligned order")
+    if args.training_cutoff_utc != "2026-05-01T00:00:00Z":
+        p.error("training cutoff must equal the frozen development cutoff; locked holdout remains excluded")
     try:
         report=json.loads(args.research_report.read_text(encoding="utf-8"))
         evidence=json.loads(args.independent_evidence.read_text(encoding="utf-8"))
