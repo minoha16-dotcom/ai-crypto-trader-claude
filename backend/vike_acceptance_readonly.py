@@ -17,6 +17,7 @@ from .vike_research import (
 
 
 REQUIRED_COLUMNS = {
+    "vike_paper_positions": {"event_key", "status", "bars_observed", "data_status"},
     "vike_paper_simulations": {
         "event_key", "exit_reason", "exit_bar", "gross_r", "fees_r",
         "slippage_r", "funding_r", "net_r", "entry_reference_price",
@@ -101,12 +102,20 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
     # An opportunity without a simulation is not a failure when its persisted
     # Paper position is still inside the 48-bar horizon and has no data-gap flag.
     pending_event_keys = event_keys - sim_keys
+    def _valid_pending_position(position):
+        if position.get("status") != "OPEN":
+            return False
+        if position.get("data_status") not in ("WAITING_FOR_CLOSED_BAR", "OK"):
+            return False
+        try:
+            bars_observed = int(position.get("bars_observed"))
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return 0 <= bars_observed < HORIZON_BARS
+
     valid_pending_keys = {
         key for key in pending_event_keys
-        if key in position_by_key
-        and position_by_key[key].get("status") == "OPEN"
-        and position_by_key[key].get("data_status") in ("WAITING_FOR_CLOSED_BAR", "OK")
-        and 0 <= int(position_by_key[key].get("bars_observed") or 0) < HORIZON_BARS
+        if key in position_by_key and _valid_pending_position(position_by_key[key])
     }
     unaccounted_pending_keys = pending_event_keys - valid_pending_keys
 
