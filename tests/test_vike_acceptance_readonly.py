@@ -51,6 +51,8 @@ def test_read_only_v3_gate_accepts_complete_chain_without_schema_writes(monkeypa
                 rows = [simulation]
             elif "FROM vike_matured_labels" in sql:
                 rows = label_rows
+            elif "FROM vike_paper_positions" in sql:
+                rows = []
             else:
                 raise AssertionError(f"Unexpected query: {sql}")
             return type("Cursor", (), {"fetchall": lambda self: rows})()
