@@ -1,0 +1,68 @@
+name: Render Free web-service keep-alive
+
+on:
+  schedule:
+    # Offset from common boundaries; best-effort only.
+    - cron: "4,14,24,34,44,54 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-free-web-keepalive
+  cancel-in-progress: false
+
+jobs:
+  health-ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Validate Render base URL
+        env:
+          VIKE_BASE_URL: ${{ secrets.VIKE_BASE_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$VIKE_BASE_URL"
+          case "$VIKE_BASE_URL" in
+            https://*) ;;
+            *) echo "VIKE_BASE_URL must use HTTPS" >&2; exit 1 ;;
+          esac
+
+      - name: Verify Render liveness and database readiness (read-only)
+        env:
+          VIKE_BASE_URL: ${{ secrets.VIKE_BASE_URL }}
+        run: |
+          set -euo pipefail
+          health_file="$(mktemp)"
+          ready_file="$(mktemp)"
+          trap 'rm -f "$health_file" "$ready_file"' EXIT
+
+          echo "Checking process liveness..."
+          curl --fail-with-body --silent --show-error \
+            --retry 3 --retry-all-errors --retry-delay 5 --retry-max-time 150 \
+            --connect-timeout 10 --max-time 40 \
+            --header "Accept: application/json" \
+            --output "$health_file" \
+            --write-out "health: HTTP %{http_code}; total=%{time_total}s; connect=%{time_connect}s\n" \
+            "${VIKE_BASE_URL%/}/api/health"
+          jq -e '.status == "ok" and .mode == "paper-only"' "$health_file" >/dev/null
+
+          echo "Checking database readiness..."
+          curl --fail-with-body --silent --show-error \
+            --retry 3 --retry-all-errors --retry-delay 5 --retry-max-time 150 \
+            --connect-timeout 10 --max-time 40 \
+            --header "Accept: application/json" \
+            --output "$ready_file" \
+            --write-out "ready: HTTP %{http_code}; total=%{time_total}s; connect=%{time_connect}s\n" \
+            "${VIKE_BASE_URL%/}/api/ready"
+          jq -e '.status == "ready" and .database == "ok"' "$ready_file" >/dev/null
+
+          {
+            echo "## Render keep-alive (read-only)"
+            echo
+            echo "- Liveness: **PASS** (/api/health, paper-only)"
+            echo "- Database readiness: **PASS** (/api/ready, database ok)"
+            echo "- No market collection or research-cycle endpoint was called."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Render liveness and readiness checks passed."
