@@ -24,8 +24,15 @@ def make_inputs(tmp_path, cost_verdict="PASS", cost_positive=True, fees_slippage
             "groups":[{"symbol":"BTCUSDT","side":"LONG","sample_count":240,
                        "fold_reports":[fold(1),fold(2),fold(3)]}]}
     report_path=tmp_path/"research.json"; report_path.write_text(json.dumps(report),encoding="utf-8")
-    cost_path=tmp_path/"cost.json"; cost_path.write_text('{"source":"independent cost evaluation"}')
-    funding_path=tmp_path/"funding.json"; funding_path.write_text('{"source":"funding audit"}')
+    cost_path=tmp_path/"cost.json"
+    cost_doc={"dataset_sha256":facts["dataset_sha256"],"cost_multiplier":2,"verdict":cost_verdict,
+              "fees_and_slippage_both_multiplied":fees_slippage,
+              "selected_net_expectancy_r":0.01 if cost_positive else -0.01}
+    cost_path.write_text(json.dumps(cost_doc),encoding="utf-8")
+    funding_path=tmp_path/"funding.json"
+    funding_doc={"dataset_sha256":facts["dataset_sha256"],"records":240,"verified_records":240,
+                 "missing_records":0,"verdict":"VERIFIED"}
+    funding_path.write_text(json.dumps(funding_doc),encoding="utf-8")
     evidence={"research_report_sha256":sha256_file(report_path),
       "double_cost":{"dataset_sha256":facts["dataset_sha256"],"source_report_path":str(cost_path),
         "source_report_sha256":sha256_file(cost_path),"cost_multiplier":2,"verdict":cost_verdict,
