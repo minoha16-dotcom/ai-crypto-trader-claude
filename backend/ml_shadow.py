@@ -164,6 +164,12 @@ def load_artifact(path: str | Path | None = None) -> tuple[dict, str]:
             raise ShadowModelError(f"artifact quality gate {key} must be true")
     if artifact.get("feature_names") != list(FEATURE_NAMES):
         raise ShadowModelError("artifact feature order does not match runtime schema")
+    if gate_summary.get("dataset_integrity", {}).get("dataset_sha256") != artifact.get("dataset_sha256"):
+        raise ShadowModelError("artifact dataset hash does not match its quality-gate evidence")
+    for key in ("research_report_sha256", "independent_evidence_sha256", "double_cost_source_report_sha256", "funding_source_report_sha256"):
+        value = artifact.get(key) if key in ("research_report_sha256","independent_evidence_sha256") else gate_summary.get(key)
+        if not isinstance(value,str) or len(value)!=64 or any(ch not in "0123456789abcdef" for ch in value):
+            raise ShadowModelError(f"artifact evidence hash {key} is missing or invalid")
     if artifact.get("market_scope") != "BINANCE_USDM_PERPETUAL" or artifact.get("timeframe") != "15m":
         raise ShadowModelError("artifact market/timeframe scope mismatch")
     if not isinstance(artifact.get("model_version"), str) or not artifact["model_version"].strip():
@@ -184,10 +190,12 @@ def load_artifact(path: str | Path | None = None) -> tuple[dict, str]:
     [_finite_number(v, "logistic.coef") for v in coefficients]
     _finite_number(logistic.get("intercept"), "logistic.intercept")
     # A model with no provenance is not accepted as a deployable artifact.
-    for key in ("training_cutoff_utc", "dataset_sha256", "research_report_sha256"):
+    for key in ("training_cutoff_utc", "dataset_sha256", "research_report_sha256", "independent_evidence_sha256"):
         if not isinstance(artifact.get(key), str) or not artifact[key].strip():
             raise ShadowModelError(f"artifact provenance field {key} is required")
-    for key in ("dataset_sha256", "research_report_sha256"):
+    if artifact["training_cutoff_utc"] != "2026-05-01T00:00:00Z":
+        raise ShadowModelError("artifact training cutoff does not match the frozen development cutoff")
+    for key in ("dataset_sha256", "research_report_sha256", "independent_evidence_sha256"):
         digest_value = artifact[key]
         if len(digest_value) != 64 or any(ch not in "0123456789abcdef" for ch in digest_value.lower()):
             raise ShadowModelError(f"artifact provenance field {key} must be a SHA-256 hex digest")
