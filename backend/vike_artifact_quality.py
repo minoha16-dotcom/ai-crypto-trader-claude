@@ -119,9 +119,12 @@ def derive_export_quality_gates(report, *, dataset_path, report_path, independen
     ci=_bootstrap_uplift(all_events)
     if pooled_expectancy<=0 or pooled_uplift<=0 or ci<=0:
         raise QualityGateError("pooled event-level OOS expectancy/uplift/95% CI failed")
+    producer_path=Path(__file__).resolve().parents[1]/"scripts"/"vike_oos_double_cost_stress.py"
+    if not producer_path.is_file():
+        raise QualityGateError("2x costs blocked: independent OOS fees+slippage producer has not been implemented")
     double=_evidence_item(evidence,"double_cost",facts["dataset_sha256"],independent_evidence_path)
-    # Cost gate remains deliberately blocked until an independent event-level
-    # execution-cost producer proves 2x fees AND slippage on these exact OOS events.
+    if double.get("producer_script_sha256")!=sha256_file(producer_path):
+        raise QualityGateError("2x costs blocked: evidence was not produced by the reviewed OOS cost-stress script")
     if double.get("verdict")!="PASS" or double.get("cost_multiplier")!=2 or double.get("fees_and_slippage_both_multiplied") is not True:
         raise QualityGateError("2x costs blocked: independent fees+slippage stress PASS is required")
     if _number(double.get("selected_net_expectancy_r"),"2x selected expectancy")<=0:
