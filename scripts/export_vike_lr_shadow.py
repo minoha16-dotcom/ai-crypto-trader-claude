@@ -8,10 +8,13 @@ from __future__ import annotations
 import argparse, hashlib, json
 from datetime import datetime, timezone
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import joblib
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
+from backend.vike_artifact_quality import QualityGateError, validate_export_quality_gates
 
 FEATURES = (
  "dir_ret_1","dir_ret_4","dir_ret_16","log_atr_pct","log_donchian_width_pct",
@@ -45,6 +48,10 @@ def main():
         p.error("research report feature_names do not match the frozen runtime schema")
     if report.get("verdict") != "RESEARCH_DIAGNOSTICS_ONLY_NOT_MODEL_APPROVAL":
         p.error("unexpected research report verdict; export refused")
+    try:
+        quality_gate_summary = validate_export_quality_gates(report)
+    except QualityGateError as exc:
+        p.error(f"research quality gates failed; artifact export refused: {exc}")
     if not args.model.is_file() or not args.dataset.is_file() or not args.research_report.is_file():
         p.error("model, dataset and research report must exist")
     # WARNING: only load a model artifact you created and trust.
@@ -75,6 +82,7 @@ def main():
       "source_pipeline_steps":[name for name,_ in fitted.steps],
       "class_weight":model.class_weight,"random_state":model.random_state,
       "approval":"NOT_APPROVED_RESEARCH_SHADOW_ONLY",
+      "quality_gate_summary":quality_gate_summary,
     }
     args.output.parent.mkdir(parents=True,exist_ok=True)
     args.output.write_text(json.dumps(artifact,indent=2,allow_nan=False)+"\n",encoding="utf-8")

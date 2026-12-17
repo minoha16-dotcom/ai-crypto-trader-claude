@@ -23,6 +23,8 @@ def valid_artifact():
         "training_cutoff_utc": "2026-05-01T00:00:00Z",
         "dataset_sha256": "a" * 64,
         "research_report_sha256": "b" * 64,
+        "approval": "NOT_APPROVED_RESEARCH_SHADOW_ONLY",
+        "quality_gate_summary": {"status": "PASSED", "walk_forward_folds": 3, "minimum_group_examples": 200, "top_tercile_vs_all_oos_uplift_r": 0.01, "selected_net_expectancy_r": 0.02, "uplift_ci_95_lower_r": 0.001, "double_costs_pass": True, "funding_provenance_verified": True, "holdout_excluded": True},
         "standard_scaler": {"mean": [0.0] * 14, "scale": [1.0] * 14},
         "logistic_regression": {"coef": [0.0] * 14, "intercept": 0.0},
     }
@@ -77,6 +79,24 @@ def test_artifact_loader_requires_shadow_status_and_exact_schema(tmp_path):
     path.write_text(json.dumps(artifact), encoding="utf-8")
     with pytest.raises(ShadowModelError, match="feature order"):
         load_artifact(path)
+
+def test_artifact_loader_rejects_legacy_artifact_without_quality_gate_summary(tmp_path):
+    artifact = valid_artifact()
+    artifact.pop("quality_gate_summary")
+    path = tmp_path / "legacy-model.json"
+    path.write_text(json.dumps(artifact), encoding="utf-8")
+    with pytest.raises(ShadowModelError, match="quality_gate_summary"):
+        load_artifact(path)
+
+
+def test_artifact_loader_rejects_failed_quality_gate_summary(tmp_path):
+    artifact = valid_artifact()
+    artifact["quality_gate_summary"]["uplift_ci_95_lower_r"] = -0.01
+    path = tmp_path / "failed-gate-model.json"
+    path.write_text(json.dumps(artifact), encoding="utf-8")
+    with pytest.raises(ShadowModelError, match="uplift_ci_95_lower_r"):
+        load_artifact(path)
+
 
 def test_logistic_probability_with_zero_parameters_is_half():
     assert predict_probability(valid_artifact(), {name: 1.0 for name in FEATURE_NAMES}) == pytest.approx(0.5)
