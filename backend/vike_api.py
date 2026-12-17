@@ -611,7 +611,7 @@ async def _run_cycle(cycle_id):
                 ):
                     retry_stage = "opportunity_shadow"
                 elif (
-                    counts.get("paper_simulations", 0) == 0
+                    counts.get("unaccounted_pending_opportunities", 0) > 0
                     or counts.get("invalid_simulations", 0) > 0
                     or counts.get("orphan_simulations", 0) > 0
                     or counts.get("invalid_v3_simulations", 0) > 0
