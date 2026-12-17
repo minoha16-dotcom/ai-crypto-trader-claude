@@ -79,7 +79,7 @@ def evaluate_group(rows,symbol,side):
         x_test=np.asarray([[r["features"][k] for k in FEATURE_NAMES] for r in test]); y_test=np.asarray([r["label"] for r in test]); net=np.asarray([r["net_r"] for r in test])
         model=make_pipeline(StandardScaler(),LogisticRegression(C=0.001,max_iter=2000,class_weight=None,random_state=17)); model.fit(x_train,y_train)
         probs=model.predict_proba(x_test)[:,1]; selected_idx=set(np.argsort(probs)[-max(1,int(math.ceil(len(probs)/3))):].tolist())
-        all_mean=float(np.mean(net)); selected_mean=float(np.mean(net[selected])); uplift=selected_mean-all_mean; uplifts.append(uplift)
+        all_mean=float(np.mean(net)); selected_mean=float(np.mean(net[list(selected_idx)])); uplift=selected_mean-all_mean; uplifts.append(uplift)
         oos_events=[{"event_key":r["symbol"]+"|"+r["side"]+"|"+str(r["signal_time_ms"]),
           "symbol":r["symbol"],"side":r["side"],"signal_time_ms":r["signal_time_ms"],
           "net_r":float(r["net_r"]),"selected":i in selected_idx} for i,r in enumerate(test)]
@@ -98,7 +98,7 @@ def evaluate_group(rows,symbol,side):
       "positive_top_tercile_uplift_every_fold":True,"positive_bootstrap_lower_bound":True,"production_or_trade_authority":False},
       "artifact_created":False,"shadow_only":True}
 
-def evaluate(rows, integrity):
+def evaluate(rows, integrity=None):
     grouped=defaultdict(list)
     for row in rows: grouped[(row["symbol"],row["side"])].append(row)
     groups=[evaluate_group(items,symbol,side) for (symbol,side),items in sorted(grouped.items())]
