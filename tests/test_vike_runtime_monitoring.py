@@ -21,7 +21,7 @@ def _setup_monitor_db(monkeypatch, tmp_path):
         )""")
 
 
-def _insert_cycle(cycle_id, status, created_at_ms, *, stages=None, results=None):
+def _insert_cycle(cycle_id, status, created_at_ms, *, stages=None, results=None, error_type=None):
     with database.connect() as db:
         db.execute(
             """INSERT INTO vike_research_cycles
@@ -33,7 +33,7 @@ def _insert_cycle(cycle_id, status, created_at_ms, *, stages=None, results=None)
                 cycle_id, "request-" + cycle_id, status, "complete",
                 "bybit_linear", "BYBIT_LINEAR_PERPETUAL",
                 json.dumps(stages or {}), json.dumps(results or {}),
-                None, created_at_ms, created_at_ms, created_at_ms, created_at_ms,
+                error_type, created_at_ms, created_at_ms, created_at_ms, created_at_ms,
             ),
         )
 
@@ -89,6 +89,60 @@ def test_clean_no_signal_cycle_is_not_a_failure_and_fresh_market_is_healthy(
     assert report["market_data"]["symbols_fresh"] == 8
     assert report["alerts"] == []
     assert report["status"] == "HEALTHY"
+
+
+def test_waiting_for_forward_maturity_is_not_counted_as_cycle_failure(monkeypatch, tmp_path):
+    _setup_monitor_db(monkeypatch, tmp_path)
+    now_ms = int(time.time() * 1000)
+    acceptance_blockers = sorted(vike_api.MATURITY_ACCEPTANCE_BLOCKERS)
+    _insert_cycle(
+        "waiting-maturity", "RETRYABLE", now_ms,
+        error_type="AcceptanceRejected",
+        stages={"simulation": {"status": "COMPLETED"}},
+        results={
+            "simulation": {"pending_maturity": 1},
+            "acceptance": {
+                "blockers": acceptance_blockers,
+                "counts": {
+                    "opportunities": 1, "v3_simulations": 0, "v3_matured_labels": 0,
+                },
+            },
+        },
+    )
+    _insert_fresh_market(now_ms)
+
+    report = vike_api.monitoring()
+
+    assert report["cycle_monitor"]["latest_outcome"] == "WAITING_FOR_MATURITY"
+    assert report["cycle_monitor"]["maturity_waiting"] is True
+    assert report["cycle_monitor"]["pending_maturity"] == 1
+    assert report["cycle_monitor"]["failure_streak"] == 0
+    assert all(item["code"] != "TWO_CONSECUTIVE_CYCLE_FAILURES" for item in report["alerts"])
+
+
+def test_unrelated_acceptance_blocker_remains_a_cycle_failure(monkeypatch, tmp_path):
+    _setup_monitor_db(monkeypatch, tmp_path)
+    now_ms = int(time.time() * 1000)
+    _insert_cycle(
+        "not-maturity-only", "RETRYABLE", now_ms,
+        error_type="AcceptanceRejected",
+        results={
+            "simulation": {"pending_maturity": 1},
+            "acceptance": {
+                "blockers": sorted(vike_api.MATURITY_ACCEPTANCE_BLOCKERS | {"holdout_forward_guard"}),
+                "counts": {
+                    "opportunities": 1, "v3_simulations": 0, "v3_matured_labels": 0,
+                },
+            },
+        },
+    )
+    _insert_fresh_market(now_ms)
+
+    report = vike_api.monitoring()
+
+    assert report["cycle_monitor"]["latest_outcome"] == "FAILED"
+    assert report["cycle_monitor"]["maturity_waiting"] is False
+    assert report["cycle_monitor"]["failure_streak"] == 1
 
 
 def test_one_retryable_cycle_does_not_trigger_two_failure_alert(monkeypatch, tmp_path):
