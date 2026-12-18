@@ -67,6 +67,40 @@ def _is_clean_no_signal(acceptance, opportunity_result, stages):
     )
 
 
+MATURITY_ACCEPTANCE_BLOCKERS = frozenset({
+    "v3_simulations_present",
+    "v3_simulation_accounting_valid",
+    "v3_matured_label_accounting_valid",
+})
+
+
+def _is_waiting_for_maturity(cycle):
+    """Distinguish expected forward label maturity from an execution failure."""
+    if not isinstance(cycle, dict):
+        return False
+    if cycle.get("status") != "RETRYABLE" or cycle.get("error_type") != "AcceptanceRejected":
+        return False
+    results = cycle.get("results") or {}
+    acceptance = results.get("acceptance") or {}
+    simulation = results.get("simulation") or {}
+    counts = acceptance.get("counts") or {}
+    blockers = set(acceptance.get("blockers") or [])
+    try:
+        pending_maturity = int(simulation.get("pending_maturity") or 0)
+        opportunities = int(counts.get("opportunities") or 0)
+        v3_simulations = int(counts.get("v3_simulations") or 0)
+        v3_labels = int(counts.get("v3_matured_labels") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return (
+        pending_maturity > 0
+        and opportunities > 0
+        and v3_simulations == 0
+        and v3_labels == 0
+        and blockers == MATURITY_ACCEPTANCE_BLOCKERS
+    )
+
+
 class MarketDataCoverageError(RuntimeError):
     def __init__(self, report):
         self.report = report
@@ -841,6 +875,10 @@ def monitoring():
     ]
     failure_streak = 0
     for item in terminal_cycles:
+        if _is_waiting_for_maturity(item):
+            # A valid forward event is still inside its 48-bar contract.
+            # This is a non-failure state and resets the consecutive-failure streak.
+            break
         if item["status"] == "RETRYABLE":
             failure_streak += 1
         else:
@@ -849,17 +887,25 @@ def monitoring():
     latest = cycles[0] if cycles else None
     latest_attempt_failures = 0
     latest_outcome = None
+    latest_waiting_for_maturity = _is_waiting_for_maturity(latest)
+    pending_maturity = 0
     if latest:
         results = latest["results"]
-        latest_attempt_failures = int(
-            (results.get("_monitoring") or {}).get("consecutive_failures", 0)
-        )
-        latest_outcome = (
-            "FAILED" if latest["status"] == "RETRYABLE"
-            else results.get("cycle_outcome")
-            or (results.get("acceptance") or {}).get("verdict")
-        )
-    if latest and latest["status"] != "COMPLETED":
+        if latest_waiting_for_maturity:
+            pending_maturity = int(
+                (results.get("simulation") or {}).get("pending_maturity") or 0
+            )
+            latest_outcome = "WAITING_FOR_MATURITY"
+        else:
+            latest_attempt_failures = int(
+                (results.get("_monitoring") or {}).get("consecutive_failures", 0)
+            )
+            latest_outcome = (
+                "FAILED" if latest["status"] == "RETRYABLE"
+                else results.get("cycle_outcome")
+                or (results.get("acceptance") or {}).get("verdict")
+            )
+    if latest and latest["status"] != "COMPLETED" and not latest_waiting_for_maturity:
         failure_streak = max(failure_streak, latest_attempt_failures)
 
     last_collection_ms = None
@@ -921,6 +967,8 @@ def monitoring():
             "latest_stage": latest["current_stage"] if latest else None,
             "latest_outcome": latest_outcome,
             "latest_error_type": latest["error_type"] if latest else None,
+            "maturity_waiting": latest_waiting_for_maturity,
+            "pending_maturity": pending_maturity,
             "failure_streak": failure_streak,
             "alert_threshold": 2,
             "last_successful_collection_ms": last_collection_ms,
