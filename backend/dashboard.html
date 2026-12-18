@@ -399,13 +399,17 @@ async function refreshSystemStatus(){
    setSystemCard('market',fresh?'good':'bad',fresh?'FRESH':'STALE',marketDetail);
    const failureStreak=Number(cycle.failure_streak||0);
    const cycleStatus=String(cycle.latest_status||'NO_CYCLE').toUpperCase();
-   const cycleAlert=failureStreak>=2;
-   const cycleValue=cycleAlert?'ALERT':cycleStatus;
+   const waitingForMaturity=cycle.maturity_waiting===true||cycle.latest_outcome==='WAITING_FOR_MATURITY';
+   const pendingMaturity=Number(cycle.pending_maturity||0);
+   const cycleAlert=!waitingForMaturity&&failureStreak>=2;
+   const cycleValue=cycleAlert?'ALERT':(waitingForMaturity?'WAITING':cycleStatus);
    const lastCollection=statusTimestamp(cycle.last_successful_collection_ms);
    const collectionDetail=lastCollection>0?' · last collection '+new Date(lastCollection).toLocaleTimeString():' · no successful collection yet';
-   const cycleDetail='Stage '+(cycle.latest_stage||'—')+' · failures '+failureStreak+
-    ' · outcome '+(cycle.latest_outcome||'—')+collectionDetail;
-   setSystemCard('research',cycleAlert?'bad':(cycleStatus==='RETRYABLE'?'warn':'good'),cycleValue,cycleDetail);
+   const cycleDetail=waitingForMaturity
+    ?pendingMaturity+' forward simulation'+(pendingMaturity===1?'':'s')+' waiting for 48-bar maturity and label · acceptance gates remain active'+collectionDetail
+    :'Stage '+(cycle.latest_stage||'—')+' · failures '+failureStreak+
+     ' · outcome '+(cycle.latest_outcome||'—')+collectionDetail;
+   setSystemCard('research',cycleAlert?'bad':(waitingForMaturity||cycleStatus==='RETRYABLE'?'warn':'good'),cycleValue,cycleDetail);
    const alertBox=$('runtime-monitor-alert');
    const activeAlerts=monitor.alerts||[];
    alertBox.hidden=activeAlerts.length===0;
@@ -426,11 +430,13 @@ async function refreshSystemStatus(){
   }),
   statusApi('/api/ml-shadow/status').then(model=>{
    model=model||{};
-   const value=model.inference_state|| (model.enabled?'SHADOW':'DISABLED');
+   const artifactRejected=model.artifact_valid===false||model.artifact_state==='ARTIFACT_INVALID';
+   const value=artifactRejected?'BLOCKED':(model.inference_state|| (model.enabled?'SHADOW':'DISABLED'));
    const state=value==='READY'?'good':'warn';
    const scope=model.requested_market_scope||'current market';
    const artifactScope=model.artifact_market_scope||'none';
-   const detail=(model.reason||'No diagnostic detail')+' · requested '+scope+' · artifact '+artifactScope+' · '+(model.scope_compatibility||'scope unchecked')+' · trade decisions unchanged';
+   const artifactDetail=artifactRejected?' · artifact rejected: '+(model.artifact_error||'quality gate failed'):'';
+   const detail=(model.reason||'No diagnostic detail')+artifactDetail+' · requested '+scope+' · artifact '+artifactScope+' · '+(model.scope_compatibility||'scope unchecked')+' · model remains disabled; trade decisions unchanged';
    setSystemCard('model',state,value,detail);
   }).catch(error=>{
    setSystemCard('model','bad','UNAVAILABLE',
