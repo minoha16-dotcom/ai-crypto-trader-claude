@@ -189,8 +189,22 @@ def _record_auth_failure(client_ip: str, now: float) -> int:
 
 @app.middleware("http")
 async def dashboard_auth_and_security_headers(request: Request, call_next):
-    # Render health checks stay public; every dashboard/API route requires Basic Auth.
-    if request.url.path not in ("/api/health", "/api/ready"):
+    # Health checks stay public. The external scheduler may use a separate,
+    # narrowly scoped token for only the durable Vike cycle-start POST.
+    cron_token = os.getenv("VIKE_CRON_TRIGGER_TOKEN", "")
+    is_cron_trigger = (
+        request.method == "POST"
+        and request.url.path == "/api/vike/research/cycle"
+        and bool(cron_token)
+    )
+    cron_header = request.headers.get("x-vike-cron-token", "")
+    cron_token_valid = (
+        is_cron_trigger
+        and bool(cron_header)
+        and hmac.compare_digest(cron_header.encode("utf-8"), cron_token.encode("utf-8"))
+    )
+
+    if request.url.path not in ("/api/health", "/api/ready") and not cron_token_valid:
         username, password = _dashboard_credentials()
         if not username or not password:
             return JSONResponse(
