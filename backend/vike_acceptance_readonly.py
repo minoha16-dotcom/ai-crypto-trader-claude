@@ -231,10 +231,14 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
     shadow_lifecycle_mismatches = []
     managed_shadow_keys = set()
     for shadow in shadows:
-        try:
-            payload = json.loads(shadow.get("payload") or "{}")
-        except (TypeError, json.JSONDecodeError):
-            payload = {}
+        raw_payload = shadow.get("payload")
+        if isinstance(raw_payload, dict):
+            payload = raw_payload
+        else:
+            try:
+                payload = json.loads(raw_payload or "{}")
+            except (TypeError, json.JSONDecodeError):
+                payload = {}
         if payload.get("outcome_lifecycle_version") != 1:
             continue
         key = shadow["event_key"]
