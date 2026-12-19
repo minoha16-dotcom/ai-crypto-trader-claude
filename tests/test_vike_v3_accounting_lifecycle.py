@@ -262,3 +262,11 @@ def test_mature_labels_rolls_back_label_when_shadow_update_races(monkeypatch):
     assert len(rollback_errors) == 1
     assert any(sql.startswith("insert into vike_matured_labels") for sql, _ in statements)
     assert any(sql.startswith("update vike_shadow_observations") for sql, _ in statements)
+
+
+def test_acceptance_rejects_unsupported_v3_label_contract_version(monkeypatch):
+    _, _, label, _ = _acceptance_fixture()
+    label["label_contract_version"] = 2
+    result = _run_acceptance(monkeypatch, label=label)
+    assert result["verdict"] == "REJECTED"
+    assert not result["checks"]["v3_label_contract_version_supported"]
