@@ -26,6 +26,9 @@ REQUIRED_COLUMNS = {
         "event_key", "exit_reason", "gross_r", "fees_r", "slippage_r",
         "funding_r", "net_r", "training_eligible", "exit_bar", "label_contract_version",
     },
+    "vike_shadow_observations": {
+        "event_key", "outcome_status", "payload",
+    },
 }
 
 
