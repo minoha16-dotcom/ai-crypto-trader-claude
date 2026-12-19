@@ -507,7 +507,7 @@ def simulate_pending_events(limit=100):
             "(SELECT 1 FROM vike_paper_simulations s WHERE s.event_key=e.event_key) "
             "ORDER BY signal_time_ms LIMIT ?", (max(1, min(int(limit), 1000)),)
         ).fetchall()
-    completed = pending = 0
+    completed = pending = funding_blocked = 0
     for raw in events:
         e = dict(raw)
         entry_ts = int(e["signal_time_ms"])
