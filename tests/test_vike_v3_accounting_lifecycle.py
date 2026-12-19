@@ -1,12 +1,20 @@
 import json
 from contextlib import contextmanager
 
+import pytest
+
 from backend import vike_research as research
 from backend import vike_acceptance_readonly as audit
 from backend.vike_research import LIVE_RESEARCH_START_MS
 
 
-def test_mature_labels_persists_v3_exit_bar_and_matures_shadow_atomically(monkeypatch):
+@pytest.mark.parametrize(
+    ("shadow_payload", "expect_shadow_update"),
+    [(json.dumps({"outcome_lifecycle_version": 1}), True), ("{}", False)],
+)
+def test_mature_labels_persists_v3_exit_bar_and_only_updates_managed_shadow(
+    monkeypatch, shadow_payload, expect_shadow_update,
+):
     event_key = "v3|binance_usdm|BINANCE_USDM_PERPETUAL|BTCUSDT|LONG|15m|1793491200000"
     now = 1_800_000_000_000
     row = {
@@ -42,7 +50,7 @@ def test_mature_labels_persists_v3_exit_bar_and_matures_shadow_atomically(monkey
                 assert 9 in params
                 return Cursor()
             if normalized.startswith("select outcome_status,payload from vike_shadow_observations"):
-                return Cursor({"outcome_status": "PENDING", "payload": json.dumps({"outcome_lifecycle_version": 1})})
+                return Cursor({"outcome_status": "PENDING", "payload": shadow_payload})
             if normalized.startswith("update vike_shadow_observations"):
                 assert "outcome_status" in normalized
                 assert params[0] == "MATURED"
@@ -62,8 +70,10 @@ def test_mature_labels_persists_v3_exit_bar_and_matures_shadow_atomically(monkey
 
     assert result["labels_created"] == 1
     insert_index = next(i for i, (sql, _) in enumerate(statements) if sql.startswith("insert into vike_matured_labels"))
-    update_index = next(i for i, (sql, _) in enumerate(statements) if sql.startswith("update vike_shadow_observations"))
-    assert insert_index < update_index
+    update_indices = [i for i, (sql, _) in enumerate(statements) if sql.startswith("update vike_shadow_observations")]
+    assert bool(update_indices) is expect_shadow_update
+    if expect_shadow_update:
+        assert insert_index < update_indices[0]
 
 
 def _acceptance_fixture():
