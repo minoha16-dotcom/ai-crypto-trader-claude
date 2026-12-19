@@ -184,6 +184,7 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
             if int(row.get("label", -1)) != int(float(row["net_r"]) > 0):
                 label_result_mismatches.append(row["event_key"])
             raw_label_contract_version = row.get("label_contract_version")
+            label_contract_version = None
             if raw_label_contract_version is not None:
                 try:
                     label_contract_version = int(raw_label_contract_version)
@@ -191,7 +192,7 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
                     label_contract_version = -1
                 if label_contract_version != 1:
                     label_contract_version_mismatches.append(row["event_key"])
-            if raw_label_contract_version == 1:
+            if label_contract_version == 1:
                 try:
                     label_exit_bar = int(row["exit_bar"])
                     simulation_exit_bar = int(sim["exit_bar"])
