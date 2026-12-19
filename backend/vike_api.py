@@ -662,12 +662,14 @@ async def _run_cycle(cycle_id):
                     or counts.get("closed_v3_simulations_missing_v3_label", 0) > 0
                     or counts.get("v3_label_formula_mismatches", 0) > 0
                     or counts.get("v3_label_exit_bar_mismatches", 0) > 0
+                    or counts.get("v3_label_contract_version_mismatches", 0) > 0
                     or counts.get("v3_label_result_mismatches", 0) > 0
                     or counts.get("v3_labels_not_linked_to_closed_simulations", 0) > 0
                     or counts.get("shadow_outcome_lifecycle_mismatches", 0) > 0
                     or "v3_matured_label_accounting_valid" in blockers
                     or "shadow_outcome_lifecycle_consistent" in blockers
                     or "v3_label_exit_bar_consistent" in blockers
+                    or "v3_label_contract_version_supported" in blockers
                     or "v3_label_result_consistent" in blockers
                     or "v3_labels_linked_to_closed_simulations" in blockers
                     or "matured_labels_consistent_and_ineligible" in blockers
