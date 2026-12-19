@@ -8,6 +8,7 @@ from scripts import vike_offline_historical_dataset as builder
 def _event(side="LONG", verified="true"):
     signal = 1_700_000_000_000
     return {
+        "event_key": "binance|BTCUSDT|15m|1700000000000|LONG",
         "source_exchange": "binance_usdm",
         "market_scope": "BINANCE_USDM_PERPETUAL",
         "symbol": "BTCUSDT", "side": side,
@@ -119,3 +120,30 @@ def test_builder_rejects_label_maturing_inside_locked_holdout():
         })
     with pytest.raises(ValueError, match="LABEL_MATURITY_AT_OR_AFTER_LOCKED_CUTOFF"):
         builder.build_event_label(event, bars, [], fee_rate=0, slippage_rate=0)
+
+
+def test_funding_at_or_before_entry_is_rejected():
+    event = _event()
+    funding = [{
+        "funding_time_ms": event["signal_time_ms"],
+        "funding_rate": 0.001, "mark_price": 100.0,
+    }]
+    with pytest.raises(ValueError, match="FUNDING_BEFORE_OR_AT_ENTRY"):
+        builder.build_event_label(
+            event, [_bar(0, low=98.0)], funding,
+            fee_rate=0.0, slippage_rate=0.0,
+        )
+
+
+def test_event_key_is_required_and_preserved_in_label():
+    event = _event()
+    bars = [_bar(i) for i in range(48)]
+    result = builder.build_event_label(
+        event, bars, [], fee_rate=0.0, slippage_rate=0.0,
+    )
+    assert result["event_key"] == event["event_key"]
+    event.pop("event_key")
+    with pytest.raises(ValueError, match="EVENT_KEY_MISSING"):
+        builder.build_event_label(
+            event, bars, [], fee_rate=0.0, slippage_rate=0.0,
+        )
