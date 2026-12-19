@@ -67,8 +67,8 @@ def ensure_research_schema():
             fees_r DOUBLE PRECISION NOT NULL, funding_r DOUBLE PRECISION NOT NULL,
             net_r DOUBLE PRECISION NOT NULL, slippage_r DOUBLE PRECISION NOT NULL DEFAULT 0,
             label INTEGER NOT NULL,
-            exit_reason TEXT NOT NULL, matured_at_ms BIGINT NOT NULL,
-            training_eligible INTEGER NOT NULL DEFAULT 0
+            exit_reason TEXT NOT NULL, exit_bar INTEGER, label_contract_version INTEGER,
+            matured_at_ms BIGINT NOT NULL, training_eligible INTEGER NOT NULL DEFAULT 0
         )""")
         db.execute(f"""CREATE TABLE IF NOT EXISTS vike_paper_positions (
             event_key TEXT PRIMARY KEY REFERENCES vike_opportunity_events(event_key), source_exchange TEXT NOT NULL,
@@ -101,6 +101,8 @@ def ensure_research_schema():
             db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS exit_reference_price DOUBLE PRECISION")
             db.execute("ALTER TABLE vike_paper_simulations ADD COLUMN IF NOT EXISTS slippage_r DOUBLE PRECISION")
             db.execute("ALTER TABLE vike_matured_labels ADD COLUMN IF NOT EXISTS slippage_r DOUBLE PRECISION NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE vike_matured_labels ADD COLUMN IF NOT EXISTS exit_bar INTEGER")
+            db.execute("ALTER TABLE vike_matured_labels ADD COLUMN IF NOT EXISTS label_contract_version INTEGER")
             db.execute("ALTER TABLE vike_matured_labels ADD COLUMN IF NOT EXISTS source_exchange TEXT NOT NULL DEFAULT 'binance_usdm'")
             db.execute("ALTER TABLE vike_matured_labels ADD COLUMN IF NOT EXISTS market_scope TEXT NOT NULL DEFAULT 'BINANCE_USDM_PERPETUAL'")
             db.execute("ALTER TABLE vike_opportunity_events ADD COLUMN IF NOT EXISTS feature_available_time_ms BIGINT")
@@ -122,6 +124,10 @@ def ensure_research_schema():
             label_columns = {row["name"] for row in db.execute("PRAGMA table_info(vike_matured_labels)").fetchall()}
             if "slippage_r" not in label_columns:
                 db.execute("ALTER TABLE vike_matured_labels ADD COLUMN slippage_r DOUBLE PRECISION NOT NULL DEFAULT 0")
+            if "exit_bar" not in label_columns:
+                db.execute("ALTER TABLE vike_matured_labels ADD COLUMN exit_bar INTEGER")
+            if "label_contract_version" not in label_columns:
+                db.execute("ALTER TABLE vike_matured_labels ADD COLUMN label_contract_version INTEGER")
             event_columns = {row["name"] for row in db.execute("PRAGMA table_info(vike_opportunity_events)").fetchall()}
             for column in ("feature_available_time_ms", "htf_1h_close_time_ms", "htf_4h_close_time_ms"):
                 if column not in event_columns:
@@ -257,6 +263,7 @@ def persist_candidates(candidates):
             "shadow_status": shadow_status,
             "observation_status": "OBSERVED",
             "outcome_status": "PENDING",
+            "outcome_lifecycle_version": 1,
             "diagnostic_only": True,
             "trade_decision_changed": False,
         })
@@ -628,13 +635,24 @@ def mature_labels(limit=500):
             cur = db.execute(
                 """INSERT INTO vike_matured_labels
                 (event_key,source_exchange,market_scope,symbol,side,signal_time_ms,feature_json,gross_r,fees_r,funding_r,
-                 net_r,slippage_r,label,exit_reason,matured_at_ms,training_eligible)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
+                 net_r,slippage_r,label,exit_reason,exit_bar,label_contract_version,matured_at_ms,training_eligible)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
                 (r["event_key"],r["source_exchange"],r["market_scope"],r["symbol"],r["side"],r["signal_time_ms"],r["feature_json"],
                  r["gross_r"],r["fees_r"],r["funding_r"],r["net_r"],r["slippage_r"],
-                 int(float(r["net_r"]) > 0),r["exit_reason"],now,eligible),
+                 int(float(r["net_r"]) > 0),r["exit_reason"],int(r["exit_bar"]),1,now,eligible),
             )
-            created += max(0, cur.rowcount)
+            inserted = max(0, cur.rowcount)
+            created += inserted
+            if inserted:
+                shadow_update = db.execute(
+                    "UPDATE vike_shadow_observations SET outcome_status='MATURED' "
+                    "WHERE event_key=? AND outcome_status='PENDING'",
+                    (r["event_key"],),
+                )
+                if shadow_update.rowcount != 1:
+                    raise RuntimeError(
+                        "Vike label persistence blocked: versioned Shadow outcome was not pending."
+                    )
     return {"labels_created": created, "training_eligible": 0}
 
 
