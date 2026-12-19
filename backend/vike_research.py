@@ -657,6 +657,7 @@ def mature_labels(limit=500):
                 ).fetchone()
                 if shadow is None:
                     raise RuntimeError("Vike label persistence blocked: linked Shadow observation is missing.")
+                shadow = dict(shadow)
                 try:
                     shadow_payload = json.loads(shadow.get("payload") or "{}")
                 except (TypeError, json.JSONDecodeError):
