@@ -203,3 +203,62 @@ def test_acceptance_ignores_legacy_shadow_lifecycle_and_legacy_exit_bar(monkeypa
     result = _run_acceptance(monkeypatch, label=label, shadow=shadow)
     assert result["checks"]["shadow_outcome_lifecycle_consistent"]
     assert result["checks"]["v3_label_exit_bar_consistent"]
+
+
+def test_mature_labels_rolls_back_label_when_shadow_update_races(monkeypatch):
+    event_key = "v3|binance_usdm|BINANCE_USDM_PERPETUAL|ETHUSDT|SHORT|15m|1793491200000"
+    now = 1_800_000_000_000
+    row = {
+        "event_key": event_key, "source_exchange": "binance_usdm",
+        "market_scope": "BINANCE_USDM_PERPETUAL", "symbol": "ETHUSDT",
+        "side": "SHORT", "signal_time_ms": LIVE_RESEARCH_START_MS,
+        "feature_json": "{}", "gross_r": -1.0, "fees_r": 0.1,
+        "funding_r": 0.0, "slippage_r": 0.05, "net_r": -1.15,
+        "exit_reason": "STOP", "exit_time_ms": now, "bars_held": 9,
+        "exit_bar": 9,
+        "assumptions_json": json.dumps({"simulation_contract_version": 3}),
+    }
+    statements = []
+    rollback_errors = []
+
+    class Cursor:
+        def __init__(self, row=None, rowcount=1):
+            self.row = row
+            self.rowcount = rowcount
+        def fetchall(self):
+            return [row]
+        def fetchone(self):
+            return self.row
+
+    class DB:
+        def execute(self, sql, params=()):
+            normalized = " ".join(sql.lower().split())
+            statements.append((normalized, params))
+            if normalized.startswith("select e.*,s.gross_r"):
+                return Cursor()
+            if normalized.startswith("insert into vike_matured_labels"):
+                return Cursor(rowcount=1)
+            if normalized.startswith("select outcome_status,payload from vike_shadow_observations"):
+                return Cursor({"outcome_status": "PENDING", "payload": {"outcome_lifecycle_version": 1}})
+            if normalized.startswith("update vike_shadow_observations"):
+                return Cursor(rowcount=0)
+            raise AssertionError(f"Unexpected SQL: {normalized}")
+
+    @contextmanager
+    def fake_connect():
+        try:
+            yield DB()
+        except Exception as exc:
+            rollback_errors.append(exc)
+            raise
+
+    monkeypatch.setattr(research, "ensure_research_schema", lambda: None)
+    monkeypatch.setattr(research, "connect", fake_connect)
+    monkeypatch.setattr(research.time, "time", lambda: now / 1000)
+
+    with pytest.raises(RuntimeError, match="versioned Shadow outcome update failed"):
+        research.mature_labels()
+
+    assert len(rollback_errors) == 1
+    assert any(sql.startswith("insert into vike_matured_labels") for sql, _ in statements)
+    assert any(sql.startswith("update vike_shadow_observations") for sql, _ in statements)
