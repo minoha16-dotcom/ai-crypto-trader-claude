@@ -25,6 +25,7 @@ def test_mature_labels_persists_v3_exit_bar_and_only_updates_managed_shadow(
         "funding_r": 0.0, "slippage_r": 0.05, "net_r": -1.15,
         "exit_reason": "STOP", "exit_time_ms": now, "bars_held": 9,
         "exit_bar": 9,
+        "assumptions_json": json.dumps({"simulation_contract_version": 3}),
     }
     statements = []
 
@@ -48,6 +49,7 @@ def test_mature_labels_persists_v3_exit_bar_and_only_updates_managed_shadow(
                 assert "label_contract_version" in normalized
                 assert params[0] == event_key
                 assert 9 in params
+                assert 1 in params
                 return Cursor()
             if normalized.startswith("select outcome_status,payload from vike_shadow_observations"):
                 return Cursor({"outcome_status": "PENDING", "payload": shadow_payload})
