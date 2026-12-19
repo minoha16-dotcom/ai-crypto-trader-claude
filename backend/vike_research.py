@@ -617,7 +617,7 @@ def mature_labels(limit=500):
     now = int(time.time() * 1000)
     with connect() as db:
         rows = db.execute(
-            """SELECT e.*,s.gross_r,s.fees_r,s.funding_r,COALESCE(s.slippage_r,0) AS slippage_r,s.net_r,s.exit_reason,s.exit_time_ms,s.bars_held,s.exit_bar
+            """SELECT e.*,s.gross_r,s.fees_r,s.funding_r,COALESCE(s.slippage_r,0) AS slippage_r,s.net_r,s.exit_reason,s.exit_time_ms,s.bars_held,s.exit_bar,s.assumptions_json
             FROM vike_opportunity_events e JOIN vike_paper_simulations s USING(event_key)
             WHERE s.status='CLOSED' AND s.exit_time_ms<=?
             AND NOT EXISTS (SELECT 1 FROM vike_matured_labels l WHERE l.event_key=e.event_key)
@@ -631,6 +631,13 @@ def mature_labels(limit=500):
             continue
         # Strict eligibility is restricted to pre-holdout development timestamps.
         eligible = int(int(r["signal_time_ms"]) < LOCKED_START_MS)
+        try:
+            simulation_contract_version = json.loads(r.get("assumptions_json") or "{}").get(
+                "simulation_contract_version"
+            )
+        except (TypeError, json.JSONDecodeError):
+            simulation_contract_version = None
+        label_contract_version = 1 if simulation_contract_version == SIMULATION_CONTRACT_VERSION else None
         with connect() as db:
             cur = db.execute(
                 """INSERT INTO vike_matured_labels
@@ -639,20 +646,35 @@ def mature_labels(limit=500):
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING""",
                 (r["event_key"],r["source_exchange"],r["market_scope"],r["symbol"],r["side"],r["signal_time_ms"],r["feature_json"],
                  r["gross_r"],r["fees_r"],r["funding_r"],r["net_r"],r["slippage_r"],
-                 int(float(r["net_r"]) > 0),r["exit_reason"],int(r["exit_bar"]),1,now,eligible),
+                 int(float(r["net_r"]) > 0),r["exit_reason"],r.get("exit_bar"),label_contract_version,now,eligible),
             )
             inserted = max(0, cur.rowcount)
             created += inserted
             if inserted:
-                shadow_update = db.execute(
-                    "UPDATE vike_shadow_observations SET outcome_status='MATURED' "
-                    "WHERE event_key=? AND outcome_status='PENDING'",
+                shadow = db.execute(
+                    "SELECT outcome_status,payload FROM vike_shadow_observations WHERE event_key=?",
                     (r["event_key"],),
-                )
-                if shadow_update.rowcount != 1:
-                    raise RuntimeError(
-                        "Vike label persistence blocked: versioned Shadow outcome was not pending."
+                ).fetchone()
+                if shadow is None:
+                    raise RuntimeError("Vike label persistence blocked: linked Shadow observation is missing.")
+                try:
+                    shadow_payload = json.loads(shadow.get("payload") or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    shadow_payload = {}
+                if shadow_payload.get("outcome_lifecycle_version") == 1:
+                    if shadow.get("outcome_status") != "PENDING":
+                        raise RuntimeError(
+                            "Vike label persistence blocked: versioned Shadow outcome was not pending."
+                        )
+                    shadow_update = db.execute(
+                        "UPDATE vike_shadow_observations SET outcome_status='MATURED' "
+                        "WHERE event_key=? AND outcome_status='PENDING'",
+                        (r["event_key"],),
                     )
+                    if shadow_update.rowcount != 1:
+                        raise RuntimeError(
+                            "Vike label persistence blocked: versioned Shadow outcome update failed."
+                        )
     return {"labels_created": created, "training_eligible": 0}
 
 
