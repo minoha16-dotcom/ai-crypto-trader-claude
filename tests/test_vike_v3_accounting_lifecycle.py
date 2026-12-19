@@ -10,7 +10,11 @@ from backend.vike_research import LIVE_RESEARCH_START_MS
 
 @pytest.mark.parametrize(
     ("shadow_payload", "expect_shadow_update"),
-    [(json.dumps({"outcome_lifecycle_version": 1}), True), ("{}", False)],
+    [
+        (json.dumps({"outcome_lifecycle_version": 1}), True),
+        ({"outcome_lifecycle_version": 1}, True),
+        ("{}", False),
+    ],
 )
 def test_mature_labels_persists_v3_exit_bar_and_only_updates_managed_shadow(
     monkeypatch, shadow_payload, expect_shadow_update,
