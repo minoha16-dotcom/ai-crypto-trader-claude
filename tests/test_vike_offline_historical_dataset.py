@@ -103,3 +103,19 @@ def test_builder_rejects_holdout_and_feature_time_leakage():
     event["feature_available_time_ms"] += 1
     with pytest.raises(ValueError, match="FEATURE_TIME_LEAKAGE"):
         builder.build_event_label(event, [_bar(i) for i in range(48)], [], fee_rate=0, slippage_rate=0)
+
+
+
+def test_builder_rejects_label_maturing_inside_locked_holdout():
+    event = _event()
+    event["signal_time_ms"] = research.LOCKED_START_MS - 6 * 60 * 60 * 1000
+    event["feature_available_time_ms"] = event["signal_time_ms"]
+    bars = []
+    for i in range(48):
+        start = event["signal_time_ms"] + 1 + i * research.BAR_MS
+        bars.append({
+            "open_time_ms": start, "close_time_ms": start + research.BAR_MS - 1,
+            "open": 100.0, "high": 100.5, "low": 99.5, "close": 100.0,
+        })
+    with pytest.raises(ValueError, match="LABEL_MATURITY_AT_OR_AFTER_LOCKED_CUTOFF"):
+        builder.build_event_label(event, bars, [], fee_rate=0, slippage_rate=0)
