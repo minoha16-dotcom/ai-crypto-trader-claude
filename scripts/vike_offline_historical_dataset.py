@@ -101,12 +101,23 @@ def build_event_label(event, candles, funding_rows, *, fee_rate, slippage_rate):
     )
     if outcome["state"] != "CLOSED":
         raise ValueError("SIMULATION_" + str(outcome.get("reason", "NOT_MATURED")))
+    exit_time_ms = int(outcome["exit_time_ms"])
+    # A pre-cutoff signal is not eligible when its outcome matures in the
+    # locked holdout. The holdout is never read or used to build a label.
+    if exit_time_ms >= LOCKED_START_MS:
+        raise ValueError("LABEL_MATURITY_AT_OR_AFTER_LOCKED_CUTOFF")
     exit_price = float(outcome["exit_price"])
     entry_fill = _adverse_fill(entry, side, "ENTRY", float(slippage_rate))
     exit_fill = _adverse_fill(exit_price, side, "EXIT", float(slippage_rate))
     risk = abs(entry - stop)
+    # Funding observations strictly after the actual exit are irrelevant.
+    # Keep the existing signed funding quote and accounting formula unchanged.
+    eligible_funding_rows = [
+        row for row in funding_rows
+        if int(row["funding_time_ms"]) <= exit_time_ms
+    ]
     funding_quote = _funding_quote(
-        funding_rows, side=side, entry_fill=entry_fill,
+        eligible_funding_rows, side=side, entry_fill=entry_fill,
         coverage_verified=str(event.get("funding_coverage_verified", "")).lower() == "true",
     )
     components = _simulation_return_components(
@@ -121,7 +132,7 @@ def build_event_label(event, candles, funding_rows, *, fee_rate, slippage_rate):
         "source_exchange": SOURCE_EXCHANGE, "market_scope": MARKET_SCOPE,
         "symbol": str(event["symbol"]).upper(), "side": side,
         "signal_time_ms": signal, "feature_available_time_ms": available,
-        "matured_at_ms": int(outcome["exit_time_ms"]), "training_eligible": 1,
+        "matured_at_ms": exit_time_ms, "training_eligible": 1,
         "entry_price": entry, "stop_price": stop, "target_price": target,
         "exit_price": exit_price, "exit_reason": outcome["exit_reason"],
         "exit_bar": exit_bar, "bars_held": exit_bar,
