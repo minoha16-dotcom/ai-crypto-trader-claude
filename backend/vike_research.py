@@ -386,6 +386,26 @@ def _simulation_return_components(*, entry_price, exit_price, entry_fill, exit_f
             "funding_r": funding_r, "net_r": net_r}
 
 
+def _funding_quote_from_rows(funding_rows, *, side):
+    """Calculate signed funding quote without inventing missing mark prices."""
+    if side not in ("LONG", "SHORT"):
+        raise ValueError("funding side is invalid")
+    sign = 1.0 if side == "LONG" else -1.0
+    total = 0.0
+    for row in funding_rows:
+        try:
+            mark = float(row["mark_price"])
+            rate = float(row["funding_rate"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise ValueError("FUNDING_MARK_OR_RATE_MISSING")
+        if not math.isfinite(mark) or mark <= 0 or not math.isfinite(rate):
+            raise ValueError("FUNDING_MARK_OR_RATE_INVALID")
+        total += sign * rate * mark
+    if not math.isfinite(total):
+        raise ValueError("FUNDING_TOTAL_INVALID")
+    return total
+
+
 def _has_complete_horizon(bars, entry_time_ms, now_ms):
     """Require the exact next 48 contiguous, fully closed 15m bars after entry."""
     if len(bars) != HORIZON_BARS:
@@ -487,7 +507,7 @@ def simulate_pending_events(limit=100):
             "(SELECT 1 FROM vike_paper_simulations s WHERE s.event_key=e.event_key) "
             "ORDER BY signal_time_ms LIMIT ?", (max(1, min(int(limit), 1000)),)
         ).fetchall()
-    completed = pending = 0
+    completed = pending = funding_blocked = 0
     for raw in events:
         e = dict(raw)
         entry_ts = int(e["signal_time_ms"])
@@ -552,9 +572,13 @@ def simulate_pending_events(limit=100):
                 "WHERE exchange=? AND symbol=? AND funding_time_ms>? AND funding_time_ms<=?",
                 (e["source_exchange"], _ccxt_symbol(e["symbol"]), entry_ts, exit_ts),
             ).fetchall()
-        for fr in funding_rows:
-            mark = float(fr["mark_price"] or entry_fill)
-            funding_quote += sign * float(fr["funding_rate"]) * mark
+        try:
+            funding_quote = _funding_quote_from_rows(funding_rows, side=side)
+        except ValueError:
+            # Never substitute entry fill for a missing funding mark. Leave
+            # the event unsimulated for explicit data repair/review.
+            funding_blocked += 1
+            continue
         components = _simulation_return_components(
             entry_price=float(e["entry_price"]), exit_price=float(exit_price),
             entry_fill=entry_fill, exit_fill=exit_fill, side=side,
@@ -571,6 +595,15 @@ def simulate_pending_events(limit=100):
             "horizon_minutes": HORIZON_BARS * 15,
             "legacy_pr76_horizon_bars": 16,
             "fee_rate_per_side": fee, "slippage_rate_per_side": slip,
+            "entry_fee_r": (entry_fill * fee) / risk_per_unit,
+            "exit_fee_r": (exit_fill * fee) / risk_per_unit,
+            "entry_slippage_r": abs(entry_fill - float(e["entry_price"])) / risk_per_unit,
+            "exit_slippage_r": abs(exit_fill - float(exit_price)) / risk_per_unit,
+            "entry_reference_price": float(e["entry_price"]),
+            "entry_fill_price": entry_fill,
+            "exit_reference_price": float(exit_price),
+            "exit_fill_price": exit_fill,
+            "cost_attribution_version": 1,
             "stop_atr_multiple": 1.5,
             "target_atr_multiple": 3.0, "same_bar_stop_target_policy": "STOP_FIRST",
             "funding_source": "STORED_PUBLIC_OBSERVATIONS_ONLY",
@@ -605,6 +638,7 @@ def simulate_pending_events(limit=100):
     return {
         "completed": completed,
         "pending_maturity": pending,
+        "funding_data_blocked": funding_blocked,
         "simulation_contract_version": SIMULATION_CONTRACT_VERSION,
         "horizon_bars": HORIZON_BARS,
         "horizon_minutes": HORIZON_BARS * 15,
