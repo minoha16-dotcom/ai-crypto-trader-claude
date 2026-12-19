@@ -9,15 +9,16 @@ from backend.vike_research import LIVE_RESEARCH_START_MS
 
 
 @pytest.mark.parametrize(
-    ("shadow_payload", "expect_shadow_update"),
+    ("shadow_payload", "insert_rowcount", "expected_created", "expect_shadow_update"),
     [
-        (json.dumps({"outcome_lifecycle_version": 1}), True),
-        ({"outcome_lifecycle_version": 1}, True),
-        ("{}", False),
+        (json.dumps({"outcome_lifecycle_version": 1}), 1, 1, True),
+        ({"outcome_lifecycle_version": 1}, 1, 1, True),
+        ("{}", 1, 1, False),
+        (json.dumps({"outcome_lifecycle_version": 1}), 0, 0, False),
     ],
 )
 def test_mature_labels_persists_v3_exit_bar_and_only_updates_managed_shadow(
-    monkeypatch, shadow_payload, expect_shadow_update,
+    monkeypatch, shadow_payload, insert_rowcount, expected_created, expect_shadow_update,
 ):
     event_key = "v3|binance_usdm|BINANCE_USDM_PERPETUAL|BTCUSDT|LONG|15m|1793491200000"
     now = 1_800_000_000_000
@@ -34,9 +35,9 @@ def test_mature_labels_persists_v3_exit_bar_and_only_updates_managed_shadow(
     statements = []
 
     class Cursor:
-        rowcount = 1
-        def __init__(self, row=None):
+        def __init__(self, row=None, rowcount=1):
             self.row = row
+            self.rowcount = rowcount
         def fetchall(self):
             return [row]
         def fetchone(self):
@@ -54,11 +55,12 @@ def test_mature_labels_persists_v3_exit_bar_and_only_updates_managed_shadow(
                 assert params[0] == event_key
                 assert 9 in params
                 assert 1 in params
-                return Cursor()
-            if normalized.startswith("select outcome_status,payload from vike_shadow_observations"):
+                return Cursor(rowcount=insert_rowcount)
+            if normalized.startswith("select outcome_status,payload from vike_shadow_observations"): 
                 return Cursor({"outcome_status": "PENDING", "payload": shadow_payload})
             if normalized.startswith("update vike_shadow_observations"):
                 assert "outcome_status='matured'" in normalized
+                assert "shadow_status" not in normalized
                 assert params == (event_key,)
                 return Cursor()
             raise AssertionError(f"Unexpected SQL: {normalized}")
@@ -73,12 +75,15 @@ def test_mature_labels_persists_v3_exit_bar_and_only_updates_managed_shadow(
 
     result = research.mature_labels()
 
-    assert result["labels_created"] == 1
+    assert result["labels_created"] == expected_created
     insert_index = next(i for i, (sql, _) in enumerate(statements) if sql.startswith("insert into vike_matured_labels"))
     update_indices = [i for i, (sql, _) in enumerate(statements) if sql.startswith("update vike_shadow_observations")]
+    shadow_reads = [sql for sql, _ in statements if sql.startswith("select outcome_status,payload")]
     assert bool(update_indices) is expect_shadow_update
     if expect_shadow_update:
         assert insert_index < update_indices[0]
+    if insert_rowcount == 0:
+        assert not shadow_reads
 
 
 def _acceptance_fixture():
