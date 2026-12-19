@@ -552,9 +552,23 @@ def simulate_pending_events(limit=100):
                 "WHERE exchange=? AND symbol=? AND funding_time_ms>? AND funding_time_ms<=?",
                 (e["source_exchange"], _ccxt_symbol(e["symbol"]), entry_ts, exit_ts),
             ).fetchall()
+        funding_data_valid = True
         for fr in funding_rows:
-            mark = float(fr["mark_price"] or entry_fill)
-            funding_quote += sign * float(fr["funding_rate"]) * mark
+            try:
+                mark = float(fr["mark_price"])
+                rate = float(fr["funding_rate"])
+            except (TypeError, ValueError, OverflowError):
+                funding_data_valid = False
+                break
+            if not math.isfinite(mark) or mark <= 0 or not math.isfinite(rate):
+                funding_data_valid = False
+                break
+            funding_quote += sign * rate * mark
+        # Never substitute entry fill for a missing funding mark. Leave the
+        # event unsimulated so a later valid observation/review can resolve it.
+        if not funding_data_valid:
+            funding_blocked += 1
+            continue
         components = _simulation_return_components(
             entry_price=float(e["entry_price"]), exit_price=float(exit_price),
             entry_fill=entry_fill, exit_fill=exit_fill, side=side,
@@ -571,6 +585,15 @@ def simulate_pending_events(limit=100):
             "horizon_minutes": HORIZON_BARS * 15,
             "legacy_pr76_horizon_bars": 16,
             "fee_rate_per_side": fee, "slippage_rate_per_side": slip,
+            "entry_fee_r": (entry_fill * fee) / risk_per_unit,
+            "exit_fee_r": (exit_fill * fee) / risk_per_unit,
+            "entry_slippage_r": abs(entry_fill - float(e["entry_price"])) / risk_per_unit,
+            "exit_slippage_r": abs(exit_fill - float(exit_price)) / risk_per_unit,
+            "entry_reference_price": float(e["entry_price"]),
+            "entry_fill_price": entry_fill,
+            "exit_reference_price": float(exit_price),
+            "exit_fill_price": exit_fill,
+            "cost_attribution_version": 1,
             "stop_atr_multiple": 1.5,
             "target_atr_multiple": 3.0, "same_bar_stop_target_policy": "STOP_FIRST",
             "funding_source": "STORED_PUBLIC_OBSERVATIONS_ONLY",
@@ -605,6 +628,7 @@ def simulate_pending_events(limit=100):
     return {
         "completed": completed,
         "pending_maturity": pending,
+        "funding_data_blocked": funding_blocked,
         "simulation_contract_version": SIMULATION_CONTRACT_VERSION,
         "horizon_bars": HORIZON_BARS,
         "horizon_minutes": HORIZON_BARS * 15,
