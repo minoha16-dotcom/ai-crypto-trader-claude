@@ -12,7 +12,7 @@ net-R accounting.
 All inputs are normalized CSV extracts created from independently audited
 Binance USD-M source files:
 
-- Events: `symbol,side,signal_time_ms,feature_available_time_ms,entry_price,atr,feature_json,funding_coverage_verified`.
+- Events: `event_key,symbol,side,signal_time_ms,feature_available_time_ms,entry_price,atr,feature_json,funding_coverage_verified`.
   Optional source identity fields must be `binance_usdm` and
   `BINANCE_USDM_PERPETUAL`. `feature_json` must contain every
   `RAW_FEATURE_NAMES` value. Coverage attestation must be the literal
@@ -22,7 +22,7 @@ Binance USD-M source files:
   missing bar is not bridged. STOP/TARGET may mature early; TIME requires
   exactly 48 bars.
 - Funding: `symbol,funding_time_ms,funding_rate,mark_price`. Every supplied
-  observation used before exit must have finite rate, timestamp and positive
+  observation strictly after the signal and at or before actual exit must have finite rate, timestamp and positive
   finite mark price. Missing mark prices are rejected, never replaced by entry
   price. An empty interval is accepted only when the event-level independent
   coverage attestation is true.
@@ -48,7 +48,7 @@ when the source methodology requires it.
 
 ## Output and gates
 
-The output contains event identity, maturity timestamps, exit reason/bar,
+The output preserves the required source `event_key` for every label, alongside event identity, maturity timestamps, exit reason/bar,
 accounting components, binary label and raw features. The report includes the
 dataset SHA-256 and rejected-row reasons. `BUILT_NOT_APPROVED` means only that
 the builder emitted rows; it is not model approval.
