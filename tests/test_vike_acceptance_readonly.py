@@ -36,7 +36,8 @@ def test_read_only_v3_gate_accepts_complete_chain_without_schema_writes(monkeypa
         "side": "LONG", "signal_time_ms": LIVE_RESEARCH_START_MS,
         "gross_r": 0.0, "fees_r": 0.1,
         "slippage_r": 0.1, "funding_r": 0.0, "net_r": -0.2,
-        "exit_reason": "TIME", "training_eligible": 0,
+        "exit_reason": "TIME", "exit_bar": 48,
+        "label_contract_version": 1, "label": 0, "training_eligible": 0,
     }
 
     label_rows = [label]

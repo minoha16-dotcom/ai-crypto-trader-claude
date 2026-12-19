@@ -24,7 +24,10 @@ REQUIRED_COLUMNS = {
     },
     "vike_matured_labels": {
         "event_key", "exit_reason", "gross_r", "fees_r", "slippage_r",
-        "funding_r", "net_r", "training_eligible",
+        "funding_r", "net_r", "training_eligible", "exit_bar", "label_contract_version",
+    },
+    "vike_shadow_observations": {
+        "event_key", "outcome_status", "payload",
     },
 }
 
@@ -66,7 +69,7 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
             "FROM vike_opportunity_events"
         ).fetchall()]
         shadows = [dict(r) for r in db.execute(
-            "SELECT event_key,symbol,side,timeframe,signal_time_ms FROM vike_shadow_observations"
+            "SELECT * FROM vike_shadow_observations"
         ).fetchall()]
         simulations = [dict(r) for r in db.execute(
             "SELECT * FROM vike_paper_simulations"
@@ -154,6 +157,9 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
         and int(r["exit_time_ms"]) <= now
     }
     label_formula_mismatches = []
+    label_exit_bar_mismatches = []
+    label_contract_version_mismatches = []
+    label_result_mismatches = []
     legacy_label_rows = 0
     v3_label_keys = set()
     for row in labels:
@@ -175,23 +181,82 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
                 rel_tol=1e-9, abs_tol=1e-9,
             ):
                 label_formula_mismatches.append(row["event_key"])
+            if int(row.get("label", -1)) != int(float(row["net_r"]) > 0):
+                label_result_mismatches.append(row["event_key"])
+            raw_label_contract_version = row.get("label_contract_version")
+            label_contract_version = None
+            if raw_label_contract_version is not None:
+                try:
+                    label_contract_version = int(raw_label_contract_version)
+                except (TypeError, ValueError):
+                    label_contract_version = -1
+                if label_contract_version != 1:
+                    label_contract_version_mismatches.append(row["event_key"])
+            if label_contract_version == 1:
+                try:
+                    label_exit_bar = int(row["exit_bar"])
+                    simulation_exit_bar = int(sim["exit_bar"])
+                    bars_held = int(sim["bars_held"])
+                    reason = str(row["exit_reason"])
+                    valid_exit_bar = (
+                        label_exit_bar == simulation_exit_bar == bars_held
+                        and 1 <= label_exit_bar <= HORIZON_BARS
+                        and (reason == "TIME" and label_exit_bar == HORIZON_BARS
+                             or reason in ("STOP", "TARGET") and label_exit_bar < HORIZON_BARS)
+                    )
+                except (KeyError, TypeError, ValueError):
+                    valid_exit_bar = False
+                if not valid_exit_bar:
+                    label_exit_bar_mismatches.append(row["event_key"])
         else:
             legacy_label_rows += 1
 
     parity_mismatches = []
     for key in sim_keys & label_keys:
         s, l = sim_by_key[key], label_by_key[key]
-        for field in ("gross_r", "fees_r", "funding_r", "net_r", "exit_reason"):
-            if s.get(field) != l.get(field):
-                parity_mismatches.append(key)
+        numeric_fields = ["gross_r", "fees_r", "funding_r", "net_r"]
+        try:
+            is_v3 = json.loads(s.get("assumptions_json") or "{}").get("simulation_contract_version") == 3
+        except (TypeError, json.JSONDecodeError):
+            is_v3 = False
+        if is_v3:
+            numeric_fields.append("slippage_r")
+        numeric_mismatch = False
+        for field in numeric_fields:
+            left, right = s.get(field), l.get(field)
+            if left is None or right is None:
+                numeric_mismatch = left != right
+            else:
+                try:
+                    numeric_mismatch = not math.isclose(
+                        float(left), float(right), rel_tol=1e-9, abs_tol=1e-9,
+                    )
+                except (TypeError, ValueError):
+                    numeric_mismatch = True
+            if numeric_mismatch:
                 break
-        if s.get("assumptions_json"):
+        if numeric_mismatch or s.get("exit_reason") != l.get("exit_reason"):
+            parity_mismatches.append(key)
+
+    shadow_lifecycle_mismatches = []
+    managed_shadow_keys = set()
+    for shadow in shadows:
+        raw_payload = shadow.get("payload")
+        if isinstance(raw_payload, dict):
+            payload = raw_payload
+        else:
             try:
-                is_v3 = json.loads(s["assumptions_json"]).get("simulation_contract_version") == 3
+                payload = json.loads(raw_payload or "{}")
             except (TypeError, json.JSONDecodeError):
-                is_v3 = False
-            if is_v3 and not math.isclose(float(s["slippage_r"]), float(l["slippage_r"]), rel_tol=1e-9, abs_tol=1e-9):
-                parity_mismatches.append(key)
+                payload = {}
+        if payload.get("outcome_lifecycle_version") != 1:
+            continue
+        key = shadow["event_key"]
+        managed_shadow_keys.add(key)
+        expected_status = "MATURED" if key in label_keys else "PENDING"
+        if shadow.get("outcome_status") != expected_status:
+            shadow_lifecycle_mismatches.append(key)
+    shadow_lifecycle_mismatches.extend(sorted(label_keys - shadow_keys))
 
     duplicates = {
         "opportunities": len(events) - len(event_keys),
@@ -205,6 +270,7 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
         if r.get("status") == "CLOSED" and r.get("exit_time_ms") is not None
         and int(r["exit_time_ms"]) <= now
     }
+    v3_labels_not_closed = v3_label_keys - v3_closed_keys
     blockers = []
     checks = {
         "schema_v3_columns_present": schema_ok,
@@ -222,6 +288,11 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
             and v3_closed_keys <= v3_label_keys
             and not label_formula_mismatches
         ),
+        "shadow_outcome_lifecycle_consistent": not shadow_lifecycle_mismatches,
+        "v3_label_exit_bar_consistent": not label_exit_bar_mismatches,
+        "v3_label_contract_version_supported": not label_contract_version_mismatches,
+        "v3_label_result_consistent": not label_result_mismatches,
+        "v3_labels_linked_to_closed_simulations": not v3_labels_not_closed,
         "all_matured_labels_training_ineligible": labels_training_eligible == 0,
         "paper_label_parity": not parity_mismatches,
         "no_duplicate_event_keys": not any(duplicates.values()),
@@ -250,6 +321,12 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
             "closed_v3_simulations_missing_v3_label": len(v3_closed_keys - v3_label_keys),
             "closed_simulations_missing_label": len(closed_keys - label_keys),
             "v3_label_formula_mismatches": len(label_formula_mismatches),
+            "v3_label_exit_bar_mismatches": len(label_exit_bar_mismatches),
+            "v3_label_contract_version_mismatches": len(label_contract_version_mismatches),
+            "v3_label_result_mismatches": len(label_result_mismatches),
+            "v3_labels_not_linked_to_closed_simulations": len(v3_labels_not_closed),
+            "shadow_outcome_lifecycle_mismatches": len(set(shadow_lifecycle_mismatches)),
+            "managed_shadow_lifecycle_rows": len(managed_shadow_keys),
             "training_eligible_labels": labels_training_eligible,
             "paper_label_parity_mismatches": len(set(parity_mismatches)),
         },
