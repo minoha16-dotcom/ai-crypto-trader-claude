@@ -83,6 +83,9 @@ def build_event_label(event, candles, funding_rows, *, fee_rate, slippage_rate):
     side = str(event.get("side", "")).upper()
     if side not in ("LONG", "SHORT"):
         raise ValueError("SIDE_INVALID")
+    event_key = str(event.get("event_key", "")).strip()
+    if not event_key:
+        raise ValueError("EVENT_KEY_MISSING")
     signal = int(event["signal_time_ms"])
     available = int(event["feature_available_time_ms"])
     if signal >= LOCKED_START_MS:
@@ -112,10 +115,16 @@ def build_event_label(event, candles, funding_rows, *, fee_rate, slippage_rate):
     risk = abs(entry - stop)
     # Funding observations strictly after the actual exit are irrelevant.
     # Keep the existing signed funding quote and accounting formula unchanged.
-    eligible_funding_rows = [
-        row for row in funding_rows
-        if int(row["funding_time_ms"]) <= exit_time_ms
-    ]
+    eligible_funding_rows = []
+    for row in funding_rows:
+        try:
+            funding_time_ms = int(row["funding_time_ms"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise ValueError("FUNDING_OBSERVATION_INCOMPLETE")
+        if funding_time_ms <= signal:
+            raise ValueError("FUNDING_BEFORE_OR_AT_ENTRY")
+        if funding_time_ms <= exit_time_ms:
+            eligible_funding_rows.append(row)
     funding_quote = _funding_quote(
         eligible_funding_rows, side=side, entry_fill=entry_fill,
         coverage_verified=str(event.get("funding_coverage_verified", "")).lower() == "true",
@@ -129,6 +138,7 @@ def build_event_label(event, candles, funding_rows, *, fee_rate, slippage_rate):
     if outcome["exit_reason"] == "TIME" and exit_bar != HORIZON_BARS:
         raise ValueError("TIME_EXIT_NOT_48_BARS")
     return {
+        "event_key": event_key,
         "source_exchange": SOURCE_EXCHANGE, "market_scope": MARKET_SCOPE,
         "symbol": str(event["symbol"]).upper(), "side": side,
         "signal_time_ms": signal, "feature_available_time_ms": available,
@@ -178,7 +188,7 @@ def main():
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             rejected.append({"symbol": symbol, "signal_time_ms": event.get("signal_time_ms"),
                              "reason": str(exc)})
-    fields = ["source_exchange", "market_scope", "symbol", "side",
+    fields = ["event_key", "source_exchange", "market_scope", "symbol", "side",
               "signal_time_ms", "feature_available_time_ms", "matured_at_ms",
               "training_eligible", "entry_price", "stop_price", "target_price",
               "exit_price", "exit_reason", "exit_bar", "bars_held",
