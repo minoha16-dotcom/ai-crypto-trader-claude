@@ -46,8 +46,8 @@ def test_offline_time_exit_matches_vike_v3_accounting_contract():
 @pytest.mark.parametrize(("side", "high", "low", "expected"), [
     ("LONG", 104.0, 100.0, "TARGET"),
     ("LONG", 100.0, 98.0, "STOP"),
-    ("SHORT", 98.0, 100.0, "TARGET"),
-    ("SHORT", 100.0, 102.0, "STOP"),
+    ("SHORT", 100.0, 96.0, "TARGET"),
+    ("SHORT", 102.0, 100.0, "STOP"),
 ])
 def test_stop_target_exit_matches_vike_barrier_rules(side, high, low, expected):
     bars = [_bar(0, high=high, low=low)]
