@@ -58,9 +58,8 @@ def test_mature_labels_persists_v3_exit_bar_and_only_updates_managed_shadow(
             if normalized.startswith("select outcome_status,payload from vike_shadow_observations"):
                 return Cursor({"outcome_status": "PENDING", "payload": shadow_payload})
             if normalized.startswith("update vike_shadow_observations"):
-                assert "outcome_status" in normalized
-                assert params[0] == "MATURED"
-                assert params[1] == event_key
+                assert "outcome_status='matured'" in normalized
+                assert params == (event_key,)
                 return Cursor()
             raise AssertionError(f"Unexpected SQL: {normalized}")
 
