@@ -158,6 +158,7 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
     }
     label_formula_mismatches = []
     label_exit_bar_mismatches = []
+    label_contract_version_mismatches = []
     label_result_mismatches = []
     legacy_label_rows = 0
     v3_label_keys = set()
@@ -182,7 +183,15 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
                 label_formula_mismatches.append(row["event_key"])
             if int(row.get("label", -1)) != int(float(row["net_r"]) > 0):
                 label_result_mismatches.append(row["event_key"])
-            if int(row.get("label_contract_version") or 0) == 1:
+            raw_label_contract_version = row.get("label_contract_version")
+            if raw_label_contract_version is not None:
+                try:
+                    label_contract_version = int(raw_label_contract_version)
+                except (TypeError, ValueError):
+                    label_contract_version = -1
+                if label_contract_version != 1:
+                    label_contract_version_mismatches.append(row["event_key"])
+            if raw_label_contract_version == 1:
                 try:
                     label_exit_bar = int(row["exit_bar"])
                     simulation_exit_bar = int(sim["exit_bar"])
@@ -280,6 +289,7 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
         ),
         "shadow_outcome_lifecycle_consistent": not shadow_lifecycle_mismatches,
         "v3_label_exit_bar_consistent": not label_exit_bar_mismatches,
+        "v3_label_contract_version_supported": not label_contract_version_mismatches,
         "v3_label_result_consistent": not label_result_mismatches,
         "v3_labels_linked_to_closed_simulations": not v3_labels_not_closed,
         "all_matured_labels_training_ineligible": labels_training_eligible == 0,
@@ -311,6 +321,7 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
             "closed_simulations_missing_label": len(closed_keys - label_keys),
             "v3_label_formula_mismatches": len(label_formula_mismatches),
             "v3_label_exit_bar_mismatches": len(label_exit_bar_mismatches),
+            "v3_label_contract_version_mismatches": len(label_contract_version_mismatches),
             "v3_label_result_mismatches": len(label_result_mismatches),
             "v3_labels_not_linked_to_closed_simulations": len(v3_labels_not_closed),
             "shadow_outcome_lifecycle_mismatches": len(set(shadow_lifecycle_mismatches)),
