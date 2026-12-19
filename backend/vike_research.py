@@ -386,6 +386,26 @@ def _simulation_return_components(*, entry_price, exit_price, entry_fill, exit_f
             "funding_r": funding_r, "net_r": net_r}
 
 
+def _funding_quote_from_rows(funding_rows, *, side):
+    """Calculate signed funding quote without inventing missing mark prices."""
+    if side not in ("LONG", "SHORT"):
+        raise ValueError("funding side is invalid")
+    sign = 1.0 if side == "LONG" else -1.0
+    total = 0.0
+    for row in funding_rows:
+        try:
+            mark = float(row["mark_price"])
+            rate = float(row["funding_rate"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise ValueError("FUNDING_MARK_OR_RATE_MISSING")
+        if not math.isfinite(mark) or mark <= 0 or not math.isfinite(rate):
+            raise ValueError("FUNDING_MARK_OR_RATE_INVALID")
+        total += sign * rate * mark
+    if not math.isfinite(total):
+        raise ValueError("FUNDING_TOTAL_INVALID")
+    return total
+
+
 def _has_complete_horizon(bars, entry_time_ms, now_ms):
     """Require the exact next 48 contiguous, fully closed 15m bars after entry."""
     if len(bars) != HORIZON_BARS:
@@ -552,21 +572,11 @@ def simulate_pending_events(limit=100):
                 "WHERE exchange=? AND symbol=? AND funding_time_ms>? AND funding_time_ms<=?",
                 (e["source_exchange"], _ccxt_symbol(e["symbol"]), entry_ts, exit_ts),
             ).fetchall()
-        funding_data_valid = True
-        for fr in funding_rows:
-            try:
-                mark = float(fr["mark_price"])
-                rate = float(fr["funding_rate"])
-            except (TypeError, ValueError, OverflowError):
-                funding_data_valid = False
-                break
-            if not math.isfinite(mark) or mark <= 0 or not math.isfinite(rate):
-                funding_data_valid = False
-                break
-            funding_quote += sign * rate * mark
-        # Never substitute entry fill for a missing funding mark. Leave the
-        # event unsimulated so a later valid observation/review can resolve it.
-        if not funding_data_valid:
+        try:
+            funding_quote = _funding_quote_from_rows(funding_rows, side=side)
+        except ValueError:
+            # Never substitute entry fill for a missing funding mark. Leave
+            # the event unsimulated for explicit data repair/review.
             funding_blocked += 1
             continue
         components = _simulation_return_components(
