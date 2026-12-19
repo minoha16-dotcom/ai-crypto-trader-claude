@@ -39,8 +39,10 @@ def test_mature_labels_persists_v3_exit_bar_and_matures_shadow_atomically(monkey
                 assert "exit_bar" in normalized
                 assert "label_contract_version" in normalized
                 assert params[0] == event_key
-                assert params[-3] == 9 or 9 in params
+                assert 9 in params
                 return Cursor()
+            if normalized.startswith("select outcome_status,payload from vike_shadow_observations"):
+                return Cursor({"outcome_status": "PENDING", "payload": json.dumps({"outcome_lifecycle_version": 1})})
             if normalized.startswith("update vike_shadow_observations"):
                 assert "outcome_status" in normalized
                 assert params[0] == "MATURED"
