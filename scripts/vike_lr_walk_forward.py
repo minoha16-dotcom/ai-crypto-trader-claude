@@ -13,6 +13,7 @@ from sklearn.metrics import roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from backend.ml_shadow import RAW_FEATURE_NAMES, FEATURE_NAMES, direction_aligned_features
+from scripts.vike_wfo_contract import is_training_eligible, read_maturity_timestamp
 
 CUTOFF_MS = 1777593600000
 MIN_GROUP_SAMPLES, MIN_TRAIN_SAMPLES, MIN_OOS_SAMPLES_PER_FOLD, FOLDS = 200, 100, 30, 3
@@ -36,7 +37,8 @@ def load_rows(path):
         reader=csv.DictReader(stream); missing=required.difference(reader.fieldnames or [])
         if missing: raise ValueError("Missing required columns: "+", ".join(sorted(missing)))
         for row in reader:
-            ts,available,matured=(int(row[k]) for k in ("signal_time_ms","feature_available_time_ms","matured_at_ms"))
+            ts,available=(int(row[k]) for k in ("signal_time_ms","feature_available_time_ms"))
+            matured=read_maturity_timestamp(row,"matured_at_ms")
             if ts>=CUTOFF_MS or available>=CUTOFF_MS or matured>=CUTOFF_MS: raise ValueError("Input contains locked holdout or post-cutoff timestamps; refusing the entire dataset.")
             if available>ts: raise ValueError("Feature availability occurs after signal time; refusing time leakage.")
             if row["training_eligible"].strip()!="1": continue
@@ -69,7 +71,7 @@ def evaluate_group(rows,symbol,side):
     for fold_number,indices in enumerate(oos_indices,1):
         if len(indices)<MIN_OOS_SAMPLES_PER_FOLD: continue
         start=rows[int(indices[0])]["signal_time_ms"]
-        train=[r for r in rows[:int(indices[0])] if r["matured_at_ms"]<start]
+        train=[r for r in rows[:int(indices[0])] if is_training_eligible(r["signal_time_ms"],r["matured_at_ms"],start)]
         test=[rows[int(i)] for i in indices]
         if len(train)<MIN_TRAIN_SAMPLES:
             fold_reports.append({"fold":fold_number,"verdict":"REJECTED_INSUFFICIENT_MATURED_TRAINING_ROWS","train_count":len(train),"oos_count":len(test)}); continue
