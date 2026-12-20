@@ -1,6 +1,6 @@
 # VIKE Logistic Regression WFO & Maturity Contract v1
 
-Status: `DOCUMENTED_CONTRACT_PENDING_IMPLEMENTATION_CONFORMANCE`
+Status: `SHARED_BOUNDARY_HELPER_ADOPTED_BY_GROUPED_LR; NESTED_COMPATIBILITY_PENDING`
 Purpose: standardize temporal eligibility and maturity semantics across Logistic Regression research runs without falsely equating historical split geometries or rewriting historical results.
 
 ## 1. Non-negotiable temporal invariants
@@ -96,8 +96,10 @@ Every WFO output must include:
 - Keep the 2026-11-25 reference script and outputs immutable.
 - Do not alter Donchian-20, event generation, labels, the 48-bar simulation contract, fees, slippage, or funding accounting as part of WFO standardization.
 - Do not use the locked holdout.
-- First add a shared, tested maturity-boundary helper and source-specific adapters.
-- Then migrate the current grouped evaluator to the helper without changing its fold geometry or thresholds.
+- Added `scripts/vike_wfo_contract.py` with strict training, purge, test-window, and explicit-source-field predicates.
+- Migrated the grouped evaluator to call the shared predicate while retaining its existing per-group fold geometry, thresholds, model parameters, and `matured_at_ms` source field.
+- Added unit tests for strict boundaries, half-open test windows, invalid/missing maturity, and no implicit alias fallback.
+- The historical nested reference script remains immutable; its compatibility adapter and replay conformance remain a separate pending task.
 - Validate the nested reference through a compatibility adapter in a separate reproduction harness; do not rewrite the historical script.
 - Keep the pooled legacy WFO blocked until the WF1 two-row discrepancy is explained.
 - No tuning, calibration, model artifact, MLflow registration, Shadow activation, Paper behavior change, database write, or Render deployment is authorized by this contract.
