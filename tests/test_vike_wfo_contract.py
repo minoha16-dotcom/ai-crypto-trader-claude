@@ -41,3 +41,10 @@ def test_maturity_source_field_is_explicit_and_has_no_fallback():
 def test_invalid_maturity_field_fails_closed():
     with pytest.raises(ValueError, match="MATURITY_TIMESTAMP_INVALID"):
         read_maturity_timestamp({"matured_at_ms": ""}, "matured_at_ms")
+
+
+def test_fractional_millisecond_timestamps_fail_closed():
+    assert not is_training_eligible(99.5, 98, 100)
+    assert not is_training_eligible(99, 98.5, 100)
+    with pytest.raises(ValueError, match="MATURITY_TIMESTAMP_INVALID"):
+        read_maturity_timestamp({"matured_at_ms": "123.5"}, "matured_at_ms")
