@@ -296,11 +296,14 @@ def _wfo_rows(count=240, symbol="BTCUSDT", side="LONG"):
     for i in range(count):
         ts = 1700000000000 + i * 900000
         rows.append({
+            "event_key": f"{symbol}|{side}|{ts}",
             "signal_time_ms": ts,
             "feature_available_time_ms": ts,
             "matured_at_ms": ts + 4 * 900000,
             "features": {name: float((i % 11) / 10) for name in FEATURE_NAMES},
             "label": i % 2,
+            "gross_r": 0.12 if i % 3 == 0 else -0.03,
+            "fees_r": 0.01, "slippage_r": 0.01, "funding_r": 0.0,
             "net_r": 0.1 if i % 3 == 0 else -0.05,
             "symbol": symbol,
             "side": side,
@@ -334,15 +337,15 @@ def test_wfo_training_labels_must_mature_before_oos_window():
 def test_wfo_rejects_any_post_cutoff_or_holdout_timestamp(tmp_path):
     path = tmp_path / "labels.csv"
     fields = [
-        "signal_time_ms", "feature_available_time_ms", "matured_at_ms",
-        "training_eligible", "symbol", "side", "label", "net_r", *RAW_FEATURE_NAMES,
+        "event_key", "signal_time_ms", "feature_available_time_ms", "matured_at_ms",
+        "training_eligible", "symbol", "side", "label", "gross_r", "fees_r", "slippage_r", "funding_r", "net_r", *RAW_FEATURE_NAMES,
     ]
     row = {
         "signal_time_ms": str(wfo.CUTOFF_MS),
         "feature_available_time_ms": str(wfo.CUTOFF_MS),
         "matured_at_ms": str(wfo.CUTOFF_MS),
-        "training_eligible": "1", "symbol": "BTCUSDT", "side": "LONG",
-        "label": "1", "net_r": "0.5",
+        "event_key": "BTCUSDT|LONG|holdout", "training_eligible": "1", "symbol": "BTCUSDT", "side": "LONG",
+        "label": "1", "gross_r": "0.52", "fees_r": "0.01", "slippage_r": "0.01", "funding_r": "0", "net_r": "0.5",
         **{name: "0.1" for name in RAW_FEATURE_NAMES},
     }
     with path.open("w", newline="", encoding="utf-8") as stream:
@@ -356,15 +359,15 @@ def test_wfo_rejects_any_post_cutoff_or_holdout_timestamp(tmp_path):
 def test_wfo_excludes_forward_paper_rows_marked_ineligible(tmp_path):
     path = tmp_path / "labels.csv"
     fields = [
-        "signal_time_ms", "feature_available_time_ms", "matured_at_ms",
-        "training_eligible", "symbol", "side", "label", "net_r", *RAW_FEATURE_NAMES,
+        "event_key", "signal_time_ms", "feature_available_time_ms", "matured_at_ms",
+        "training_eligible", "symbol", "side", "label", "gross_r", "fees_r", "slippage_r", "funding_r", "net_r", *RAW_FEATURE_NAMES,
     ]
     row = {
         "signal_time_ms": str(wfo.CUTOFF_MS - 10_000),
         "feature_available_time_ms": str(wfo.CUTOFF_MS - 10_000),
         "matured_at_ms": str(wfo.CUTOFF_MS - 1),
-        "training_eligible": "0", "symbol": "BTCUSDT", "side": "LONG",
-        "label": "1", "net_r": "0.5",
+        "event_key": "BTCUSDT|LONG|ineligible", "training_eligible": "0", "symbol": "BTCUSDT", "side": "LONG",
+        "label": "1", "gross_r": "0.52", "fees_r": "0.01", "slippage_r": "0.01", "funding_r": "0", "net_r": "0.5",
         **{name: "0.1" for name in RAW_FEATURE_NAMES},
     }
     with path.open("w", newline="", encoding="utf-8") as stream:
@@ -535,3 +538,40 @@ def test_simulation_only_closes_on_valid_barrier_or_full_48_bar_horizon():
     assert complete["state"] == "CLOSED"
     assert complete["exit_reason"] == "TIME"
     assert complete["bars_held"] == 48
+
+
+def test_wfo_preserves_original_event_key_and_accounting_components():
+    rows = _wfo_rows(240)
+    report = wfo.evaluate_group(rows, "BTCUSDT", "LONG")
+    events = [e for fold in report["fold_reports"] if fold["verdict"] == "EVALUATED" for e in fold["oos_events"]]
+    assert events
+    original = {r["event_key"]: r for r in rows}
+    for event in events:
+        source = original[event["event_key"]]
+        assert event["gross_r"] == source["gross_r"]
+        assert event["fees_r"] == source["fees_r"]
+        assert event["slippage_r"] == source["slippage_r"]
+        assert event["funding_r"] == source["funding_r"]
+        assert event["net_r"] == source["net_r"]
+
+
+def test_wfo_load_rows_rejects_accounting_mismatch_and_duplicate_keys(tmp_path):
+    fields = ["event_key", "signal_time_ms", "feature_available_time_ms", "matured_at_ms",
+              "training_eligible", "symbol", "side", "label", "gross_r", "fees_r",
+              "slippage_r", "funding_r", "net_r", *RAW_FEATURE_NAMES]
+    base = {"event_key": "evt-1", "signal_time_ms": "1700000000000",
+            "feature_available_time_ms": "1700000000000", "matured_at_ms": "1700000000001",
+            "training_eligible": "1", "symbol": "BTCUSDT", "side": "LONG", "label": "1",
+            "gross_r": "0.12", "fees_r": "0.01", "slippage_r": "0.01",
+            "funding_r": "0", "net_r": "0.10", **{name: "0.1" for name in RAW_FEATURE_NAMES}}
+    path = tmp_path / "accounting.csv"
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields); writer.writeheader()
+        writer.writerow({**base, "net_r": "0.11"})
+    with pytest.raises(ValueError, match="NET_R_ACCOUNTING_MISMATCH"):
+        wfo.load_rows(path)
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields); writer.writeheader()
+        writer.writerow(base); writer.writerow({**base, "signal_time_ms": "1700000000900"})
+    with pytest.raises(ValueError, match="DUPLICATE_EVENT_KEY"):
+        wfo.load_rows(path)
