@@ -7,12 +7,18 @@ from __future__ import annotations
 import argparse, csv, json, math, hashlib
 from collections import defaultdict
 from pathlib import Path
+import sys
 import numpy as np
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from backend.ml_shadow import RAW_FEATURE_NAMES, FEATURE_NAMES, direction_aligned_features
+from backend.vike_statistical_evidence import StatisticalEvidenceError, parse_training_eligible
 
 CUTOFF_MS = 1777593600000
 MIN_GROUP_SAMPLES, MIN_TRAIN_SAMPLES, MIN_OOS_SAMPLES_PER_FOLD, FOLDS = 200, 100, 30, 3
@@ -31,7 +37,7 @@ def dataset_integrity(path):
 
 def load_rows(path):
     rows=[]
-    required={"signal_time_ms","feature_available_time_ms","matured_at_ms","training_eligible","side","symbol","label","net_r",*RAW_FEATURE_NAMES}
+    required={"event_key","signal_time_ms","feature_available_time_ms","matured_at_ms","training_eligible","side","symbol","label","gross_r","fees_r","slippage_r","funding_r","net_r",*RAW_FEATURE_NAMES}
     with open(path,newline="",encoding="utf-8-sig") as stream:
         reader=csv.DictReader(stream); missing=required.difference(reader.fieldnames or [])
         if missing: raise ValueError("Missing required columns: "+", ".join(sorted(missing)))
@@ -39,18 +45,30 @@ def load_rows(path):
             ts,available,matured=(int(row[k]) for k in ("signal_time_ms","feature_available_time_ms","matured_at_ms"))
             if ts>=CUTOFF_MS or available>=CUTOFF_MS or matured>=CUTOFF_MS: raise ValueError("Input contains locked holdout or post-cutoff timestamps; refusing the entire dataset.")
             if available>ts: raise ValueError("Feature availability occurs after signal time; refusing time leakage.")
-            if row["training_eligible"].strip()!="1": continue
+            try:
+                eligible = parse_training_eligible(row["training_eligible"].strip())
+            except StatisticalEvidenceError as exc:
+                raise ValueError(str(exc)) from exc
+            if not eligible:
+                continue
             if row.get("label") not in ("0","1"): raise ValueError("label must be 0 or 1")
             side=row["side"].upper()
             if side not in ("LONG","SHORT"): raise ValueError("side must be LONG or SHORT")
             raw={name:float(row[name]) for name in RAW_FEATURE_NAMES}
             if not all(math.isfinite(v) for v in raw.values()): raise ValueError("features must be finite")
-            net_r=float(row["net_r"])
-            if not math.isfinite(net_r): raise ValueError("net_r must be finite")
-            rows.append({"signal_time_ms":ts,"feature_available_time_ms":available,"matured_at_ms":matured,
-              "features":direction_aligned_features(raw,side),"label":int(row["label"]),"net_r":net_r,
+            event_key=row["event_key"].strip()
+            if not event_key: raise ValueError("event_key must be non-empty")
+            components={name:float(row[name]) for name in ("gross_r","fees_r","slippage_r","funding_r","net_r")}
+            if not all(math.isfinite(v) for v in components.values()): raise ValueError("accounting components must be finite")
+            expected=components["gross_r"]-components["fees_r"]-components["slippage_r"]-components["funding_r"]
+            if not math.isclose(components["net_r"],expected,rel_tol=1e-9,abs_tol=1e-10):
+                raise ValueError("NET_R_ACCOUNTING_MISMATCH:"+event_key)
+            rows.append({"event_key":event_key,"signal_time_ms":ts,"feature_available_time_ms":available,"matured_at_ms":matured,
+              "features":direction_aligned_features(raw,side),"label":int(row["label"]),**components,
               "symbol":row["symbol"].upper(),"side":side})
-    return sorted(rows,key=lambda x:(x["signal_time_ms"],x["symbol"],x["side"]))
+    keys=[r["event_key"] for r in rows]
+    if len(keys)!=len(set(keys)): raise ValueError("DUPLICATE_EVENT_KEY_IN_ELIGIBLE_DATASET")
+    return sorted(rows,key=lambda x:(x["signal_time_ms"],x["event_key"]))
 
 def bootstrap_lower_bound(values,iterations=2000,seed=17):
     data=np.asarray(values,dtype=float)
@@ -80,9 +98,11 @@ def evaluate_group(rows,symbol,side):
         model=make_pipeline(StandardScaler(),LogisticRegression(C=0.001,max_iter=2000,class_weight=None,random_state=17)); model.fit(x_train,y_train)
         probs=model.predict_proba(x_test)[:,1]; selected_idx=set(np.argsort(probs)[-max(1,int(math.ceil(len(probs)/3))):].tolist())
         all_mean=float(np.mean(net)); selected_mean=float(np.mean(net[list(selected_idx)])); uplift=selected_mean-all_mean; uplifts.append(uplift)
-        oos_events=[{"event_key":r["symbol"]+"|"+r["side"]+"|"+str(r["signal_time_ms"]),
-          "symbol":r["symbol"],"side":r["side"],"signal_time_ms":r["signal_time_ms"],
-          "net_r":float(r["net_r"]),"selected":i in selected_idx} for i,r in enumerate(test)]
+        oos_events=[{"event_key":r["event_key"],"symbol":r["symbol"],"side":r["side"],
+          "signal_time_ms":r["signal_time_ms"],"gross_r":float(r["gross_r"]),
+          "fees_r":float(r["fees_r"]),"slippage_r":float(r["slippage_r"]),
+          "funding_r":float(r["funding_r"]),"net_r":float(r["net_r"]),
+          "selected":i in selected_idx} for i,r in enumerate(test)]
         fold_reports.append({"fold":fold_number,"verdict":"EVALUATED","train_count":len(train),"oos_count":len(test),
           "train_max_matured_at_ms":max(r["matured_at_ms"] for r in train),"oos_min_signal_time_ms":start,
           "roc_auc":float(roc_auc_score(y_test,probs)) if len(np.unique(y_test))==2 else None,
