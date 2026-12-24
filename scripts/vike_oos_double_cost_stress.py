@@ -73,7 +73,7 @@ def _load_dataset(path: Path) -> tuple[str, dict[str, dict[str, Any]], int]:
     dataset_sha = sha256_file(path)
     source: dict[str, dict[str, Any]] = {}
     count = 0
-    required = {"event_key", "training_eligible", "symbol", "side", "signal_time_ms", *COMPONENTS}
+    required = {"event_key", "training_eligible", "symbol", "side", "signal_time_ms", "feature_available_time_ms", "matured_at_ms", *COMPONENTS}
     try:
         with path.open(newline="", encoding="utf-8-sig") as stream:
             reader = csv.DictReader(stream)
@@ -86,11 +86,19 @@ def _load_dataset(path: Path) -> tuple[str, dict[str, dict[str, Any]], int]:
                     raise EvidenceError("dataset has missing or duplicate event_key")
                 if not row.get("symbol", "").strip() or not row.get("side", "").strip():
                     raise EvidenceError(f"dataset has missing symbol/side for {key}")
-                timestamp = _integer(row.get("signal_time_ms"), "signal_time_ms", key)
-                if timestamp >= DEVELOPMENT_CUTOFF_MS:
-                    raise EvidenceError(
-                        f"Holdout/post-cutoff dataset row rejected for event_key {key}"
+                timestamps = {
+                    field: _integer(row.get(field), field, key)
+                    for field in ("signal_time_ms", "feature_available_time_ms", "matured_at_ms")
+                }
+                if any(value >= DEVELOPMENT_CUTOFF_MS for value in timestamps.values()):
+                    rejected_fields = ", ".join(
+                        field for field, value in timestamps.items()
+                        if value >= DEVELOPMENT_CUTOFF_MS
                     )
+                    raise EvidenceError(
+                        f"Holdout/post-cutoff dataset row rejected ({rejected_fields}) for event_key {key}"
+                    )
+                timestamp = timestamps["signal_time_ms"]
                 try:
                     eligible = parse_training_eligible((row.get("training_eligible") or "").strip())
                 except StatisticalEvidenceError as exc:

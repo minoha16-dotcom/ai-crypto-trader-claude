@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from scripts.vike_oos_double_cost_stress import EvidenceError, build_evidence, sha256_file
+from scripts.vike_oos_double_cost_stress import EvidenceError, build_evidence, sha256_file, _load_dataset
 
-FIELDS = ["event_key", "signal_time_ms", "training_eligible", "symbol", "side",
+FIELDS = ["event_key", "signal_time_ms", "feature_available_time_ms", "matured_at_ms", "training_eligible", "symbol", "side",
           "gross_r", "fees_r", "slippage_r", "funding_r", "net_r"]
 
 
@@ -21,6 +21,8 @@ def evidence_files(tmp_path):
             rows.append({
                 "event_key": f"BTCUSDT|LONG|{index}",
                 "signal_time_ms": str(1700000000000 + bucket * 900000),
+                "feature_available_time_ms": str(1700000000000 + bucket * 900000),
+                "matured_at_ms": str(1700000000000 + bucket * 900000 + 1),
                 "training_eligible": "1", "symbol": "BTCUSDT", "side": "LONG",
                 "gross_r": str(net + 0.025), "fees_r": "0.01", "slippage_r": "0.01",
                 "funding_r": "0.005", "net_r": str(net),
@@ -201,3 +203,27 @@ def test_rejects_ineligible_dataset_row_at_development_cutoff(evidence_files):
 
     with pytest.raises(EvidenceError, match="Holdout/post-cutoff.*BTCUSDT\\|LONG\\|1"):
         build_evidence(dataset, report_path)
+
+
+@pytest.mark.parametrize("timestamp_field", ["feature_available_time_ms", "matured_at_ms"])
+def test_rejects_holdout_timestamp_fields_at_cutoff(evidence_files, timestamp_field):
+    dataset, _, rows, _ = evidence_files
+    rows[0][timestamp_field] = "1777593600000"
+    with dataset.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    with pytest.raises(EvidenceError, match=rf"Holdout/post-cutoff.*{timestamp_field}"):
+        _load_dataset(dataset)
+
+
+def test_rejects_holdout_timestamps_even_when_training_ineligible(evidence_files):
+    dataset, _, rows, _ = evidence_files
+    rows[0]["training_eligible"] = "0"
+    rows[0]["matured_at_ms"] = "1777593600000"
+    with dataset.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    with pytest.raises(EvidenceError, match=r"Holdout/post-cutoff.*matured_at_ms"):
+        _load_dataset(dataset)
