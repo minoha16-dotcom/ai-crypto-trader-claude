@@ -2,8 +2,8 @@ import csv
 
 import pytest
 
-from scripts.vike_lr_walk_forward import CUTOFF_MS, dataset_integrity, load_rows
-from backend.ml_shadow import RAW_FEATURE_NAMES
+from scripts.vike_lr_walk_forward import CUTOFF_MS, MAX_HORIZON_MS, dataset_integrity, load_rows, evaluate_group
+from backend.ml_shadow import RAW_FEATURE_NAMES, FEATURE_NAMES
 
 
 def write_dataset(path, rows):
@@ -69,3 +69,27 @@ def test_event_identity_and_full_accounting_are_required(tmp_path):
     path.write_text(text, encoding="utf-8")
     with pytest.raises(ValueError, match="Missing required columns"):
         load_rows(path, {})
+
+
+def test_walk_forward_enforces_48_bar_training_purge_and_oos_maturity_embargo():
+    start = 1_700_000_000_000
+    rows = []
+    for i in range(600):
+        signal = start + i * 15 * 60 * 1000
+        rows.append({
+            "event_key": f"e-{i}", "symbol": "BTCUSDT", "side": "LONG",
+            "signal_time_ms": signal, "matured_at_ms": signal + MAX_HORIZON_MS,
+            "features": {name: float((i % 11) / 10.0) for name in FEATURE_NAMES},
+            "label": i % 2, "net_r": 0.1 if i % 2 else -0.05,
+            "gross_r": 0.2, "fees_r": 0.04, "slippage_r": 0.03, "funding_r": 0.01,
+        })
+    report = evaluate_group(rows, "BTCUSDT", "LONG")
+    assert report["folds_valid"] == 3
+    evaluated = [fold for fold in report["fold_reports"] if fold["verdict"] == "EVALUATED"]
+    assert len(evaluated) == 3
+    for fold in evaluated:
+        assert fold["purge_embargo_ms"] == 48 * 15 * 60 * 1000
+        assert fold["train_max_matured_at_ms"] < fold["oos_min_signal_time_ms"]
+        if fold["next_oos_start_time_ms"] is not None:
+            assert fold["oos_max_matured_at_ms"] < fold["next_oos_start_time_ms"]
+        assert fold["oos_count"] >= 30
