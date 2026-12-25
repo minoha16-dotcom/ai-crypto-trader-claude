@@ -54,6 +54,27 @@ def _flag(row, name):
     return True
 
 
+def _calibration_error(labels, probabilities, bins=10):
+    labels = np.asarray(labels, dtype=float)
+    probabilities = np.asarray(probabilities, dtype=float)
+    edges = np.linspace(0.0, 1.0, bins + 1)
+    total = len(labels)
+    weighted_error = 0.0
+    used_bins = 0
+    for index in range(bins):
+        if index == bins - 1:
+            mask = (probabilities >= edges[index]) & (probabilities <= edges[index + 1])
+        else:
+            mask = (probabilities >= edges[index]) & (probabilities < edges[index + 1])
+        if not np.any(mask):
+            continue
+        used_bins += 1
+        weighted_error += float(np.sum(mask) / total) * abs(
+            float(np.mean(labels[mask])) - float(np.mean(probabilities[mask]))
+        )
+    return {"expected_calibration_error": weighted_error, "calibration_bins_used": used_bins}
+
+
 def validate_frozen_binance_artifact(artifact):
     """Use the exact runtime validator so evaluation cannot bypass Artifact gates."""
     try:
@@ -168,6 +189,7 @@ def evaluate_bybit_rows(rows, artifact, artifact_sha256):
             slippage = np.asarray([x["slippage_r"] for x in chunk], dtype=float)
             funding = np.asarray([x["funding_r"] for x in chunk], dtype=float)
             double_cost_net = gross - 2 * fees - 2 * slippage - funding
+            calibration = _calibration_error(labels, probs)
             window_reports.append({
                 "window": index + 1, "verdict": "DESCRIPTIVE_FORWARD_WINDOW",
                 "sample_count": len(chunk), "all_mean_net_r": float(np.mean(net)),
@@ -176,6 +198,7 @@ def evaluate_bybit_rows(rows, artifact, artifact_sha256):
                 "double_cost_mean_net_r": float(np.mean(double_cost_net)),
                 "roc_auc": float(roc_auc_score(labels, probs)) if len(np.unique(labels)) == 2 else None,
                 "brier_score": float(brier_score_loss(labels, probs)),
+                **calibration,
             })
             for j, event in enumerate(chunk):
                 event["selected"] = j in selected
