@@ -13,6 +13,10 @@ import math
 from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
+from sklearn.metrics import brier_score_loss, roc_auc_score
+
+from backend.vike_statistical_evidence import StatisticalEvidenceError, temporal_block_bootstrap_metrics
 from backend.ml_shadow import (
     BAR_MS, RAW_FEATURE_NAMES, FEATURE_NAMES, ShadowModelError,
     direction_aligned_features, load_artifact, predict_probability,
@@ -51,8 +55,11 @@ def _flag(row, name):
 
 
 def validate_frozen_binance_artifact(artifact):
+    """Mirror the complete runtime artifact contract; never accept a status-only gate."""
     if not isinstance(artifact, dict):
         raise BybitEvaluationError("BINANCE_ARTIFACT_REQUIRED")
+    if artifact.get("schema_version") != 1:
+        raise BybitEvaluationError("ARTIFACT_SCHEMA_VERSION_INVALID")
     if artifact.get("market_scope") != "BINANCE_USDM_PERPETUAL":
         raise BybitEvaluationError("ARTIFACT_MUST_REMAIN_BINANCE_SCOPED")
     if artifact.get("timeframe") != TIMEFRAME:
@@ -66,6 +73,47 @@ def validate_frozen_binance_artifact(artifact):
     gate = artifact.get("quality_gate_summary")
     if not isinstance(gate, dict) or gate.get("status") != "PASSED":
         raise BybitEvaluationError("ARTIFACT_QUALITY_GATE_NOT_PASSED")
+    for key, minimum in (("walk_forward_folds", 3), ("minimum_group_examples", 200)):
+        value = gate.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            raise BybitEvaluationError("ARTIFACT_QUALITY_GATE_INVALID:" + key)
+    for key in ("top_tercile_vs_all_oos_uplift_r", "selected_net_expectancy_r", "uplift_ci_95_lower_r"):
+        value = gate.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) <= 0:
+            raise BybitEvaluationError("ARTIFACT_QUALITY_GATE_INVALID:" + key)
+    for key in ("double_costs_pass", "funding_provenance_verified", "holdout_excluded"):
+        if gate.get(key) is not True:
+            raise BybitEvaluationError("ARTIFACT_QUALITY_GATE_INVALID:" + key)
+    integrity = gate.get("dataset_integrity")
+    if not isinstance(integrity, dict) or integrity.get("dataset_sha256") != artifact.get("dataset_sha256"):
+        raise BybitEvaluationError("ARTIFACT_DATASET_HASH_EVIDENCE_MISMATCH")
+    for key in ("research_report_sha256", "independent_evidence_sha256"):
+        value = artifact.get(key)
+        if not isinstance(value, str) or len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value.lower()):
+            raise BybitEvaluationError("ARTIFACT_EVIDENCE_HASH_INVALID:" + key)
+    for key in ("double_cost_source_report_sha256", "funding_source_report_sha256"):
+        value = gate.get(key)
+        if not isinstance(value, str) or len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value.lower()):
+            raise BybitEvaluationError("ARTIFACT_EVIDENCE_HASH_INVALID:" + key)
+    if artifact.get("training_cutoff_utc") != "2026-05-01T00:00:00Z":
+        raise BybitEvaluationError("ARTIFACT_TRAINING_CUTOFF_MISMATCH")
+    if not isinstance(artifact.get("model_version"), str) or not artifact["model_version"].strip():
+        raise BybitEvaluationError("ARTIFACT_MODEL_VERSION_REQUIRED")
+    scaler, logistic = artifact.get("standard_scaler"), artifact.get("logistic_regression")
+    if not isinstance(scaler, dict) or not isinstance(logistic, dict):
+        raise BybitEvaluationError("ARTIFACT_PARAMETERS_MISSING")
+    for key in ("mean", "scale"):
+        values = scaler.get(key)
+        if not isinstance(values, list) or len(values) != len(FEATURE_NAMES):
+            raise BybitEvaluationError("ARTIFACT_SCALER_INVALID:" + key)
+        parsed = [_number({"v": value}, "v") for value in values]
+        if key == "scale" and any(value <= 0 for value in parsed):
+            raise BybitEvaluationError("ARTIFACT_SCALER_SCALE_INVALID")
+    coefficients = logistic.get("coef")
+    if not isinstance(coefficients, list) or len(coefficients) != len(FEATURE_NAMES):
+        raise BybitEvaluationError("ARTIFACT_COEFFICIENTS_INVALID")
+    [_number({"v": value}, "v") for value in coefficients]
+    _number({"v": logistic.get("intercept")}, "v")
     return True
 
 
@@ -122,6 +170,8 @@ def validate_bybit_row(row):
         "event_key": row.get("event_key", "").strip(),
         "symbol": symbol, "side": side, "signal_time_ms": signal,
         "label": int(row["label"]), "net_r": components["net_r"],
+        "gross_r": components["gross_r"], "fees_r": components["fees_r"],
+        "slippage_r": components["slippage_r"], "funding_r": components["funding_r"],
         "features": features,
     }
 
@@ -146,37 +196,76 @@ def evaluate_bybit_rows(rows, artifact, artifact_sha256):
 
     reports = []
     all_net = []
+    all_events = []
     for (symbol, side), items in sorted(grouped.items()):
         items.sort(key=lambda x: (x["signal_time_ms"], x["event_key"]))
         base, remainder = divmod(len(items), MIN_FOLDS)
         chunks = []
         cursor = 0
-        for fold_index in range(MIN_FOLDS):
-            size = base + (1 if fold_index < remainder else 0)
+        for window_index in range(MIN_FOLDS):
+            size = base + (1 if window_index < remainder else 0)
             chunks.append(items[cursor:cursor + size])
             cursor += size
-        fold_sizes = [len(chunk) for chunk in chunks]
-        fold_reports = [
-            {"fold": index + 1, "oos_count": len(chunk),
-             "mean_net_r": sum(x["net_r"] for x in chunk) / len(chunk) if chunk else None,
-             "mean_probability": sum(x["probability"] for x in chunk) / len(chunk) if chunk else None}
-            for index, chunk in enumerate(chunks)
-        ]
-        enough = len(items) >= MIN_GROUP_EXAMPLES and all(n >= MIN_FOLD_ROWS for n in fold_sizes)
+        window_reports = []
+        for index, chunk in enumerate(chunks):
+            if not chunk:
+                window_reports.append({"window": index + 1, "verdict": "EMPTY_WINDOW"})
+                continue
+            net = np.asarray([x["net_r"] for x in chunk], dtype=float)
+            probs = np.asarray([x["probability"] for x in chunk], dtype=float)
+            labels = np.asarray([x["label"] for x in chunk], dtype=int)
+            top_n = max(1, int(math.ceil(len(chunk) / 3)))
+            selected = set(np.argsort(probs)[-top_n:].tolist())
+            top_mean = float(np.mean(net[list(selected)]))
+            gross = np.asarray([x["gross_r"] for x in chunk], dtype=float)
+            fees = np.asarray([x["fees_r"] for x in chunk], dtype=float)
+            slippage = np.asarray([x["slippage_r"] for x in chunk], dtype=float)
+            funding = np.asarray([x["funding_r"] for x in chunk], dtype=float)
+            double_cost_net = gross - 2 * fees - 2 * slippage - funding
+            window_reports.append({
+                "window": index + 1, "verdict": "DESCRIPTIVE_FORWARD_WINDOW",
+                "sample_count": len(chunk), "all_mean_net_r": float(np.mean(net)),
+                "top_tercile_mean_net_r": top_mean,
+                "top_tercile_vs_all_uplift_r": top_mean - float(np.mean(net)),
+                "double_cost_mean_net_r": float(np.mean(double_cost_net)),
+                "roc_auc": float(roc_auc_score(labels, probs)) if len(np.unique(labels)) == 2 else None,
+                "brier_score": float(brier_score_loss(labels, probs)),
+            })
+            for j, event in enumerate(chunk):
+                event["selected"] = j in selected
+            all_events.extend(chunk)
         reports.append({
             "symbol": symbol, "side": side, "sample_count": len(items),
-            "fold_count": sum(n >= MIN_FOLD_ROWS for n in fold_sizes),
-            "fold_sample_counts": fold_sizes, "chronological_folds": fold_reports,
-            "mean_net_r": sum(x["net_r"] for x in items) / len(items),
-            "mean_probability": sum(x["probability"] for x in items) / len(items),
-            "statistically_sufficient": enough,
+            "evaluation_windows": window_reports,
+            "mean_net_r": float(np.mean([x["net_r"] for x in items])),
+            "mean_probability": float(np.mean([x["probability"] for x in items])),
+            "statistically_sufficient": len(items) >= MIN_GROUP_EXAMPLES and all(
+                len(chunk) >= MIN_FOLD_ROWS for chunk in chunks),
         })
         all_net.extend(x["net_r"] for x in items)
 
+    all_net_array = np.asarray(all_net, dtype=float)
+    if all_events:
+        top_n = max(1, int(math.ceil(len(all_events) / 3)))
+        ranked = sorted(range(len(all_events)), key=lambda i: (all_events[i]["probability"], all_events[i]["event_key"]))
+        selected_global = set(ranked[-top_n:])
+        for i, event in enumerate(all_events):
+            event["selected"] = i in selected_global
+    try:
+        bootstrap = temporal_block_bootstrap_metrics(all_events) if all_events else None
+    except StatisticalEvidenceError as exc:
+        bootstrap = {"verdict": "INSUFFICIENT_TEMPORAL_SUPPORT", "reason": str(exc)}
+    double_cost_values = [
+        x["gross_r"] - 2 * x["fees_r"] - 2 * x["slippage_r"] - x["funding_r"]
+        for x in all_events
+    ]
     sufficient = bool(reports) and all(x["statistically_sufficient"] for x in reports)
+    ci_pass = isinstance(bootstrap, dict) and isinstance(bootstrap.get("uplift_ci_95_lower_r"), (int, float)) and bootstrap["uplift_ci_95_lower_r"] > 0
+    double_cost_pass = bool(double_cost_values) and float(np.mean(double_cost_values)) > 0
     return {
-        "verdict": "BYBIT_INDEPENDENT_EVALUATION_SUFFICIENT_FOR_REVIEW" if sufficient
-                   else "BYBIT_EVIDENCE_INSUFFICIENT",
+        "verdict": "BYBIT_FORWARD_TRANSFER_EVIDENCE_REVIEWABLE_NOT_ARTIFACT_APPROVAL"
+                   if sufficient and ci_pass and double_cost_pass else "BYBIT_EVIDENCE_INSUFFICIENT",
+        "evaluation_design": "FROZEN_MODEL_CHRONOLOGICAL_FORWARD_WINDOWS_NOT_MODEL_WALK_FORWARD",
         "source_exchange": BYBIT_SOURCE, "market_scope": BYBIT_SCOPE,
         "timeframe": TIMEFRAME, "rows_evaluated": total,
         "artifact_market_scope": artifact["market_scope"],
@@ -185,9 +274,12 @@ def evaluate_bybit_rows(rows, artifact, artifact_sha256):
         "database_reads": False, "database_writes": False,
         "production_mutation": False, "holdout_read": False,
         "groups": reports,
-        "overall_mean_net_r": sum(all_net) / len(all_net) if all_net else None,
+        "overall_mean_net_r": float(np.mean(all_net_array)) if len(all_net_array) else None,
+        "overall_double_cost_mean_net_r": float(np.mean(double_cost_values)) if double_cost_values else None,
+        "temporal_block_bootstrap": bootstrap,
+        "positive_double_cost_expectancy": double_cost_pass,
         "acceptance_authority": False,
-        "note": "Bybit is an independent transfer-evaluation source only; this report cannot approve or register an artifact.",
+        "note": "The three chronological windows are descriptive transfer-evaluation windows, not model WFO folds. This report cannot approve or register an artifact.",
     }
 
 
