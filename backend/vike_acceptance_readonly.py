@@ -17,6 +17,7 @@ from .vike_research import (
 
 
 REQUIRED_COLUMNS = {
+    "vike_paper_positions": {"event_key", "status", "bars_observed", "data_status"},
     "vike_paper_simulations": {
         "event_key", "exit_reason", "exit_bar", "gross_r", "fees_r",
         "slippage_r", "funding_r", "net_r", "entry_reference_price",
@@ -77,6 +78,9 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
         labels = [dict(r) for r in db.execute(
             "SELECT * FROM vike_matured_labels"
         ).fetchall()]
+        positions = [dict(r) for r in db.execute(
+            "SELECT event_key,status,bars_observed,data_status FROM vike_paper_positions"
+        ).fetchall()]
 
     if since_ms is not None:
         scoped_event_keys = {
@@ -87,15 +91,36 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
         shadows = [r for r in shadows if r["event_key"] in scoped_event_keys]
         simulations = [r for r in simulations if r["event_key"] in scoped_event_keys]
         labels = [r for r in labels if r["event_key"] in scoped_event_keys]
+        positions = [r for r in positions if r["event_key"] in scoped_event_keys]
 
     event_by_key = {r["event_key"]: r for r in events}
     shadow_by_key = {r["event_key"]: r for r in shadows}
     sim_by_key = {r["event_key"]: r for r in simulations}
     label_by_key = {r["event_key"]: r for r in labels}
+    position_by_key = {r["event_key"]: r for r in positions}
     event_keys = set(event_by_key)
     shadow_keys = set(shadow_by_key)
     sim_keys = set(sim_by_key)
     label_keys = set(label_by_key)
+    # An opportunity without a simulation is not a failure when its persisted
+    # Paper position is still inside the 48-bar horizon and has no data-gap flag.
+    pending_event_keys = event_keys - sim_keys
+    def _valid_pending_position(position):
+        if position.get("status") != "OPEN":
+            return False
+        if position.get("data_status") not in ("WAITING_FOR_CLOSED_BAR", "OK"):
+            return False
+        try:
+            bars_observed = int(position.get("bars_observed"))
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return 0 <= bars_observed < HORIZON_BARS
+
+    valid_pending_keys = {
+        key for key in pending_event_keys
+        if key in position_by_key and _valid_pending_position(position_by_key[key])
+    }
+    unaccounted_pending_keys = pending_event_keys - valid_pending_keys
 
     shadow_identity_mismatches = sum(
         1 for key in event_keys & shadow_keys
@@ -281,12 +306,15 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
         "simulation_identity_matches_opportunity": simulation_identity_mismatches == 0,
         "label_identity_matches_simulation": label_keys <= sim_keys and label_identity_mismatches == 0,
         "all_closed_simulations_have_labels": closed_keys <= label_keys,
-        "v3_simulations_present": bool(v3_rows),
-        "v3_simulation_accounting_valid": bool(v3_rows) and not invalid_v3,
+        "v3_simulations_present": (
+            bool(v3_rows) or (bool(pending_event_keys) and not unaccounted_pending_keys)
+        ),
+        "v3_pending_positions_valid": not unaccounted_pending_keys,
+        "v3_simulation_accounting_valid": not invalid_v3,
+        # No label is due until a V3 simulation has closed. Once closed, every
+        # such simulation must have its matching, correctly-accounted label.
         "v3_matured_label_accounting_valid": (
-            bool(v3_label_keys)
-            and v3_closed_keys <= v3_label_keys
-            and not label_formula_mismatches
+            v3_closed_keys <= v3_label_keys and not label_formula_mismatches
         ),
         "shadow_outcome_lifecycle_consistent": not shadow_lifecycle_mismatches,
         "v3_label_exit_bar_consistent": not label_exit_bar_mismatches,
@@ -316,6 +344,9 @@ def acceptance_report_read_only(*, since_ms: int | None = None):
             "opportunities": len(events), "shadow_observations": len(shadows),
             "paper_simulations": len(simulations), "matured_labels": len(labels),
             "v3_simulations": len(v3_rows), "invalid_v3_simulations": len(invalid_v3),
+            "opportunities_pending_maturity": len(valid_pending_keys),
+            "unaccounted_pending_opportunities": len(unaccounted_pending_keys),
+            "open_paper_positions": sum(1 for r in positions if r.get("status") == "OPEN"),
             "legacy_matured_labels": legacy_label_rows,
             "v3_matured_labels": len(v3_label_keys),
             "closed_v3_simulations_missing_v3_label": len(v3_closed_keys - v3_label_keys),
