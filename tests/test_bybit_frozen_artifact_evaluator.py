@@ -18,7 +18,7 @@ def artifact(scope="BINANCE_USDM_PERPETUAL"):
 
 
 def row(**overrides):
-    signal = 1793492100000  # closed 15m boundary after 2026-11-01
+    signal = 1793492099999  # closed 15m boundary after 2026-11-01
     result = {
         "event_key": "bybit|BTCUSDT|LONG|1",
         "source_exchange": "bybit_linear",
@@ -26,7 +26,7 @@ def row(**overrides):
         "timeframe": "15m", "symbol": "BTCUSDT", "side": "LONG",
         "signal_time_ms": str(signal), "feature_available_time_ms": str(signal),
         "htf_1h_close_time_ms": "1793491199999",
-        "htf_4h_close_time_ms": "1793487599999",
+        "htf_4h_close_time_ms": "1793491199999",
         "matured_at_ms": str(signal + 900000),
         "training_eligible": "0", "label": "1",
         "gross_r": "0.5", "fees_r": "0.05", "slippage_r": "0.02",
