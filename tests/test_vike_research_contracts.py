@@ -326,12 +326,15 @@ def test_grouped_wfo_rejects_small_symbol_direction_group():
     assert report["folds_valid"] == 0
 
 
-def test_wfo_training_labels_must_mature_before_oos_window():
+def test_wfo_training_labels_must_mature_before_oos_window_and_failed_fold_blocks_group():
     report = wfo.evaluate_group(_wfo_rows(240), "BTCUSDT", "LONG")
     evaluated = [f for f in report["fold_reports"] if f["verdict"] == "EVALUATED"]
-    assert len(evaluated) == 3
+    assert len(evaluated) == 2
+    assert report["verdict"] == "REJECTED_INSUFFICIENT_VALID_FOLDS"
+    assert report["fold_reports"][0]["verdict"] == "REJECTED_INSUFFICIENT_MATURED_TRAINING_ROWS"
     for fold in evaluated:
         assert fold["train_max_matured_at_ms"] < fold["oos_min_signal_time_ms"]
+        assert fold["purge_embargo_ms"] == 48 * 15 * 60 * 1000
 
 
 def test_wfo_rejects_any_post_cutoff_or_holdout_timestamp(tmp_path):
