@@ -24,6 +24,15 @@ CUTOFF_MS = 1777593600000
 MAX_HORIZON_MS = 48 * BAR_MS
 MIN_GROUP_SAMPLES, MIN_TRAIN_SAMPLES, MIN_OOS_SAMPLES_PER_FOLD, FOLDS = 200, 100, 30, 3
 
+
+class ResearchInputError(ValueError):
+    """Structured fail-closed input error with row and field provenance."""
+    def __init__(self, code, row_number, field):
+        self.audit = {"verdict": "REJECTED_INPUT_INTEGRITY", "error_code": code,
+                      "row_number": row_number, "field": field}
+        super().__init__(code)
+
+
 def _safe_timestamp(row, field):
     raw = str(row.get(field, "")).strip()
     if not raw:
@@ -45,12 +54,14 @@ def dataset_integrity(path):
         required={"signal_time_ms","feature_available_time_ms","matured_at_ms"}
         missing=required.difference(reader.fieldnames or [])
         if missing: raise ValueError("Missing required columns: "+", ".join(sorted(missing)))
-        for row in reader:
+        for row_number, row in enumerate(reader, start=2):
             count+=1
             ts=_safe_timestamp(row,"signal_time_ms")
             available=_safe_timestamp(row,"feature_available_time_ms")
-            if ts is None or available is None:
-                raise ValueError("INVALID_OR_MISSING_SIGNAL_OR_FEATURE_TIMESTAMP")
+            if ts is None:
+                raise ResearchInputError("INVALID_OR_MISSING_SIGNAL_OR_FEATURE_TIMESTAMP", row_number, "signal_time_ms")
+            if available is None:
+                raise ResearchInputError("INVALID_OR_MISSING_SIGNAL_OR_FEATURE_TIMESTAMP", row_number, "feature_available_time_ms")
             if ts>=CUTOFF_MS or available>=CUTOFF_MS:
                 raise ValueError("Input contains locked holdout or post-cutoff signal/feature timestamps; refusing the entire dataset.")
             if available>ts: raise ValueError("Feature availability occurs after signal time; refusing time leakage.")
@@ -81,12 +92,14 @@ def load_rows(path, audit=None):
         fieldnames=set(reader.fieldnames or [])
         missing=required.difference(fieldnames)
         if missing: raise ValueError("Missing required columns: "+", ".join(sorted(missing)))
-        for row in reader:
+        for row_number, row in enumerate(reader, start=2):
             counts["input_rows"]+=1
             ts=_safe_timestamp(row,"signal_time_ms")
             available=_safe_timestamp(row,"feature_available_time_ms")
-            if ts is None or available is None:
-                raise ValueError("INVALID_OR_MISSING_SIGNAL_OR_FEATURE_TIMESTAMP")
+            if ts is None:
+                raise ResearchInputError("INVALID_OR_MISSING_SIGNAL_OR_FEATURE_TIMESTAMP", row_number, "signal_time_ms")
+            if available is None:
+                raise ResearchInputError("INVALID_OR_MISSING_SIGNAL_OR_FEATURE_TIMESTAMP", row_number, "feature_available_time_ms")
             if ts>=CUTOFF_MS or available>=CUTOFF_MS:
                 raise ValueError("Input contains locked holdout or post-cutoff signal/feature timestamps; refusing the entire dataset.")
             if available>ts: raise ValueError("Feature availability occurs after signal time; refusing time leakage.")
@@ -207,11 +220,16 @@ def evaluate(rows, integrity=None):
 def main():
     parser=argparse.ArgumentParser(); parser.add_argument("--input",required=True); parser.add_argument("--output",required=True); args=parser.parse_args()
     load_audit={}
-    integrity=dataset_integrity(args.input)
-    report=evaluate(load_rows(args.input,load_audit),integrity)
-    report["row_exclusion_audit"]=load_audit
-    report["row_exclusion_audit"]["dataset_integrity_missing_maturity_rows"]=integrity["excluded_missing_maturity_rows"]
-    report["row_exclusion_audit"]["dataset_integrity_invalid_maturity_rows"]=integrity["excluded_invalid_maturity_rows"]
+    try:
+        integrity=dataset_integrity(args.input)
+        report=evaluate(load_rows(args.input,load_audit),integrity)
+        report["row_exclusion_audit"]=load_audit
+        report["row_exclusion_audit"]["dataset_integrity_missing_maturity_rows"]=integrity["excluded_missing_maturity_rows"]
+        report["row_exclusion_audit"]["dataset_integrity_invalid_maturity_rows"]=integrity["excluded_invalid_maturity_rows"]
+    except ResearchInputError as exc:
+        report=exc.audit
     Path(args.output).write_text(json.dumps(report,indent=2,sort_keys=True,allow_nan=False),encoding="utf-8")
     print(json.dumps(report,indent=2,sort_keys=True,allow_nan=False))
+    if report.get("verdict") == "REJECTED_INPUT_INTEGRITY":
+        raise SystemExit(2)
 if __name__=="__main__": main()
