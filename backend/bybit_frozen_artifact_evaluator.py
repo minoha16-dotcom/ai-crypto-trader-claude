@@ -20,7 +20,7 @@ from backend.vike_statistical_evidence import StatisticalEvidenceError, temporal
 from backend.ml_shadow import (
     BAR_MS, RAW_FEATURE_NAMES, FEATURE_NAMES, ShadowModelError,
     direction_aligned_features, load_artifact, predict_probability,
-    validate_causal_timestamps,
+    validate_causal_timestamps, validate_artifact_object,
 )
 
 BYBIT_SOURCE = "bybit_linear"
@@ -55,65 +55,11 @@ def _flag(row, name):
 
 
 def validate_frozen_binance_artifact(artifact):
-    """Mirror the complete runtime artifact contract; never accept a status-only gate."""
-    if not isinstance(artifact, dict):
-        raise BybitEvaluationError("BINANCE_ARTIFACT_REQUIRED")
-    if artifact.get("schema_version") != 1:
-        raise BybitEvaluationError("ARTIFACT_SCHEMA_VERSION_INVALID")
-    if artifact.get("market_scope") != "BINANCE_USDM_PERPETUAL":
-        raise BybitEvaluationError("ARTIFACT_MUST_REMAIN_BINANCE_SCOPED")
-    if artifact.get("timeframe") != TIMEFRAME:
-        raise BybitEvaluationError("ARTIFACT_TIMEFRAME_MISMATCH")
-    if artifact.get("model_type") != "logistic_regression":
-        raise BybitEvaluationError("ONLY_FROZEN_LOGISTIC_REGRESSION_SUPPORTED")
-    if artifact.get("feature_names") != list(FEATURE_NAMES):
-        raise BybitEvaluationError("ARTIFACT_FEATURE_SCHEMA_MISMATCH")
-    if artifact.get("artifact_status") != "SHADOW_ONLY" or artifact.get("approval") != "NOT_APPROVED_RESEARCH_SHADOW_ONLY":
-        raise BybitEvaluationError("ARTIFACT_NOT_FROZEN_RESEARCH_ONLY")
-    gate = artifact.get("quality_gate_summary")
-    if not isinstance(gate, dict) or gate.get("status") != "PASSED":
-        raise BybitEvaluationError("ARTIFACT_QUALITY_GATE_NOT_PASSED")
-    for key, minimum in (("walk_forward_folds", 3), ("minimum_group_examples", 200)):
-        value = gate.get(key)
-        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-            raise BybitEvaluationError("ARTIFACT_QUALITY_GATE_INVALID:" + key)
-    for key in ("top_tercile_vs_all_oos_uplift_r", "selected_net_expectancy_r", "uplift_ci_95_lower_r"):
-        value = gate.get(key)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) <= 0:
-            raise BybitEvaluationError("ARTIFACT_QUALITY_GATE_INVALID:" + key)
-    for key in ("double_costs_pass", "funding_provenance_verified", "holdout_excluded"):
-        if gate.get(key) is not True:
-            raise BybitEvaluationError("ARTIFACT_QUALITY_GATE_INVALID:" + key)
-    integrity = gate.get("dataset_integrity")
-    if not isinstance(integrity, dict) or integrity.get("dataset_sha256") != artifact.get("dataset_sha256"):
-        raise BybitEvaluationError("ARTIFACT_DATASET_HASH_EVIDENCE_MISMATCH")
-    for key in ("research_report_sha256", "independent_evidence_sha256"):
-        value = artifact.get(key)
-        if not isinstance(value, str) or len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value.lower()):
-            raise BybitEvaluationError("ARTIFACT_EVIDENCE_HASH_INVALID:" + key)
-    for key in ("double_cost_source_report_sha256", "funding_source_report_sha256"):
-        value = gate.get(key)
-        if not isinstance(value, str) or len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value.lower()):
-            raise BybitEvaluationError("ARTIFACT_EVIDENCE_HASH_INVALID:" + key)
-    if artifact.get("training_cutoff_utc") != "2026-05-01T00:00:00Z":
-        raise BybitEvaluationError("ARTIFACT_TRAINING_CUTOFF_MISMATCH")
-    if not isinstance(artifact.get("model_version"), str) or not artifact["model_version"].strip():
-        raise BybitEvaluationError("ARTIFACT_MODEL_VERSION_REQUIRED")
-    scaler, logistic = artifact.get("standard_scaler"), artifact.get("logistic_regression")
-    if not isinstance(scaler, dict) or not isinstance(logistic, dict):
-        raise BybitEvaluationError("ARTIFACT_PARAMETERS_MISSING")
-    for key in ("mean", "scale"):
-        values = scaler.get(key)
-        if not isinstance(values, list) or len(values) != len(FEATURE_NAMES):
-            raise BybitEvaluationError("ARTIFACT_SCALER_INVALID:" + key)
-        parsed = [_number({"v": value}, "v") for value in values]
-        if key == "scale" and any(value <= 0 for value in parsed):
-            raise BybitEvaluationError("ARTIFACT_SCALER_SCALE_INVALID")
-    coefficients = logistic.get("coef")
-    if not isinstance(coefficients, list) or len(coefficients) != len(FEATURE_NAMES):
-        raise BybitEvaluationError("ARTIFACT_COEFFICIENTS_INVALID")
-    [_number({"v": value}, "v") for value in coefficients]
-    _number({"v": logistic.get("intercept")}, "v")
+    """Use the exact runtime validator so evaluation cannot bypass Artifact gates."""
+    try:
+        validate_artifact_object(artifact)
+    except ShadowModelError as exc:
+        raise BybitEvaluationError("ARTIFACT_CONTRACT_INVALID:" + str(exc)) from exc
     return True
 
 
