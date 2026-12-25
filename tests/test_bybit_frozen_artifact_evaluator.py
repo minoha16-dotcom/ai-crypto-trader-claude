@@ -11,6 +11,9 @@ def artifact(scope="BINANCE_USDM_PERPETUAL"):
     return {
         "market_scope": scope, "timeframe": "15m",
         "model_type": "logistic_regression",
+        "artifact_status": "SHADOW_ONLY",
+        "approval": "NOT_APPROVED_RESEARCH_SHADOW_ONLY",
+        "quality_gate_summary": {"status": "PASSED"},
         "feature_names": list(FEATURE_NAMES),
         "standard_scaler": {"mean": [0.0] * len(FEATURE_NAMES), "scale": [1.0] * len(FEATURE_NAMES)},
         "logistic_regression": {"coef": [0.0] * len(FEATURE_NAMES), "intercept": 0.0},
@@ -33,6 +36,8 @@ def row(**overrides):
         "funding_r": "0.01", "net_r": "0.42",
         "cost_provenance_verified": "true",
         "funding_provenance_verified": "true",
+        "cost_provenance_sha256": "b" * 64,
+        "funding_provenance_sha256": "c" * 64,
     }
     result.update({name: "0.1" for name in RAW_FEATURE_NAMES})
     result.update({"atr_pct": "0.01", "donchian_width_pct": "0.02",
