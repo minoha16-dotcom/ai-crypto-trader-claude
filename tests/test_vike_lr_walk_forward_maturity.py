@@ -2,7 +2,7 @@ import csv
 
 import pytest
 
-from scripts.vike_lr_walk_forward import CUTOFF_MS, MAX_HORIZON_MS, dataset_integrity, load_rows, evaluate_group
+from scripts.vike_lr_walk_forward import CUTOFF_MS, MAX_HORIZON_MS, ResearchInputError, dataset_integrity, load_rows, evaluate_group
 from backend.ml_shadow import RAW_FEATURE_NAMES, FEATURE_NAMES
 
 
@@ -57,8 +57,13 @@ def test_holdout_maturity_is_rejected_even_when_training_ineligible(tmp_path):
 def test_invalid_signal_timestamp_fails_closed_with_structured_code(tmp_path):
     path = tmp_path / "labels.csv"
     write_dataset(path, [{"event_key": "e1", "signal_time_ms": "not-a-timestamp"}])
-    with pytest.raises(ValueError, match="INVALID_OR_MISSING_SIGNAL_OR_FEATURE_TIMESTAMP"):
+    with pytest.raises(ResearchInputError, match="INVALID_OR_MISSING_SIGNAL_OR_FEATURE_TIMESTAMP") as error:
         dataset_integrity(path)
+    assert error.value.audit == {
+        "verdict": "REJECTED_INPUT_INTEGRITY",
+        "error_code": "INVALID_OR_MISSING_SIGNAL_OR_FEATURE_TIMESTAMP",
+        "row_number": 2, "field": "signal_time_ms",
+    }
 
 
 def test_event_identity_and_full_accounting_are_required(tmp_path):
