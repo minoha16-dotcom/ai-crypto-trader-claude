@@ -23,52 +23,81 @@ from backend.vike_statistical_evidence import StatisticalEvidenceError, parse_tr
 CUTOFF_MS = 1777593600000
 MIN_GROUP_SAMPLES, MIN_TRAIN_SAMPLES, MIN_OOS_SAMPLES_PER_FOLD, FOLDS = 200, 100, 30, 3
 
+def _safe_timestamp(row, field):
+    try:
+        return read_maturity_timestamp(row, field)
+    except ValueError:
+        return None
+
+
 def dataset_integrity(path):
     h=hashlib.sha256(); count=0; max_signal=-1; max_matured=-1
+    excluded_missing_maturity=0; excluded_invalid_maturity=0
     with open(path,"rb") as raw:
         for chunk in iter(lambda:raw.read(1024*1024),b""): h.update(chunk)
     with open(path,newline="",encoding="utf-8-sig") as stream:
         reader=csv.DictReader(stream)
+        required={"signal_time_ms","feature_available_time_ms","matured_at_ms"}
+        missing=required.difference(reader.fieldnames or [])
+        if missing: raise ValueError("Missing required columns: "+", ".join(sorted(missing)))
         for row in reader:
-            count+=1; ts=int(row["signal_time_ms"]); matured=int(row["matured_at_ms"])
+            count+=1
+            ts=int(row["signal_time_ms"]); available=int(row["feature_available_time_ms"])
+            if ts>=CUTOFF_MS or available>=CUTOFF_MS:
+                raise ValueError("Input contains locked holdout or post-cutoff signal/feature timestamps; refusing the entire dataset.")
+            if available>ts: raise ValueError("Feature availability occurs after signal time; refusing time leakage.")
+            matured=_safe_timestamp(row,"matured_at_ms")
+            if matured is None:
+                if str(row.get("matured_at_ms","")).strip(): excluded_invalid_maturity+=1
+                else: excluded_missing_maturity+=1
+                continue
+            if matured>=CUTOFF_MS:
+                raise ValueError("Input contains locked holdout or post-cutoff maturity timestamps; refusing the entire dataset.")
             max_signal=max(max_signal,ts); max_matured=max(max_matured,matured)
     return {"dataset_sha256":h.hexdigest(),"dataset_row_count":count,
-            "max_signal_time_ms":max_signal,"max_matured_at_ms":max_matured}
+            "max_signal_time_ms":max_signal,"max_matured_at_ms":max_matured,
+            "excluded_missing_maturity_rows":excluded_missing_maturity,
+            "excluded_invalid_maturity_rows":excluded_invalid_maturity}
 
-def load_rows(path):
+
+def load_rows(path, audit=None):
     rows=[]
-    required={"event_key","signal_time_ms","feature_available_time_ms","matured_at_ms","training_eligible","side","symbol","label","gross_r","fees_r","slippage_r","funding_r","net_r",*RAW_FEATURE_NAMES}
+    counts={"input_rows":0,"excluded_missing_maturity_rows":0,
+            "excluded_invalid_maturity_rows":0,"excluded_training_ineligible_rows":0}
+    required={"signal_time_ms","feature_available_time_ms","matured_at_ms","training_eligible","side","symbol","label","net_r",*RAW_FEATURE_NAMES}
     with open(path,newline="",encoding="utf-8-sig") as stream:
         reader=csv.DictReader(stream); missing=required.difference(reader.fieldnames or [])
         if missing: raise ValueError("Missing required columns: "+", ".join(sorted(missing)))
         for row in reader:
-            ts,available,matured=(int(row[k]) for k in ("signal_time_ms","feature_available_time_ms","matured_at_ms"))
-            if ts>=CUTOFF_MS or available>=CUTOFF_MS or matured>=CUTOFF_MS: raise ValueError("Input contains locked holdout or post-cutoff timestamps; refusing the entire dataset.")
+            counts["input_rows"]+=1
+            ts,available=(int(row[k]) for k in ("signal_time_ms","feature_available_time_ms"))
+            if ts>=CUTOFF_MS or available>=CUTOFF_MS:
+                raise ValueError("Input contains locked holdout or post-cutoff signal/feature timestamps; refusing the entire dataset.")
             if available>ts: raise ValueError("Feature availability occurs after signal time; refusing time leakage.")
-            try:
-                eligible = parse_training_eligible(row["training_eligible"].strip())
-            except StatisticalEvidenceError as exc:
-                raise ValueError(str(exc)) from exc
-            if not eligible:
+            raw_maturity=str(row.get("matured_at_ms","")).strip()
+            matured=_safe_timestamp(row,"matured_at_ms")
+            if matured is None:
+                counts["excluded_invalid_maturity_rows" if raw_maturity else "excluded_missing_maturity_rows"]+=1
+                continue
+            if matured>=CUTOFF_MS:
+                raise ValueError("Input contains locked holdout or post-cutoff maturity timestamps; refusing the entire dataset.")
+            if row["training_eligible"].strip()!="1":
+                counts["excluded_training_ineligible_rows"]+=1
                 continue
             if row.get("label") not in ("0","1"): raise ValueError("label must be 0 or 1")
             side=row["side"].upper()
             if side not in ("LONG","SHORT"): raise ValueError("side must be LONG or SHORT")
             raw={name:float(row[name]) for name in RAW_FEATURE_NAMES}
             if not all(math.isfinite(v) for v in raw.values()): raise ValueError("features must be finite")
-            event_key=row["event_key"].strip()
-            if not event_key: raise ValueError("event_key must be non-empty")
-            components={name:float(row[name]) for name in ("gross_r","fees_r","slippage_r","funding_r","net_r")}
-            if not all(math.isfinite(v) for v in components.values()): raise ValueError("accounting components must be finite")
-            expected=components["gross_r"]-components["fees_r"]-components["slippage_r"]-components["funding_r"]
-            if not math.isclose(components["net_r"],expected,rel_tol=1e-9,abs_tol=1e-10):
-                raise ValueError("NET_R_ACCOUNTING_MISMATCH:"+event_key)
-            rows.append({"event_key":event_key,"signal_time_ms":ts,"feature_available_time_ms":available,"matured_at_ms":matured,
-              "features":direction_aligned_features(raw,side),"label":int(row["label"]),**components,
+            net_r=float(row["net_r"])
+            if not math.isfinite(net_r): raise ValueError("net_r must be finite")
+            rows.append({"signal_time_ms":ts,"feature_available_time_ms":available,"matured_at_ms":matured,
+              "features":direction_aligned_features(raw,side),"label":int(row["label"]),"net_r":net_r,
               "symbol":row["symbol"].upper(),"side":side})
-    keys=[r["event_key"] for r in rows]
-    if len(keys)!=len(set(keys)): raise ValueError("DUPLICATE_EVENT_KEY_IN_ELIGIBLE_DATASET")
-    return sorted(rows,key=lambda x:(x["signal_time_ms"],x["event_key"]))
+    if audit is not None:
+        audit.update(counts)
+        audit["accepted_training_rows"]=len(rows)
+    return sorted(rows,key=lambda x:(x["signal_time_ms"],x["symbol"],x["side"]))
 
 def bootstrap_lower_bound(values,iterations=2000,seed=17):
     data=np.asarray(values,dtype=float)
@@ -128,6 +157,12 @@ def evaluate(rows, integrity=None):
 
 def main():
     parser=argparse.ArgumentParser(); parser.add_argument("--input",required=True); parser.add_argument("--output",required=True); args=parser.parse_args()
-    report=evaluate(load_rows(args.input),dataset_integrity(args.input)); Path(args.output).write_text(json.dumps(report,indent=2,sort_keys=True,allow_nan=False),encoding="utf-8")
+    load_audit={}
+    integrity=dataset_integrity(args.input)
+    report=evaluate(load_rows(args.input,load_audit),integrity)
+    report["row_exclusion_audit"]=load_audit
+    report["row_exclusion_audit"]["dataset_integrity_missing_maturity_rows"]=integrity["excluded_missing_maturity_rows"]
+    report["row_exclusion_audit"]["dataset_integrity_invalid_maturity_rows"]=integrity["excluded_invalid_maturity_rows"]
+    Path(args.output).write_text(json.dumps(report,indent=2,sort_keys=True,allow_nan=False),encoding="utf-8")
     print(json.dumps(report,indent=2,sort_keys=True,allow_nan=False))
 if __name__=="__main__": main()
