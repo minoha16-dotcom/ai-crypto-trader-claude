@@ -298,9 +298,46 @@ def test_provider_identity_keeps_operational_and_historical_namespaces_distinct(
     assert monitor.PROVIDERS["bybit"]["config"]["options"]["defaultSubType"] == "linear"
     assert monitor.PROVIDERS["kucoin"]["config"]["options"]["defaultType"] == "swap"
 
-def test_binance_remains_historical_and_cannot_be_selected_for_collection():
-    with pytest.raises(ValueError, match="provider must be bybit or kucoin"):
-        asyncio.run(monitor.collect_once(provider="binance", symbols=(), timeframes=()))
+def test_binance_can_be_collected_explicitly_without_changing_default_provider(monkeypatch):
+    now = 1_800_000_000_000
+    monitor._RATE_LIMIT_COOLDOWNS.clear()
+    persisted_candles = []
+    persisted_funding = []
+    source_ids = []
+
+    monkeypatch.setattr(monitor, "_now_ms", lambda: now)
+
+    def record_candle(symbol, timeframe, candle, collected, exchange_id="binance_usdm", db=None):
+        source_ids.append(exchange_id)
+        persisted_candles.append((symbol, timeframe, candle[0]))
+        return 1
+
+    def record_funding(symbol, funding, collected, exchange_id="binance_usdm", db=None):
+        source_ids.append(exchange_id)
+        persisted_funding.append((symbol, monitor._funding_timestamp_ms(funding)))
+        return 1
+
+    monkeypatch.setattr(monitor, "_persist_candle", record_candle)
+    monkeypatch.setattr(monitor, "_persist_funding", record_funding)
+    monkeypatch.setattr(monitor, "connect", lambda: _FakeConnection())
+    monkeypatch.setattr(monitor, "_load_rate_limit_cooldown", lambda exchange_id: None)
+
+    fake = FakeExchange(now)
+    report = asyncio.run(monitor.collect_once(
+        exchange=fake, provider="binance", symbols=monitor.SYMBOLS[:1],
+        timeframes=("15m",),
+    ))
+
+    assert report["status"] == "OK"
+    assert report["source_exchange"] == "binance_usdm"
+    assert report["candles_inserted"] == 1
+    assert report["funding_inserted"] == 1
+    assert persisted_candles[0][0] == "BTC/USDT:USDT"
+    assert persisted_funding
+    assert source_ids == ["binance_usdm", "binance_usdm"]
+    # Explicit Binance collection must not switch the application's default lane.
+    assert monitor.DEFAULT_PROVIDER == "bybit"
+    assert monitor.provider_identity() == ("bybit_linear", "BYBIT_LINEAR_PERPETUAL")
 
 
 
