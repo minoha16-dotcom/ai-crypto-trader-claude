@@ -98,6 +98,8 @@ def load_rows(path, audit=None):
                 eligible=parse_training_eligible(row.get("training_eligible"))
             except (ValueError, TypeError) as exc:
                 raise ValueError("training_eligible must be explicitly 0 or 1") from exc
+            if not eligible:
+                counts["excluded_training_ineligible_rows"]+=1
             raw_maturity=str(row.get("matured_at_ms","")).strip()
             matured=_safe_timestamp(row,"matured_at_ms")
             if matured is None:
@@ -106,7 +108,6 @@ def load_rows(path, audit=None):
             if matured>=CUTOFF_MS:
                 raise ValueError("Input contains locked holdout or post-cutoff maturity timestamps; refusing the entire dataset.")
             if not eligible:
-                counts["excluded_training_ineligible_rows"]+=1
                 continue
             if row.get("label") not in ("0","1"): raise ValueError("label must be 0 or 1")
             side=row["side"].upper()
