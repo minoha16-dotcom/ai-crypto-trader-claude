@@ -37,7 +37,7 @@ def number(row, key):
     return value
 
 
-def verify_funding_attestation(path, dataset_sha256):
+def verify_funding_attestation(path, dataset_sha256, funding_stream_sha256, stream_record_count):
     try:
         evidence = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -46,6 +46,10 @@ def verify_funding_attestation(path, dataset_sha256):
         raise AuditError("FUNDING_ATTESTATION_INVALID")
     if evidence.get("dataset_sha256") != dataset_sha256:
         raise AuditError("FUNDING_ATTESTATION_DATASET_HASH_MISMATCH")
+    if evidence.get("funding_stream_sha256") != funding_stream_sha256:
+        raise AuditError("FUNDING_ATTESTATION_STREAM_HASH_MISMATCH")
+    if evidence.get("source_stream_records") != stream_record_count:
+        raise AuditError("FUNDING_ATTESTATION_STREAM_RECORD_COUNT_MISMATCH")
     if evidence.get("source_exchange") != EXPECTED_SOURCE or evidence.get("market_scope") != EXPECTED_SCOPE:
         raise AuditError("FUNDING_ATTESTATION_SOURCE_IDENTITY_MISMATCH")
     if evidence.get("verdict") != "VERIFIED":
@@ -57,7 +61,10 @@ def verify_funding_attestation(path, dataset_sha256):
         raise AuditError("FUNDING_COVERAGE_COUNTS_INVALID")
     if expected < 0 or observed != expected or missing != 0:
         raise AuditError("FUNDING_COVERAGE_INCOMPLETE")
-    return {"attestation_sha256": sha256_file(path), "expected_records": expected,
+    if observed != stream_record_count:
+        raise AuditError("FUNDING_ATTESTATION_STREAM_RECORD_COUNT_MISMATCH")
+    return {"attestation_sha256": sha256_file(path), "funding_stream_sha256": funding_stream_sha256,
+            "source_stream_records": stream_record_count, "expected_records": expected,
             "observed_records": observed, "missing_records": missing}
 
 
@@ -65,7 +72,8 @@ def load_rows(path):
     dataset_sha = sha256_file(path)
     required = {
         "event_key", "source_exchange", "market_scope", "symbol", "side",
-        "signal_time_ms", "feature_available_time_ms", "matured_at_ms",
+        "signal_time_ms", "feature_available_time_ms", "entry_time_ms", "exit_time_ms",
+        "matured_at_ms", "funding_events_applied", "funding_event_keys",
         "training_eligible", "gross_r", "fees_r", "slippage_r", "funding_r", "net_r",
     }
     rows = []
@@ -93,10 +101,22 @@ def load_rows(path):
             # Check every row, including training_eligible=0, before any filtering.
             if signal >= CUTOFF_MS or available >= CUTOFF_MS or matured >= CUTOFF_MS:
                 raise AuditError("LOCKED_HOLDOUT_OR_POST_CUTOFF_TIMESTAMP")
+            entry = int(row["entry_time_ms"])
+            exit_time = int(row["exit_time_ms"])
             if available > signal:
                 raise AuditError("FEATURE_TIME_LEAKAGE")
-            if matured < signal:
-                raise AuditError("MATURITY_PRECEDES_SIGNAL")
+            if entry < signal or exit_time <= entry or matured < exit_time:
+                raise AuditError("INVALID_ENTRY_EXIT_MATURITY_ORDER")
+            try:
+                event_keys = json.loads(row["funding_event_keys"])
+                applied_count = int(row["funding_events_applied"])
+            except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise AuditError("FUNDING_EVENT_IDENTITY_INVALID") from exc
+            if not isinstance(event_keys, list) or any(not isinstance(k, str) or not k.strip() for k in event_keys):
+                raise AuditError("FUNDING_EVENT_IDENTITY_INVALID")
+            if len(event_keys) != len(set(event_keys)) or applied_count != len(event_keys):
+                raise AuditError("FUNDING_EVENT_COUNT_MISMATCH")
+            row["_funding_event_keys"] = event_keys
             if row["training_eligible"].strip() not in ("0", "1"):
                 raise AuditError("TRAINING_ELIGIBLE_INVALID")
             values = {name: number(row, name) for name in
@@ -109,6 +129,52 @@ def load_rows(path):
     if not rows:
         raise AuditError("EMPTY_DATASET")
     return dataset_sha, rows
+
+def verify_funding_stream(path, rows):
+    stream_sha = sha256_file(path)
+    required = {"funding_event_key", "source_exchange", "market_scope",
+                "symbol", "funding_time_ms", "funding_rate"}
+    stream = {}
+    with Path(path).open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.DictReader(handle)
+        missing = required.difference(reader.fieldnames or [])
+        if missing:
+            raise AuditError("FUNDING_STREAM_MISSING_COLUMNS:" + ",".join(sorted(missing)))
+        for item in reader:
+            key = item["funding_event_key"].strip()
+            if not key or key in stream:
+                raise AuditError("FUNDING_STREAM_DUPLICATE_OR_EMPTY_EVENT_KEY")
+            if item["source_exchange"].strip().lower() != EXPECTED_SOURCE:
+                raise AuditError("FUNDING_STREAM_SOURCE_IDENTITY_MISMATCH")
+            if item["market_scope"].strip() != EXPECTED_SCOPE:
+                raise AuditError("FUNDING_STREAM_MARKET_SCOPE_MISMATCH")
+            symbol = item["symbol"].strip().upper()
+            try:
+                timestamp = int(item["funding_time_ms"])
+                rate = float(item["funding_rate"])
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise AuditError("FUNDING_STREAM_INVALID_RECORD") from exc
+            if not symbol or timestamp <= 0 or not math.isfinite(rate):
+                raise AuditError("FUNDING_STREAM_INVALID_RECORD")
+            stream[key] = {"symbol": symbol, "funding_time_ms": timestamp, "funding_rate": rate}
+
+    reconciled = 0
+    for row in rows:
+        expected = {
+            key for key, item in stream.items()
+            if item["symbol"] == row["symbol"].strip().upper()
+            and int(row["entry_time_ms"]) < item["funding_time_ms"] <= int(row["exit_time_ms"])
+        }
+        actual = set(row["_funding_event_keys"])
+        if actual != expected:
+            raise AuditError("FUNDING_ROW_STREAM_RECONCILIATION_MISMATCH:" + row["event_key"])
+        if int(row["funding_events_applied"]) != len(expected):
+            raise AuditError("FUNDING_EVENT_COUNT_MISMATCH:" + row["event_key"])
+        reconciled += 1
+    return {"funding_stream_sha256": stream_sha, "source_stream_records": len(stream),
+            "label_rows_reconciled": reconciled, "row_level_event_identity_verified": True,
+            "cashflow_conversion_independently_recomputed": False}
+
 
 
 def summarize(rows, keys):
@@ -131,9 +197,13 @@ def summarize(rows, keys):
     return output
 
 
-def run_audit(input_path, funding_attestation_path, output_dir):
+def run_audit(input_path, funding_attestation_path, funding_stream_path, output_dir):
     dataset_sha, rows = load_rows(input_path)
-    funding = verify_funding_attestation(funding_attestation_path, dataset_sha)
+    funding_stream = verify_funding_stream(funding_stream_path, rows)
+    funding = verify_funding_attestation(funding_attestation_path, dataset_sha,
+                                         funding_stream["funding_stream_sha256"],
+                                         funding_stream["source_stream_records"])
+    funding.update(funding_stream)
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     reports = {
@@ -170,9 +240,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True)
     parser.add_argument("--funding-attestation", required=True)
+    parser.add_argument("--funding-stream", required=True,
+                        help="Row-level Binance funding observations with immutable funding_event_key values")
     parser.add_argument("--output-dir", required=True)
     args = parser.parse_args()
-    print(json.dumps(run_audit(args.input, args.funding_attestation, args.output_dir),
+    print(json.dumps(run_audit(args.input, args.funding_attestation, args.funding_stream, args.output_dir),
                      indent=2, sort_keys=True))
 
 
