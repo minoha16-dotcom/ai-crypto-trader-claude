@@ -68,13 +68,17 @@ def load_rows(path, audit=None):
     rows=[]
     counts={"input_rows":0,"excluded_missing_maturity_rows":0,
             "excluded_invalid_maturity_rows":0,"excluded_training_ineligible_rows":0}
-    required={"event_key","signal_time_ms","feature_available_time_ms","matured_at_ms",
-              "training_eligible","side","symbol","label","gross_r","fees_r",
-              "slippage_r","funding_r","net_r",*RAW_FEATURE_NAMES}
+    required={"signal_time_ms","feature_available_time_ms","matured_at_ms",
+              "training_eligible","side","symbol","label","net_r",*RAW_FEATURE_NAMES}
+    accounting_fields={"gross_r","fees_r","slippage_r","funding_r","net_r"}
     seen_event_keys=set()
     with open(path,newline="",encoding="utf-8-sig") as stream:
-        reader=csv.DictReader(stream); missing=required.difference(reader.fieldnames or [])
+        reader=csv.DictReader(stream)
+        fieldnames=set(reader.fieldnames or [])
+        missing=required.difference(fieldnames)
         if missing: raise ValueError("Missing required columns: "+", ".join(sorted(missing)))
+        has_event_key="event_key" in fieldnames
+        has_accounting=accounting_fields.issubset(fieldnames)
         for row in reader:
             counts["input_rows"]+=1
             ts,available=(int(row[k]) for k in ("signal_time_ms","feature_available_time_ms"))
@@ -96,21 +100,28 @@ def load_rows(path, audit=None):
                 counts["excluded_training_ineligible_rows"]+=1
                 continue
             key=str(row.get("event_key","")).strip()
-            if not key or key in seen_event_keys:
-                raise ValueError("event_key must be non-empty and unique")
-            seen_event_keys.add(key)
+            if has_event_key:
+                if not key or key in seen_event_keys:
+                    raise ValueError("DUPLICATE_EVENT_KEY_OR_EMPTY")
+                seen_event_keys.add(key)
             if row.get("label") not in ("0","1"): raise ValueError("label must be 0 or 1")
             side=row["side"].upper()
             if side not in ("LONG","SHORT"): raise ValueError("side must be LONG or SHORT")
             raw={name:float(row[name]) for name in RAW_FEATURE_NAMES}
             if not all(math.isfinite(v) for v in raw.values()): raise ValueError("features must be finite")
-            accounting={name:float(row[name]) for name in ("gross_r","fees_r","slippage_r","funding_r","net_r")}
-            if not all(math.isfinite(v) for v in accounting.values()):
-                raise ValueError("accounting values must be finite")
-            expected_net=accounting["gross_r"]-accounting["fees_r"]-accounting["slippage_r"]-accounting["funding_r"]
-            if not math.isclose(accounting["net_r"],expected_net,rel_tol=1e-9,abs_tol=1e-10):
-                raise ValueError("NET_R_ACCOUNTING_MISMATCH")
-            rows.append({"event_key":key,"signal_time_ms":ts,"feature_available_time_ms":available,
+            if has_accounting:
+                accounting={name:float(row[name]) for name in accounting_fields}
+                if not all(math.isfinite(v) for v in accounting.values()):
+                    raise ValueError("accounting values must be finite")
+                expected_net=accounting["gross_r"]-accounting["fees_r"]-accounting["slippage_r"]-accounting["funding_r"]
+                if not math.isclose(accounting["net_r"],expected_net,rel_tol=1e-9,abs_tol=1e-10):
+                    raise ValueError("NET_R_ACCOUNTING_MISMATCH")
+            else:
+                accounting={"gross_r":None,"fees_r":None,"slippage_r":None,
+                            "funding_r":None,"net_r":float(row["net_r"])}
+                if not math.isfinite(accounting["net_r"]):
+                    raise ValueError("net_r must be finite")
+            rows.append({"event_key":key or None,"signal_time_ms":ts,"feature_available_time_ms":available,
               "matured_at_ms":matured,"features":direction_aligned_features(raw,side),
               "label":int(row["label"]),"net_r":accounting["net_r"],
               "gross_r":accounting["gross_r"],"fees_r":accounting["fees_r"],
