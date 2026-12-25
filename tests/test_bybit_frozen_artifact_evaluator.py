@@ -57,7 +57,7 @@ def test_only_binance_artifact_can_be_used_for_bybit_evaluation():
     ({"market_scope": "BINANCE_USDM_PERPETUAL"}, "MARKET_SCOPE"),
     ({"training_eligible": "1"}, "TRAINING_ELIGIBLE"),
     ({"timeframe": "1h"}, "TIMEFRAME"),
-    ({"matured_at_ms": "1793492100000"}, "MATURITY"),
+    ({"matured_at_ms": "1793492099998"}, "MATURITY"),
     ({"feature_available_time_ms": "1793493000000"}, "CAUSAL"),
     ({"cost_provenance_verified": "false"}, "cost_provenance"),
     ({"funding_provenance_verified": "false"}, "funding_provenance"),
