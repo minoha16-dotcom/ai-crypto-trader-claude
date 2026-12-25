@@ -24,10 +24,14 @@ CUTOFF_MS = 1777593600000
 MIN_GROUP_SAMPLES, MIN_TRAIN_SAMPLES, MIN_OOS_SAMPLES_PER_FOLD, FOLDS = 200, 100, 30, 3
 
 def _safe_timestamp(row, field):
-    try:
-        return read_maturity_timestamp(row, field)
-    except ValueError:
+    raw = str(row.get(field, "")).strip()
+    if not raw:
         return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if value > 0 else None
 
 
 def dataset_integrity(path):
