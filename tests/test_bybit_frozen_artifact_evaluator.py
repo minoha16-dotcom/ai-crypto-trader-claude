@@ -95,5 +95,5 @@ def test_small_bybit_sample_is_diagnostic_not_accepted():
 def test_status_only_artifact_quality_gate_is_rejected():
     candidate = artifact()
     candidate["quality_gate_summary"] = {"status": "PASSED"}
-    with pytest.raises(BybitEvaluationError, match="QUALITY_GATE_INVALID"):
+    with pytest.raises(BybitEvaluationError, match="ARTIFACT_CONTRACT_INVALID"):
         validate_frozen_binance_artifact(candidate)
