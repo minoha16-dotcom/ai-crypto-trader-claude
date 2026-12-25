@@ -580,8 +580,8 @@ async def collect_once(
 ):
     """Collect one provider-isolated public-data pass; no orders or private APIs."""
     selected_provider = str(provider or DEFAULT_PROVIDER).strip().lower()
-    if selected_provider not in ("bybit", "kucoin"):
-        raise ValueError("provider must be bybit or kucoin")
+    if selected_provider not in ("bybit", "kucoin", "binance"):
+        raise ValueError("provider must be bybit, kucoin, or binance")
     exchange_id, _ = provider_identity(selected_provider)
     # Prevent concurrent dashboard requests from creating parallel venue bursts.
     await _COLLECTION_LOCK.acquire()
@@ -781,7 +781,9 @@ async def collect_once(
     }
 
 
-async def run_loop(interval_seconds=60, max_backoff_seconds=900, stop_after_cycles=None):
+async def run_loop(
+    interval_seconds=60, max_backoff_seconds=900, stop_after_cycles=None, provider=None
+):
     """Opt-in polling loop with bounded exponential backoff after failed cycles."""
     if interval_seconds < 15:
         raise ValueError("interval_seconds must be at least 15")
@@ -792,7 +794,7 @@ async def run_loop(interval_seconds=60, max_backoff_seconds=900, stop_after_cycl
     backoff = interval_seconds
     while stop_after_cycles is None or cycles < stop_after_cycles:
         try:
-            report = await collect_once()
+            report = await collect_once(provider=provider)
         except Exception as exc:
             # A rate-limit cooldown is a failed cycle, not a reason to terminate
             # the explicitly enabled monitor loop.
@@ -816,7 +818,10 @@ def main():
     parser.add_argument("--once", action="store_true", help="run one collection cycle and exit")
     parser.add_argument("--loop", action="store_true", help="explicitly opt in to continuous polling")
     parser.add_argument("--interval-seconds", type=int, default=60)
-    parser.add_argument("--provider", choices=("bybit", "kucoin"), default=DEFAULT_PROVIDER)
+    parser.add_argument(
+        "--provider", choices=("bybit", "kucoin", "binance"), default=DEFAULT_PROVIDER,
+        help="explicit market-data source; Binance remains isolated from the app's Bybit default",
+    )
     args = parser.parse_args()
     if not args.once and not args.loop:
         parser.error("choose --once or explicitly opt in with --loop")
@@ -826,7 +831,7 @@ def main():
         report = asyncio.run(collect_once(provider=args.provider))
         print(report)
     else:
-        asyncio.run(run_loop(interval_seconds=args.interval_seconds))
+        asyncio.run(run_loop(interval_seconds=args.interval_seconds, provider=args.provider))
 
 
 if __name__ == "__main__":
