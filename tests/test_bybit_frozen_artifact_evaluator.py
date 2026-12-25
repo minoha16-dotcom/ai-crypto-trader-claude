@@ -8,12 +8,23 @@ from backend.ml_shadow import FEATURE_NAMES, RAW_FEATURE_NAMES
 
 
 def artifact(scope="BINANCE_USDM_PERPETUAL"):
+    digest = "a" * 64
     return {
-        "market_scope": scope, "timeframe": "15m",
-        "model_type": "logistic_regression",
+        "schema_version": 1, "market_scope": scope, "timeframe": "15m",
+        "model_type": "logistic_regression", "model_version": "test-lr-v1",
+        "training_cutoff_utc": "2026-05-01T00:00:00Z", "dataset_sha256": digest,
+        "research_report_sha256": "b" * 64, "independent_evidence_sha256": "c" * 64,
         "artifact_status": "SHADOW_ONLY",
         "approval": "NOT_APPROVED_RESEARCH_SHADOW_ONLY",
-        "quality_gate_summary": {"status": "PASSED"},
+        "quality_gate_summary": {
+            "status": "PASSED", "walk_forward_folds": 3, "minimum_group_examples": 200,
+            "top_tercile_vs_all_oos_uplift_r": 0.1, "selected_net_expectancy_r": 0.1,
+            "uplift_ci_95_lower_r": 0.01, "double_costs_pass": True,
+            "funding_provenance_verified": True, "holdout_excluded": True,
+            "dataset_integrity": {"dataset_sha256": digest},
+            "double_cost_source_report_sha256": "d" * 64,
+            "funding_source_report_sha256": "e" * 64,
+        },
         "feature_names": list(FEATURE_NAMES),
         "standard_scaler": {"mean": [0.0] * len(FEATURE_NAMES), "scale": [1.0] * len(FEATURE_NAMES)},
         "logistic_regression": {"coef": [0.0] * len(FEATURE_NAMES), "intercept": 0.0},
@@ -80,3 +91,9 @@ def test_small_bybit_sample_is_diagnostic_not_accepted():
     assert report["bybit_training_performed"] is False
     assert report["database_writes"] is False
     assert report["acceptance_authority"] is False
+
+def test_status_only_artifact_quality_gate_is_rejected():
+    candidate = artifact()
+    candidate["quality_gate_summary"] = {"status": "PASSED"}
+    with pytest.raises(BybitEvaluationError, match="QUALITY_GATE_INVALID"):
+        validate_frozen_binance_artifact(candidate)
