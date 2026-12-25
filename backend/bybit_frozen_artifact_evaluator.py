@@ -245,12 +245,6 @@ def evaluate_bybit_rows(rows, artifact, artifact_sha256):
         all_net.extend(x["net_r"] for x in items)
 
     all_net_array = np.asarray(all_net, dtype=float)
-    if all_events:
-        top_n = max(1, int(math.ceil(len(all_events) / 3)))
-        ranked = sorted(range(len(all_events)), key=lambda i: (all_events[i]["probability"], all_events[i]["event_key"]))
-        selected_global = set(ranked[-top_n:])
-        for i, event in enumerate(all_events):
-            event["selected"] = i in selected_global
     try:
         bootstrap = temporal_block_bootstrap_metrics(all_events) if all_events else None
     except StatisticalEvidenceError as exc:
