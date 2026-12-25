@@ -7,16 +7,20 @@ from backend.ml_shadow import RAW_FEATURE_NAMES
 
 
 def write_dataset(path, rows):
-    fields = ["signal_time_ms", "feature_available_time_ms", "matured_at_ms",
-              "training_eligible", "side", "symbol", "label", "net_r", *RAW_FEATURE_NAMES]
+    fields = ["event_key", "signal_time_ms", "feature_available_time_ms", "matured_at_ms",
+              "training_eligible", "side", "symbol", "label",
+              "gross_r", "fees_r", "slippage_r", "funding_r", "net_r", *RAW_FEATURE_NAMES]
     with path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         for item in rows:
             row = {name: "0.1" for name in fields}
-            row.update({"signal_time_ms": "1000", "feature_available_time_ms": "1000",
+            row.update({"event_key": f"event-{len(list(path.parent.glob('*.csv')))}-{item.get('event_key', 'x')}-{len(item)}",
+                        "signal_time_ms": "1000", "feature_available_time_ms": "1000",
                         "matured_at_ms": "2000", "training_eligible": "1",
-                        "side": "LONG", "symbol": "BTCUSDT", "label": "1", "net_r": "0.2",
+                        "side": "LONG", "symbol": "BTCUSDT", "label": "1",
+                        "gross_r": "0.28", "fees_r": "0.04", "slippage_r": "0.03",
+                        "funding_r": "0.01", "net_r": "0.2",
                         "atr_pct": "0.01", "donchian_width_pct": "0.02",
                         "volume_ratio": "1", "rsi14": "0.5"})
             row.update(item)
@@ -25,7 +29,7 @@ def write_dataset(path, rows):
 
 def test_missing_and_invalid_maturity_are_excluded_and_counted(tmp_path):
     path = tmp_path / "labels.csv"
-    write_dataset(path, [{"matured_at_ms": ""}, {"matured_at_ms": "bad"}])
+    write_dataset(path, [{"event_key": "e1", "matured_at_ms": ""}, {"event_key": "e2", "matured_at_ms": "bad"}])
     audit = {}
     assert load_rows(path, audit) == []
     assert audit["input_rows"] == 2
@@ -38,7 +42,7 @@ def test_missing_and_invalid_maturity_are_excluded_and_counted(tmp_path):
 
 def test_holdout_signal_is_rejected_even_when_training_ineligible_and_maturity_missing(tmp_path):
     path = tmp_path / "labels.csv"
-    write_dataset(path, [{"signal_time_ms": str(CUTOFF_MS), "training_eligible": "0",
+    write_dataset(path, [{"event_key": "e1", "signal_time_ms": str(CUTOFF_MS), "training_eligible": "0",
                           "matured_at_ms": ""}])
     with pytest.raises(ValueError, match="locked holdout"):
         load_rows(path, {})
@@ -46,6 +50,22 @@ def test_holdout_signal_is_rejected_even_when_training_ineligible_and_maturity_m
 
 def test_holdout_maturity_is_rejected_even_when_training_ineligible(tmp_path):
     path = tmp_path / "labels.csv"
-    write_dataset(path, [{"training_eligible": "0", "matured_at_ms": str(CUTOFF_MS)}])
+    write_dataset(path, [{"event_key": "e1", "training_eligible": "0", "matured_at_ms": str(CUTOFF_MS)}])
     with pytest.raises(ValueError, match="locked holdout"):
+        load_rows(path, {})
+
+def test_invalid_signal_timestamp_fails_closed_with_structured_code(tmp_path):
+    path = tmp_path / "labels.csv"
+    write_dataset(path, [{"event_key": "e1", "signal_time_ms": "not-a-timestamp"}])
+    with pytest.raises(ValueError, match="INVALID_OR_MISSING_SIGNAL_OR_FEATURE_TIMESTAMP"):
+        dataset_integrity(path)
+
+
+def test_event_identity_and_full_accounting_are_required(tmp_path):
+    path = tmp_path / "labels.csv"
+    write_dataset(path, [{"event_key": "e1"}])
+    text = path.read_text(encoding="utf-8")
+    text = text.replace("event_key,", "")
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing required columns"):
         load_rows(path, {})
