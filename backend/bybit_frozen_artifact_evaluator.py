@@ -61,6 +61,11 @@ def validate_frozen_binance_artifact(artifact):
         raise BybitEvaluationError("ONLY_FROZEN_LOGISTIC_REGRESSION_SUPPORTED")
     if artifact.get("feature_names") != list(FEATURE_NAMES):
         raise BybitEvaluationError("ARTIFACT_FEATURE_SCHEMA_MISMATCH")
+    if artifact.get("artifact_status") != "SHADOW_ONLY" or artifact.get("approval") != "NOT_APPROVED_RESEARCH_SHADOW_ONLY":
+        raise BybitEvaluationError("ARTIFACT_NOT_FROZEN_RESEARCH_ONLY")
+    gate = artifact.get("quality_gate_summary")
+    if not isinstance(gate, dict) or gate.get("status") != "PASSED":
+        raise BybitEvaluationError("ARTIFACT_QUALITY_GATE_NOT_PASSED")
     return True
 
 
@@ -107,6 +112,10 @@ def validate_bybit_row(row):
 
     _flag(row, "cost_provenance_verified")
     _flag(row, "funding_provenance_verified")
+    for digest_name in ("cost_provenance_sha256", "funding_provenance_sha256"):
+        digest = str(row.get(digest_name, "")).strip().lower()
+        if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+            raise BybitEvaluationError(digest_name + ":INVALID_SHA256")
     raw = {name: _number(row, name) for name in RAW_FEATURE_NAMES}
     features = direction_aligned_features(raw, side)
     return {
@@ -139,14 +148,25 @@ def evaluate_bybit_rows(rows, artifact, artifact_sha256):
     all_net = []
     for (symbol, side), items in sorted(grouped.items()):
         items.sort(key=lambda x: (x["signal_time_ms"], x["event_key"]))
-        chunks = [chunk for chunk in
-                  (items[i::MIN_FOLDS] for i in range(MIN_FOLDS))]
+        base, remainder = divmod(len(items), MIN_FOLDS)
+        chunks = []
+        cursor = 0
+        for fold_index in range(MIN_FOLDS):
+            size = base + (1 if fold_index < remainder else 0)
+            chunks.append(items[cursor:cursor + size])
+            cursor += size
         fold_sizes = [len(chunk) for chunk in chunks]
+        fold_reports = [
+            {"fold": index + 1, "oos_count": len(chunk),
+             "mean_net_r": sum(x["net_r"] for x in chunk) / len(chunk) if chunk else None,
+             "mean_probability": sum(x["probability"] for x in chunk) / len(chunk) if chunk else None}
+            for index, chunk in enumerate(chunks)
+        ]
         enough = len(items) >= MIN_GROUP_EXAMPLES and all(n >= MIN_FOLD_ROWS for n in fold_sizes)
         reports.append({
             "symbol": symbol, "side": side, "sample_count": len(items),
             "fold_count": sum(n >= MIN_FOLD_ROWS for n in fold_sizes),
-            "fold_sample_counts": fold_sizes,
+            "fold_sample_counts": fold_sizes, "chronological_folds": fold_reports,
             "mean_net_r": sum(x["net_r"] for x in items) / len(items),
             "mean_probability": sum(x["probability"] for x in items) / len(items),
             "statistically_sufficient": enough,
@@ -185,7 +205,8 @@ def main():
                     "htf_1h_close_time_ms", "htf_4h_close_time_ms", "matured_at_ms",
                     "training_eligible", "label", "gross_r", "fees_r", "slippage_r",
                     "funding_r", "net_r", "cost_provenance_verified",
-                    "funding_provenance_verified", *RAW_FEATURE_NAMES}
+                    "funding_provenance_verified", "cost_provenance_sha256",
+                    "funding_provenance_sha256", *RAW_FEATURE_NAMES}
         missing = required.difference(reader.fieldnames or [])
         if missing:
             raise BybitEvaluationError("MISSING_COLUMNS:" + ",".join(sorted(missing)))
