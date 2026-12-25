@@ -112,33 +112,8 @@ def validate_features(features: dict[str, Any]) -> list[float]:
     return [_finite_number(features[name], name) for name in FEATURE_NAMES]
 
 
-def load_artifact(path: str | Path | None = None) -> tuple[dict, str]:
-    """Load a reviewed JSON artifact from a file or a base64 environment secret.
-
-    The environment option avoids committing model parameters to the public repo
-    and works on ephemeral hosts without a persistent filesystem.
-    """
-    if path is not None and str(path).strip():
-        candidate = Path(path).expanduser()
-        if not candidate.is_file():
-            raise ShadowModelError("shadow model artifact is missing")
-        try:
-            raw_bytes = candidate.read_bytes()
-        except OSError as exc:
-            raise ShadowModelError("shadow model artifact cannot be read") from exc
-    else:
-        encoded = os.getenv("ML_SHADOW_MODEL_JSON_BASE64", "").strip()
-        if not encoded:
-            raise ShadowModelError("shadow model artifact is missing")
-        try:
-            raw_bytes = base64.b64decode(encoded, validate=True)
-        except (ValueError, base64.binascii.Error) as exc:
-            raise ShadowModelError("base64 shadow model artifact is invalid") from exc
-    digest = hashlib.sha256(raw_bytes).hexdigest()
-    try:
-        artifact = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ShadowModelError("artifact must be valid UTF-8 JSON") from exc
+def validate_artifact_object(artifact: dict) -> dict:
+    """Validate the canonical immutable runtime artifact contract."""
     if not isinstance(artifact, dict) or artifact.get("schema_version") != 1:
         raise ShadowModelError("unsupported artifact schema")
     if artifact.get("artifact_status") != "SHADOW_ONLY":
@@ -199,6 +174,37 @@ def load_artifact(path: str | Path | None = None) -> tuple[dict, str]:
         digest_value = artifact[key]
         if len(digest_value) != 64 or any(ch not in "0123456789abcdef" for ch in digest_value.lower()):
             raise ShadowModelError(f"artifact provenance field {key} must be a SHA-256 hex digest")
+    return artifact
+
+
+def load_artifact(path: str | Path | None = None) -> tuple[dict, str]:
+    """Load a reviewed JSON artifact from a file or a base64 environment secret.
+
+    The environment option avoids committing model parameters to the public repo
+    and works on ephemeral hosts without a persistent filesystem.
+    """
+    if path is not None and str(path).strip():
+        candidate = Path(path).expanduser()
+        if not candidate.is_file():
+            raise ShadowModelError("shadow model artifact is missing")
+        try:
+            raw_bytes = candidate.read_bytes()
+        except OSError as exc:
+            raise ShadowModelError("shadow model artifact cannot be read") from exc
+    else:
+        encoded = os.getenv("ML_SHADOW_MODEL_JSON_BASE64", "").strip()
+        if not encoded:
+            raise ShadowModelError("shadow model artifact is missing")
+        try:
+            raw_bytes = base64.b64decode(encoded, validate=True)
+        except (ValueError, base64.binascii.Error) as exc:
+            raise ShadowModelError("base64 shadow model artifact is invalid") from exc
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        artifact = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ShadowModelError("artifact must be valid UTF-8 JSON") from exc
+    validate_artifact_object(artifact)
     return artifact, digest
 
 
