@@ -17,10 +17,11 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
-from backend.ml_shadow import RAW_FEATURE_NAMES, FEATURE_NAMES, direction_aligned_features
+from backend.ml_shadow import BAR_MS, RAW_FEATURE_NAMES, FEATURE_NAMES, direction_aligned_features
 from backend.vike_statistical_evidence import StatisticalEvidenceError, parse_training_eligible
 
 CUTOFF_MS = 1777593600000
+MAX_HORIZON_MS = 48 * BAR_MS
 MIN_GROUP_SAMPLES, MIN_TRAIN_SAMPLES, MIN_OOS_SAMPLES_PER_FOLD, FOLDS = 200, 100, 30, 3
 
 def _safe_timestamp(row, field):
@@ -46,7 +47,10 @@ def dataset_integrity(path):
         if missing: raise ValueError("Missing required columns: "+", ".join(sorted(missing)))
         for row in reader:
             count+=1
-            ts=int(row["signal_time_ms"]); available=int(row["feature_available_time_ms"])
+            ts=_safe_timestamp(row,"signal_time_ms")
+            available=_safe_timestamp(row,"feature_available_time_ms")
+            if ts is None or available is None:
+                raise ValueError("INVALID_OR_MISSING_SIGNAL_OR_FEATURE_TIMESTAMP")
             if ts>=CUTOFF_MS or available>=CUTOFF_MS:
                 raise ValueError("Input contains locked holdout or post-cutoff signal/feature timestamps; refusing the entire dataset.")
             if available>ts: raise ValueError("Feature availability occurs after signal time; refusing time leakage.")
@@ -68,23 +72,32 @@ def load_rows(path, audit=None):
     rows=[]
     counts={"input_rows":0,"excluded_missing_maturity_rows":0,
             "excluded_invalid_maturity_rows":0,"excluded_training_ineligible_rows":0}
-    required={"signal_time_ms","feature_available_time_ms","matured_at_ms",
-              "training_eligible","side","symbol","label","net_r",*RAW_FEATURE_NAMES}
     accounting_fields={"gross_r","fees_r","slippage_r","funding_r","net_r"}
+    required={"event_key","signal_time_ms","feature_available_time_ms","matured_at_ms",
+              "training_eligible","side","symbol","label",*RAW_FEATURE_NAMES,*accounting_fields}
     seen_event_keys=set()
     with open(path,newline="",encoding="utf-8-sig") as stream:
         reader=csv.DictReader(stream)
         fieldnames=set(reader.fieldnames or [])
         missing=required.difference(fieldnames)
         if missing: raise ValueError("Missing required columns: "+", ".join(sorted(missing)))
-        has_event_key="event_key" in fieldnames
-        has_accounting=accounting_fields.issubset(fieldnames)
         for row in reader:
             counts["input_rows"]+=1
-            ts,available=(int(row[k]) for k in ("signal_time_ms","feature_available_time_ms"))
+            ts=_safe_timestamp(row,"signal_time_ms")
+            available=_safe_timestamp(row,"feature_available_time_ms")
+            if ts is None or available is None:
+                raise ValueError("INVALID_OR_MISSING_SIGNAL_OR_FEATURE_TIMESTAMP")
             if ts>=CUTOFF_MS or available>=CUTOFF_MS:
                 raise ValueError("Input contains locked holdout or post-cutoff signal/feature timestamps; refusing the entire dataset.")
             if available>ts: raise ValueError("Feature availability occurs after signal time; refusing time leakage.")
+            key=str(row.get("event_key","")).strip()
+            if not key or key in seen_event_keys:
+                raise ValueError("DUPLICATE_EVENT_KEY_OR_EMPTY")
+            seen_event_keys.add(key)
+            try:
+                eligible=parse_training_eligible(row.get("training_eligible"))
+            except (ValueError, TypeError) as exc:
+                raise ValueError("training_eligible must be explicitly 0 or 1") from exc
             raw_maturity=str(row.get("matured_at_ms","")).strip()
             matured=_safe_timestamp(row,"matured_at_ms")
             if matured is None:
@@ -92,35 +105,20 @@ def load_rows(path, audit=None):
                 continue
             if matured>=CUTOFF_MS:
                 raise ValueError("Input contains locked holdout or post-cutoff maturity timestamps; refusing the entire dataset.")
-            try:
-                eligible=parse_training_eligible(row.get("training_eligible"))
-            except (ValueError, TypeError) as exc:
-                raise ValueError("training_eligible must be explicitly 0 or 1") from exc
             if not eligible:
                 counts["excluded_training_ineligible_rows"]+=1
                 continue
-            key=str(row.get("event_key","")).strip()
-            if has_event_key:
-                if not key or key in seen_event_keys:
-                    raise ValueError("DUPLICATE_EVENT_KEY_OR_EMPTY")
-                seen_event_keys.add(key)
             if row.get("label") not in ("0","1"): raise ValueError("label must be 0 or 1")
             side=row["side"].upper()
             if side not in ("LONG","SHORT"): raise ValueError("side must be LONG or SHORT")
             raw={name:float(row[name]) for name in RAW_FEATURE_NAMES}
             if not all(math.isfinite(v) for v in raw.values()): raise ValueError("features must be finite")
-            if has_accounting:
-                accounting={name:float(row[name]) for name in accounting_fields}
-                if not all(math.isfinite(v) for v in accounting.values()):
-                    raise ValueError("accounting values must be finite")
-                expected_net=accounting["gross_r"]-accounting["fees_r"]-accounting["slippage_r"]-accounting["funding_r"]
-                if not math.isclose(accounting["net_r"],expected_net,rel_tol=1e-9,abs_tol=1e-10):
-                    raise ValueError("NET_R_ACCOUNTING_MISMATCH")
-            else:
-                accounting={"gross_r":None,"fees_r":None,"slippage_r":None,
-                            "funding_r":None,"net_r":float(row["net_r"])}
-                if not math.isfinite(accounting["net_r"]):
-                    raise ValueError("net_r must be finite")
+            accounting={name:float(row[name]) for name in accounting_fields}
+            if not all(math.isfinite(v) for v in accounting.values()):
+                raise ValueError("accounting values must be finite")
+            expected_net=accounting["gross_r"]-accounting["fees_r"]-accounting["slippage_r"]-accounting["funding_r"]
+            if not math.isclose(accounting["net_r"],expected_net,rel_tol=1e-9,abs_tol=1e-10):
+                raise ValueError("NET_R_ACCOUNTING_MISMATCH")
             rows.append({"event_key":key or None,"signal_time_ms":ts,"feature_available_time_ms":available,
               "matured_at_ms":matured,"features":direction_aligned_features(raw,side),
               "label":int(row["label"]),"net_r":accounting["net_r"],
@@ -146,11 +144,24 @@ def evaluate_group(rows,symbol,side):
     rows=sorted(rows,key=lambda x:x["signal_time_ms"]); n=len(rows)
     if n<MIN_GROUP_SAMPLES: return _rejected_group(symbol,side,n,"REJECTED_INSUFFICIENT_GROUP_SAMPLES")
     first_oos=n//2; oos_indices=np.array_split(np.arange(first_oos,n),FOLDS); fold_reports=[]; uplifts=[]
-    for fold_number,indices in enumerate(oos_indices,1):
-        if len(indices)<MIN_OOS_SAMPLES_PER_FOLD: continue
+    if any(len(indices)<MIN_OOS_SAMPLES_PER_FOLD for indices in oos_indices):
+        return _rejected_group(symbol,side,n,"REJECTED_INSUFFICIENT_OOS_ROWS_IN_AT_LEAST_ONE_FOLD")
+    for fold_index,indices in enumerate(oos_indices):
+        fold_number=fold_index+1
         start=rows[int(indices[0])]["signal_time_ms"]
-        train=[r for r in rows[:int(indices[0])] if r["matured_at_ms"]<start]
-        test=[rows[int(i)] for i in indices]
+        next_start=(rows[int(oos_indices[fold_index+1][0])]["signal_time_ms"]
+                    if fold_index+1<len(oos_indices) else None)
+        purge_cutoff=start-MAX_HORIZON_MS
+        prior=rows[:int(indices[0])]
+        train=[r for r in prior if r["signal_time_ms"]<purge_cutoff and r["matured_at_ms"]<start]
+        raw_test=[rows[int(i)] for i in indices]
+        test=[r for r in raw_test if next_start is None or r["matured_at_ms"]<next_start]
+        purged_oos=len(raw_test)-len(test)
+        if len(test)<MIN_OOS_SAMPLES_PER_FOLD:
+            fold_reports.append({"fold":fold_number,"verdict":"REJECTED_INSUFFICIENT_OOS_ROWS_AFTER_48_BAR_EMBARGO",
+                "train_count":len(train),"oos_count":len(test),"purged_oos_rows":purged_oos,
+                "purge_embargo_ms":MAX_HORIZON_MS})
+            continue
         if len(train)<MIN_TRAIN_SAMPLES:
             fold_reports.append({"fold":fold_number,"verdict":"REJECTED_INSUFFICIENT_MATURED_TRAINING_ROWS","train_count":len(train),"oos_count":len(test)}); continue
         x_train=np.asarray([[r["features"][k] for k in FEATURE_NAMES] for r in train]); y_train=np.asarray([r["label"] for r in train])
@@ -166,7 +177,11 @@ def evaluate_group(rows,symbol,side):
           "funding_r":float(r["funding_r"]),"net_r":float(r["net_r"]),
           "selected":i in selected_idx} for i,r in enumerate(test)]
         fold_reports.append({"fold":fold_number,"verdict":"EVALUATED","train_count":len(train),"oos_count":len(test),
+          "purged_training_rows":len(prior)-len(train),"purged_oos_rows":purged_oos,
+          "purge_embargo_ms":MAX_HORIZON_MS,
           "train_max_matured_at_ms":max(r["matured_at_ms"] for r in train),"oos_min_signal_time_ms":start,
+          "oos_max_matured_at_ms":max(r["matured_at_ms"] for r in test),
+          "next_oos_start_time_ms":next_start,
           "roc_auc":float(roc_auc_score(y_test,probs)) if len(np.unique(y_test))==2 else None,
           "all_oos_mean_net_r":all_mean,"top_tercile_mean_net_r":selected_mean,"uplift_net_r":uplift,
           "oos_events":oos_events})
