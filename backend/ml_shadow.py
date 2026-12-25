@@ -112,6 +112,71 @@ def validate_features(features: dict[str, Any]) -> list[float]:
     return [_finite_number(features[name], name) for name in FEATURE_NAMES]
 
 
+def validate_artifact_object(artifact: dict) -> dict:
+    """Validate the canonical immutable runtime artifact contract."""
+if not isinstance(artifact, dict) or artifact.get("schema_version") != 1:
+    raise ShadowModelError("unsupported artifact schema")
+if artifact.get("artifact_status") != "SHADOW_ONLY":
+    raise ShadowModelError("artifact is not explicitly marked SHADOW_ONLY")
+if artifact.get("model_type") != "logistic_regression":
+    raise ShadowModelError("only the reviewed logistic regression artifact is supported")
+if artifact.get("approval") != "NOT_APPROVED_RESEARCH_SHADOW_ONLY":
+    raise ShadowModelError("artifact approval marker is missing or unsupported")
+gate_summary = artifact.get("quality_gate_summary")
+if not isinstance(gate_summary, dict) or gate_summary.get("status") != "PASSED":
+    raise ShadowModelError("artifact quality_gate_summary is missing or has not passed")
+for key in ("walk_forward_folds", "minimum_group_examples"):
+    value = gate_summary.get(key)
+    minimum = 3 if key == "walk_forward_folds" else 200
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ShadowModelError(f"artifact quality gate {key} is invalid")
+for key in ("top_tercile_vs_all_oos_uplift_r", "selected_net_expectancy_r", "uplift_ci_95_lower_r"):
+    value = gate_summary.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) <= 0:
+        raise ShadowModelError(f"artifact quality gate {key} must be finite and positive")
+for key in ("double_costs_pass", "funding_provenance_verified", "holdout_excluded"):
+    if gate_summary.get(key) is not True:
+        raise ShadowModelError(f"artifact quality gate {key} must be true")
+if artifact.get("feature_names") != list(FEATURE_NAMES):
+    raise ShadowModelError("artifact feature order does not match runtime schema")
+if gate_summary.get("dataset_integrity", {}).get("dataset_sha256") != artifact.get("dataset_sha256"):
+    raise ShadowModelError("artifact dataset hash does not match its quality-gate evidence")
+for key in ("research_report_sha256", "independent_evidence_sha256", "double_cost_source_report_sha256", "funding_source_report_sha256"):
+    value = artifact.get(key) if key in ("research_report_sha256","independent_evidence_sha256") else gate_summary.get(key)
+    if not isinstance(value,str) or len(value)!=64 or any(ch not in "0123456789abcdef" for ch in value):
+        raise ShadowModelError(f"artifact evidence hash {key} is missing or invalid")
+if artifact.get("market_scope") != "BINANCE_USDM_PERPETUAL" or artifact.get("timeframe") != "15m":
+    raise ShadowModelError("artifact market/timeframe scope mismatch")
+if not isinstance(artifact.get("model_version"), str) or not artifact["model_version"].strip():
+    raise ShadowModelError("artifact model_version is required")
+scaler, logistic = artifact.get("standard_scaler"), artifact.get("logistic_regression")
+if not isinstance(scaler, dict) or not isinstance(logistic, dict):
+    raise ShadowModelError("artifact scaler/logistic parameters are missing")
+for key in ("mean", "scale"):
+    values = scaler.get(key)
+    if not isinstance(values, list) or len(values) != len(FEATURE_NAMES):
+        raise ShadowModelError(f"scaler {key} must have {len(FEATURE_NAMES)} values")
+    parsed = [_finite_number(v, f"scaler.{key}") for v in values]
+    if key == "scale" and any(v <= 0 for v in parsed):
+        raise ShadowModelError("scaler scales must be positive")
+coefficients = logistic.get("coef")
+if not isinstance(coefficients, list) or len(coefficients) != len(FEATURE_NAMES):
+    raise ShadowModelError("logistic coef must match ordered feature schema")
+[_finite_number(v, "logistic.coef") for v in coefficients]
+_finite_number(logistic.get("intercept"), "logistic.intercept")
+# A model with no provenance is not accepted as a deployable artifact.
+for key in ("training_cutoff_utc", "dataset_sha256", "research_report_sha256", "independent_evidence_sha256"):
+    if not isinstance(artifact.get(key), str) or not artifact[key].strip():
+        raise ShadowModelError(f"artifact provenance field {key} is required")
+if artifact["training_cutoff_utc"] != "2026-05-01T00:00:00Z":
+    raise ShadowModelError("artifact training cutoff does not match the frozen development cutoff")
+for key in ("dataset_sha256", "research_report_sha256", "independent_evidence_sha256"):
+    digest_value = artifact[key]
+    if len(digest_value) != 64 or any(ch not in "0123456789abcdef" for ch in digest_value.lower()):
+        raise ShadowModelError(f"artifact provenance field {key} must be a SHA-256 hex digest")
+    return artifact
+
+
 def load_artifact(path: str | Path | None = None) -> tuple[dict, str]:
     """Load a reviewed JSON artifact from a file or a base64 environment secret.
 
@@ -139,66 +204,7 @@ def load_artifact(path: str | Path | None = None) -> tuple[dict, str]:
         artifact = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ShadowModelError("artifact must be valid UTF-8 JSON") from exc
-    if not isinstance(artifact, dict) or artifact.get("schema_version") != 1:
-        raise ShadowModelError("unsupported artifact schema")
-    if artifact.get("artifact_status") != "SHADOW_ONLY":
-        raise ShadowModelError("artifact is not explicitly marked SHADOW_ONLY")
-    if artifact.get("model_type") != "logistic_regression":
-        raise ShadowModelError("only the reviewed logistic regression artifact is supported")
-    if artifact.get("approval") != "NOT_APPROVED_RESEARCH_SHADOW_ONLY":
-        raise ShadowModelError("artifact approval marker is missing or unsupported")
-    gate_summary = artifact.get("quality_gate_summary")
-    if not isinstance(gate_summary, dict) or gate_summary.get("status") != "PASSED":
-        raise ShadowModelError("artifact quality_gate_summary is missing or has not passed")
-    for key in ("walk_forward_folds", "minimum_group_examples"):
-        value = gate_summary.get(key)
-        minimum = 3 if key == "walk_forward_folds" else 200
-        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-            raise ShadowModelError(f"artifact quality gate {key} is invalid")
-    for key in ("top_tercile_vs_all_oos_uplift_r", "selected_net_expectancy_r", "uplift_ci_95_lower_r"):
-        value = gate_summary.get(key)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) <= 0:
-            raise ShadowModelError(f"artifact quality gate {key} must be finite and positive")
-    for key in ("double_costs_pass", "funding_provenance_verified", "holdout_excluded"):
-        if gate_summary.get(key) is not True:
-            raise ShadowModelError(f"artifact quality gate {key} must be true")
-    if artifact.get("feature_names") != list(FEATURE_NAMES):
-        raise ShadowModelError("artifact feature order does not match runtime schema")
-    if gate_summary.get("dataset_integrity", {}).get("dataset_sha256") != artifact.get("dataset_sha256"):
-        raise ShadowModelError("artifact dataset hash does not match its quality-gate evidence")
-    for key in ("research_report_sha256", "independent_evidence_sha256", "double_cost_source_report_sha256", "funding_source_report_sha256"):
-        value = artifact.get(key) if key in ("research_report_sha256","independent_evidence_sha256") else gate_summary.get(key)
-        if not isinstance(value,str) or len(value)!=64 or any(ch not in "0123456789abcdef" for ch in value):
-            raise ShadowModelError(f"artifact evidence hash {key} is missing or invalid")
-    if artifact.get("market_scope") != "BINANCE_USDM_PERPETUAL" or artifact.get("timeframe") != "15m":
-        raise ShadowModelError("artifact market/timeframe scope mismatch")
-    if not isinstance(artifact.get("model_version"), str) or not artifact["model_version"].strip():
-        raise ShadowModelError("artifact model_version is required")
-    scaler, logistic = artifact.get("standard_scaler"), artifact.get("logistic_regression")
-    if not isinstance(scaler, dict) or not isinstance(logistic, dict):
-        raise ShadowModelError("artifact scaler/logistic parameters are missing")
-    for key in ("mean", "scale"):
-        values = scaler.get(key)
-        if not isinstance(values, list) or len(values) != len(FEATURE_NAMES):
-            raise ShadowModelError(f"scaler {key} must have {len(FEATURE_NAMES)} values")
-        parsed = [_finite_number(v, f"scaler.{key}") for v in values]
-        if key == "scale" and any(v <= 0 for v in parsed):
-            raise ShadowModelError("scaler scales must be positive")
-    coefficients = logistic.get("coef")
-    if not isinstance(coefficients, list) or len(coefficients) != len(FEATURE_NAMES):
-        raise ShadowModelError("logistic coef must match ordered feature schema")
-    [_finite_number(v, "logistic.coef") for v in coefficients]
-    _finite_number(logistic.get("intercept"), "logistic.intercept")
-    # A model with no provenance is not accepted as a deployable artifact.
-    for key in ("training_cutoff_utc", "dataset_sha256", "research_report_sha256", "independent_evidence_sha256"):
-        if not isinstance(artifact.get(key), str) or not artifact[key].strip():
-            raise ShadowModelError(f"artifact provenance field {key} is required")
-    if artifact["training_cutoff_utc"] != "2026-05-01T00:00:00Z":
-        raise ShadowModelError("artifact training cutoff does not match the frozen development cutoff")
-    for key in ("dataset_sha256", "research_report_sha256", "independent_evidence_sha256"):
-        digest_value = artifact[key]
-        if len(digest_value) != 64 or any(ch not in "0123456789abcdef" for ch in digest_value.lower()):
-            raise ShadowModelError(f"artifact provenance field {key} must be a SHA-256 hex digest")
+    validate_artifact_object(artifact)
     return artifact, digest
 
 
