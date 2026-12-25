@@ -59,7 +59,7 @@ def row(**overrides):
 
 def test_only_binance_artifact_can_be_used_for_bybit_evaluation():
     assert validate_frozen_binance_artifact(artifact())
-    with pytest.raises(BybitEvaluationError, match="ARTIFACT_MUST_REMAIN_BINANCE_SCOPED"):
+    with pytest.raises(BybitEvaluationError, match="ARTIFACT_CONTRACT_INVALID"):
         validate_frozen_binance_artifact(artifact("BYBIT_LINEAR_PERPETUAL"))
 
 
